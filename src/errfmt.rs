@@ -18,7 +18,9 @@
 /// errno (parse errors, custom messages) pass through unchanged, so it's
 /// always safe to wrap an error in `strerror()` at a formatting call site.
 ///
-/// ```ignore
+/// ```
+/// use swagsh::errfmt::strerror;
+///
 /// let e = std::io::Error::from_raw_os_error(2);
 /// assert_eq!(strerror(e), "No such file or directory");
 /// ```
