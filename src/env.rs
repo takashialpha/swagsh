@@ -1,21 +1,7 @@
 use std::rc::Rc;
 
-// `rustc-hash`, not `std::collections::HashMap`'s default `SipHash`:
-// `SipHash`'s whole point is DoS-resistance against an attacker who
-// controls the keys going into a hash table this process doesn't fully
-// trust, e.g. a network service hashing request headers. A shell's own
-// variable table has no such adversary: whoever can set enough variables
-// to try to degrade this table already has arbitrary code execution in
-// the shell, so there's nothing to defend against and no reason to pay
-// for it. Benchmarked head-to-head against `ahash` and `foldhash` (both
-// also DoS-resistant-by-default, also candidates for this exact reason);
-// all three perform identically for the short, ordinary keys these tables
-// hold (variable/function/alias names), so the deciding factor is
-// implementation weight: `rustc-hash` is what it sounds like, rustc's own
-// hasher for compiler-internal symbol tables (the same shape of problem
-// as this one), a couple hundred lines, no `unsafe`, no runtime feature
-// detection, no per-process random seed to generate. `Env::get`/`set` sit
-// on every variable read and write, so this is a genuinely hot path.
+// `FxHash`: the variable tables are hot, and whoever can choose their keys
+// already runs code in the shell, so DoS-resistant hashing buys nothing.
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 
 use crate::ast::Command;
@@ -193,8 +179,8 @@ impl Env {
             "EUID".into(),
             rustix::process::geteuid().as_raw().to_string(),
         );
-        // Preserve the inherited $PWD (logical path through symlinks set by the
-        // parent shell). Only fall back to the kernel cwd if $PWD is absent.
+        // Keep the inherited `$PWD`, which may go through symlinks; fall back to
+        // the kernel's cwd only without one.
         if vars.contains_key("PWD") {
             exported.insert("PWD".into());
         } else if let Ok(cwd) = std::env::current_dir() {
@@ -222,10 +208,6 @@ impl Env {
         env.update_collation();
         env
     }
-
-    // ------------------------------------------------------------------
-    // Variables
-    // ------------------------------------------------------------------
 
     #[inline]
     #[must_use]
@@ -435,10 +417,6 @@ impl Env {
             value.to_uppercase()
         })
     }
-
-    // ------------------------------------------------------------------
-    // Arrays and attributes
-    // ------------------------------------------------------------------
 
     #[must_use]
     pub fn array(&self, name: &str) -> Option<&Array> {
@@ -742,10 +720,6 @@ impl Env {
         vars
     }
 
-    // ------------------------------------------------------------------
-    // Function scopes (`local`)
-    // ------------------------------------------------------------------
-
     pub fn push_scope(&mut self) {
         self.local_frames.push(Vec::new());
     }
@@ -801,10 +775,6 @@ impl Env {
         }
         true
     }
-
-    // ------------------------------------------------------------------
-    // Command hash (`hash`)
-    // ------------------------------------------------------------------
 
     #[must_use]
     pub fn hashed_command(&self, name: &str) -> Option<&str> {
@@ -884,9 +854,8 @@ impl Env {
         self.functions.remove(name);
     }
 
-    /// `unset name` with neither `-v` nor `-f`: POSIX has this act on a
-    /// variable if one exists, falling back to a same-named function only
-    /// when it doesn't (rather than removing both indiscriminately).
+    /// `unset name` with neither `-v` nor `-f`: the variable if there is one,
+    /// else the function.
     pub fn unset(&mut self, name: &str) {
         if self.vars.contains_key(name)
             || self.arrays.contains_key(name)
@@ -907,10 +876,6 @@ impl Env {
     pub fn all_vars(&self) -> impl Iterator<Item = (&str, &str)> {
         self.vars.iter().map(|(k, v)| (k.as_str(), v.as_str()))
     }
-
-    // ------------------------------------------------------------------
-    // Functions
-    // ------------------------------------------------------------------
 
     /// Defines function `name`, read from file `source` (for
     /// `BASH_SOURCE`; empty when it was not read from a file).
@@ -938,18 +903,11 @@ impl Env {
         !self.local_frames.is_empty()
     }
 
-    /// Returns a cheap `Rc` clone of the function body rather than `&Command`:
-    /// callers need an owned value to run while `self` is mutably borrowed
-    /// for the call, and an `Rc` clone (a refcount bump) is what makes that
-    /// affordable on every invocation instead of deep-cloning the AST.
+    /// An `Rc`, so the caller can run it while `self` is borrowed for the call.
     #[must_use]
     pub fn get_function(&self, name: &str) -> Option<Rc<Command>> {
         self.functions.get(name).cloned()
     }
-
-    // ------------------------------------------------------------------
-    // Aliases
-    // ------------------------------------------------------------------
 
     /// The current alias definitions, for the parser.
     #[must_use]
@@ -979,10 +937,6 @@ impl Env {
     pub fn all_aliases(&self) -> impl Iterator<Item = (&str, &str)> {
         self.aliases.iter().map(|(k, v)| (k.as_str(), v.as_str()))
     }
-
-    // ------------------------------------------------------------------
-    // Positional parameters
-    // ------------------------------------------------------------------
 
     #[inline]
     #[must_use]

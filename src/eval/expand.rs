@@ -21,9 +21,7 @@ use super::{Shell, is_assignment_word, is_break, is_continue, is_return};
 impl Shell {
     /// # Errors
     ///
-    /// Returns an error if expanding `word` fails (e.g. a command
-    /// substitution's command fails to run, or an unset variable is
-    /// referenced under `set -u`).
+    /// Returns an error if an expansion fails (a `set -u` unset variable, say).
     pub fn expand_word(&mut self, word: &Word) -> Result<Vec<String>> {
         if let Word::Quoted(inner) = word {
             return Ok(vec![self.expand_word_to_string_inner(inner, true)?]);
@@ -445,17 +443,13 @@ impl Shell {
         Ok(result)
     }
 
-    /// Expands `$var`/`${...}`/`$(...)`/`$((...))` references in already-materialized
-    /// text, as opposed to the `Word` AST nodes the parser produces:
-    /// wherever raw text picked up after parsing needs the same
-    /// substitutions applied by hand. Used for here-doc bodies and for the
-    /// value of `$ENV` at startup. As inside double quotes, a backslash
-    /// escapes only `$`, `` ` ``, `\` and newline; before anything else it
-    /// stays literal.
+    /// Expands `$`, `` ` `` references in text taken after parsing (here-doc
+    /// bodies, `$ENV`). As in double quotes, a backslash escapes only `$`,
+    /// `` ` ``, `\` and newline.
     ///
     /// # Errors
     ///
-    /// Returns an error if expanding `text`'s embedded references fails.
+    /// Returns an error if an expansion fails.
     pub fn expand_raw_text(&mut self, text: &str) -> Result<String> {
         let mut result = String::with_capacity(text.len());
         let mut chars = text.char_indices().peekable();

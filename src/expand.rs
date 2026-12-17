@@ -1,16 +1,7 @@
 use crate::env::Env;
 
-// ---------------------------------------------------------------------------
-// Shell-quoting (for builtins that print back values a user might re-source,
-// e.g. `export`/`alias`/`set` with no arguments)
-// ---------------------------------------------------------------------------
-
-/// Quotes `s` so it round-trips as a single shell word if pasted back in.
-///
-/// Unquoted when every byte is already safe bare, single-quoted (with
-/// embedded `'` escaped via the standard `'\''` close-escape-reopen
-/// sequence) otherwise. Always single-quoting unconditionally would also be
-/// correct but produces noisy output for the common case of a plain value.
+/// Quotes `s` so it reads back as one shell word: bare when it is safe as
+/// it is, else single-quoted, with `'` written `'\''`.
 #[must_use]
 pub fn shell_quote(s: &str) -> String {
     let is_bare_safe = |b: u8| {
@@ -39,10 +30,6 @@ pub fn shell_quote_always(s: &str) -> String {
     out
 }
 
-// ---------------------------------------------------------------------------
-// Tilde expansion
-// ---------------------------------------------------------------------------
-
 /// Expands a leading `~` (`$HOME`) or `~user` (that user's home directory)
 /// up to the first `/`. An unknown user leaves `s` unchanged.
 /// Borrows `s` when there is nothing to expand.
@@ -62,10 +49,6 @@ pub fn expand_tilde<'a>(s: &'a str, env: &Env) -> std::borrow::Cow<'a, str> {
     };
     format!("{home}{tail}").into()
 }
-
-// ---------------------------------------------------------------------------
-// Glob
-// ---------------------------------------------------------------------------
 
 /// The `shopt` options that change pathname expansion.
 #[derive(Debug, Clone, Copy, Default)]
@@ -193,11 +176,9 @@ fn path_exists(path: &str, as_dir: bool) -> bool {
     }
 }
 
-/// Whether `pattern` could match anything other than itself.
-///
-/// True for an unescaped `*` or `?`, or an unescaped `[` closed by a later
-/// `]`. A lone `[` (the test command) is not a pattern, so it never costs a
-/// directory scan.
+/// Whether `pattern` could match anything other than itself: an unescaped
+/// `*` or `?`, or `[` closed by a later `]`. A lone `[` (the test command)
+/// never costs a directory scan.
 #[must_use]
 pub fn has_glob_syntax(pattern: &str) -> bool {
     if pattern.contains('(') && crate::pattern::enabled() && crate::pattern::has_extglob(pattern) {
@@ -233,27 +214,9 @@ fn unescape_glob(s: &str) -> String {
     out
 }
 
-/// Iterative, not the textbook recursive-backtracking `*`/`?` matcher.
-///
-/// The recursive version (`glob_inner(&p[1..], t) || glob_inner(p, &t[1..])`
-/// on a `*`) is exponential on adversarial input, e.g. pattern `*a*a*a*...`
-/// against a text that almost-but-doesn't match re-explores the same
-/// suffix under every placement of every `*` (found by fuzzing
-/// `param_expand`: a 25-star pattern against a 30-character text took ~6
-/// CPU-seconds). This shape of pattern is entirely ordinary `case`/
-/// `${var#pattern}` input, not something anyone has to construct
-/// adversarially, so it's a real hang, not just a theoretical one.
-///
-/// This is the standard single-pass wildcard-matching algorithm instead:
-/// walk `text` once, and on a mismatch, backtrack only to the *last* `*`
-/// (advancing how much of `text` it's asked to consume by one) rather than
-/// re-deriving the whole match from scratch. Bounded by `pattern.len() *
-/// text.len()` work in the worst case: polynomial, not exponential.
-///
-/// Besides `*` and `?`, a bracket expression (`[abc]`, `[a-z]`, `[!x]`,
-/// `[[:alpha:]]`) matches one character from a set; a `[` with no closing
-/// `]` matches itself. A backslash makes the character after it match only
-/// itself; see [`escape_glob`].
+/// `*` matches any text, `?` any character, a bracket expression (`[a-z]`,
+/// `[!x]`, `[[:alpha:]]`) one from a set, and a `[` with no closing `]`
+/// itself; a backslash makes the next character match only itself.
 #[must_use]
 pub fn glob_match(pattern: &str, text: &str) -> bool {
     glob_match_case(pattern, text, false)
@@ -282,8 +245,21 @@ pub fn glob_match_case(pattern: &str, text: &str, nocase: bool) -> bool {
 /// The matcher behind [`glob_match_case`], compiled once per case rule so
 /// the usual case-sensitive one stays plain comparisons.
 fn match_chars<const NOCASE: bool>(pattern: &str, text: &str) -> bool {
-    let p: Vec<char> = pattern.chars().collect();
-    let t: Vec<char> = text.chars().collect();
+    // `case` and `[[ == ]]` match short strings in loops: keep them off the heap.
+    let (mut p_stack, mut t_stack) = (['\0'; 64], ['\0'; 64]);
+    let (p_heap, t_heap): (Vec<char>, Vec<char>);
+    let p = if let Some(p) = chars_into(pattern, &mut p_stack) {
+        p
+    } else {
+        p_heap = pattern.chars().collect();
+        &p_heap
+    };
+    let t = if let Some(t) = chars_into(text, &mut t_stack) {
+        t
+    } else {
+        t_heap = text.chars().collect();
+        &t_heap
+    };
     let same = |a: char, b: char| a == b || (NOCASE && a.to_lowercase().eq(b.to_lowercase()));
 
     let (mut pi, mut ti) = (0usize, 0usize);
@@ -304,7 +280,7 @@ fn match_chars<const NOCASE: bool>(pattern: &str, text: &str) -> bool {
                 continue;
             }
         } else if let Some((matched, next)) = (p.get(pi) == Some(&'['))
-            .then(|| match_bracket_case(&p, pi, t[ti], NOCASE))
+            .then(|| match_bracket_case(p, pi, t[ti], NOCASE))
             .flatten()
         {
             if matched {
@@ -330,6 +306,19 @@ fn match_chars<const NOCASE: bool>(pattern: &str, text: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+/// The chars of `s` in `buf`, if they fit.
+fn chars_into<'a>(s: &str, buf: &'a mut [char]) -> Option<&'a [char]> {
+    if s.len() > buf.len() {
+        return None;
+    }
+    let mut n = 0;
+    for c in s.chars() {
+        buf[n] = c;
+        n += 1;
+    }
+    Some(&buf[..n])
 }
 
 /// [`match_bracket`], trying both cases of `c` with `nocase`.
@@ -429,13 +418,7 @@ pub fn escape_glob(s: &str) -> String {
     out
 }
 
-// ---------------------------------------------------------------------------
-// Escape sequences (for echo -e and printf)
-// ---------------------------------------------------------------------------
-
-/// Consumes up to `max` leading ASCII hex digits from `chars`, stopping
-/// early at the first non-hex character (`\x`/`\u`/`\U` are all non-greedy
-/// this way, e.g. `\u41 ` is just `A` followed by a space).
+/// Takes up to `max` hex digits from `chars` (`\u41 ` is `A`, then a space).
 fn take_hex(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, max: usize) -> String {
     let mut hex = String::new();
     while hex.len() < max {
@@ -447,12 +430,8 @@ fn take_hex(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, max: usize) ->
     hex
 }
 
-/// Expands `echo -e`/`printf`'s backslash escapes.
-///
-/// Returns the expanded text and whether a `\c` was seen: that escape means
-/// "stop all further output here", including any trailing newline `echo`
-/// would otherwise add, so callers can't just treat it as a character to
-/// insert.
+/// Expands `echo -e`/`printf` backslash escapes. Also returns whether a `\c`
+/// was seen, which ends all output, `echo`'s newline included.
 #[must_use]
 pub fn unescape(s: &str) -> (String, bool) {
     unescape_with(s, false)
@@ -629,10 +608,6 @@ pub fn ansi_c_unescape(s: &str) -> String {
     out
 }
 
-// ---------------------------------------------------------------------------
-// Parameter expansion: the text inside `${...}`
-// ---------------------------------------------------------------------------
-
 /// The parameter a `${...}` expansion names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Param<'a> {
@@ -788,9 +763,8 @@ pub fn find_unnested(s: &str, stop: impl Fn(char) -> bool) -> Option<usize> {
                 }
             }
             '"' => dquote = !dquote,
-            // An expansion is kept as its source text, which may hold
-            // bytes that would read as quote markers here, so it is skipped
-            // whole, as the lexer reads it.
+            // An expansion's source may hold bytes that read as quote markers here,
+            // so it is skipped whole, as the lexer reads it.
             '$' if s[i + 1..].starts_with(['(', '{']) => {
                 let end = crate::lexer::quoted_end(s.as_bytes(), i)?;
                 while chars.next_if(|&(j, _)| j < end).is_some() {}
@@ -999,49 +973,28 @@ pub fn replace_matches(
     anchor: Anchor,
     mut rep: impl FnMut(&str) -> String,
 ) -> String {
-    if pat.is_empty() && !matches!(anchor, Anchor::Start | Anchor::End) {
-        return val.to_owned();
-    }
-    let bounds: Vec<usize> = char_boundaries(val).collect();
-    let matches = |start: usize, end: usize| glob_match(pat, &val[start..end]);
     match anchor {
-        Anchor::Start => {
-            for &end in bounds.iter().rev() {
-                if matches(0, end) {
-                    return format!("{}{}", rep(&val[..end]), &val[end..]);
-                }
-            }
-            val.to_owned()
-        }
-        Anchor::End => {
-            for &start in &bounds {
-                if matches(start, val.len()) {
-                    return format!("{}{}", &val[..start], rep(&val[start..]));
-                }
-            }
-            val.to_owned()
-        }
+        Anchor::Start => Matcher::new(pat, false).anchored(val, true).map_or_else(
+            || val.to_owned(),
+            |end| format!("{}{}", rep(&val[..end]), &val[end..]),
+        ),
+        Anchor::End => Matcher::new(pat, true).anchored(val, true).map_or_else(
+            || val.to_owned(),
+            |start| format!("{}{}", &val[..start], rep(&val[start..])),
+        ),
         Anchor::First | Anchor::All => {
+            if pat.is_empty() {
+                return val.to_owned();
+            }
+            let matcher = Matcher::new(pat, false);
             let mut out = String::with_capacity(val.len());
-            let mut i = 0;
             let mut copied = 0;
-            while i < bounds.len() {
-                let start = bounds[i];
-                let found = bounds[i + 1..]
-                    .iter()
-                    .rev()
-                    .copied()
-                    .find(|&end| matches(start, end));
-                if let Some(end) = found {
-                    out.push_str(&val[copied..start]);
-                    out.push_str(&rep(&val[start..end]));
-                    copied = end;
-                    if anchor == Anchor::First {
-                        break;
-                    }
-                    i = bounds.partition_point(|&b| b < end);
-                } else {
-                    i += 1;
+            while let Some((start, end)) = matcher.next_match(val, copied) {
+                out.push_str(&val[copied..start]);
+                out.push_str(&rep(&val[start..end]));
+                copied = end;
+                if anchor == Anchor::First {
+                    break;
                 }
             }
             out.push_str(&val[copied..]);
@@ -1083,73 +1036,213 @@ pub fn change_case(val: &str, to: CaseChange, all: bool, pat: &str) -> String {
     out
 }
 
-/// `${var#pat}`/`${var%pat}`-family patterns are ordinary text far more
-/// often than they're an actual glob (`${path%.txt}`, `${url#http://}`,
-/// ...): without any of `glob_match`'s special characters, `pat` can only
-/// ever match at one specific length, greedy or not, and
-/// `strip_prefix`/`strip_suffix` below use this to skip the candidate
-/// search entirely in that case.
-fn has_glob_meta(pat: &str) -> bool {
-    pat.contains(['*', '?', '[', '\\'])
-}
-
-/// Byte offsets of every char boundary in `s`, including its end: the
-/// candidate split points `strip_prefix`/`strip_suffix`'s glob-pattern
-/// path below tries, one per loop iteration.
-fn char_boundaries(s: &str) -> impl DoubleEndedIterator<Item = usize> {
-    s.char_indices().map(|(i, _)| i).chain([s.len()])
-}
-
 #[must_use]
 pub fn strip_prefix(val: &str, pat: &str, greedy: bool) -> String {
-    if !has_glob_meta(pat) {
-        return val.strip_prefix(pat).unwrap_or(val).to_owned();
-    }
-    // Slices of the original `val`, not a `Vec<char>` collected fresh
-    // (and re-collected into a new `String` per candidate): the length
-    // being tried changes every iteration, but the text underneath it
-    // never does, so there's nothing to copy until an actual match is
-    // found.
-    let boundaries: Vec<usize> = char_boundaries(val).collect();
-    let candidates: Box<dyn Iterator<Item = &usize>> = if greedy {
-        Box::new(boundaries.iter().rev())
-    } else {
-        Box::new(boundaries.iter())
-    };
-    for &len in candidates {
-        if glob_match(pat, &val[..len]) {
-            return val[len..].to_owned();
-        }
-    }
-    val.to_owned()
+    let end = Matcher::new(pat, false).anchored(val, greedy).unwrap_or(0);
+    val[end..].to_owned()
 }
 
 #[must_use]
 pub fn strip_suffix(val: &str, pat: &str, greedy: bool) -> String {
-    if !has_glob_meta(pat) {
-        return val.strip_suffix(pat).unwrap_or(val).to_owned();
-    }
-    let boundaries: Vec<usize> = char_boundaries(val).collect();
-    let candidates: Box<dyn Iterator<Item = &usize>> = if greedy {
-        Box::new(boundaries.iter())
-    } else {
-        Box::new(boundaries.iter().rev())
-    };
-    for &start in candidates {
-        if glob_match(pat, &val[start..]) {
-            return val[..start].to_owned();
-        }
-    }
-    val.to_owned()
+    let start = Matcher::new(pat, true)
+        .anchored(val, greedy)
+        .unwrap_or(val.len());
+    val[..start].to_owned()
 }
 
-// ---------------------------------------------------------------------------
-// Arithmetic expansion: $(( expr ))
-// C-style integer arithmetic on `i64`: decimal, octal (`010`), hex (`0x10`)
-// and `base#digits` constants, variables and array elements by name, every
-// C operator but `sizeof` (`++`, `--` and `,` included), and bash's `**`.
-// Overflow wraps. `$` references have already been expanded by the caller.
-// ---------------------------------------------------------------------------
+/// A pattern prepared for finding where in a text it matches, anchored at
+/// the start of the text, or at its end when built `from_end`.
+enum Matcher<'a> {
+    /// No special characters: plain string search.
+    Literal(&'a str, bool),
+    Glob(Glob),
+    /// Extended patterns, tried one candidate length at a time.
+    Ext(&'a str, bool),
+}
+
+impl<'a> Matcher<'a> {
+    fn new(pat: &'a str, from_end: bool) -> Self {
+        if pat.contains('(') && crate::pattern::enabled() && crate::pattern::has_extglob(pat) {
+            Self::Ext(pat, from_end)
+        } else if pat.contains(['*', '?', '[', '\\']) {
+            Self::Glob(Glob::new(pat, from_end))
+        } else {
+            Self::Literal(pat, from_end)
+        }
+    }
+
+    /// The boundary of the longest match (or with `!longest`, the shortest)
+    /// anchored at the start of `text`: its end, or its start if built
+    /// `from_end`.
+    fn anchored(&self, text: &str, longest: bool) -> Option<usize> {
+        match *self {
+            Self::Literal(pat, false) => text.starts_with(pat).then_some(pat.len()),
+            Self::Literal(pat, true) => text.ends_with(pat).then(|| text.len() - pat.len()),
+            Self::Glob(ref glob) if glob.from_end => {
+                glob.run(text.len(), text.char_indices().rev(), longest)
+            }
+            Self::Glob(ref glob) => glob.run(
+                0,
+                text.char_indices().map(|(i, c)| (i + c.len_utf8(), c)),
+                longest,
+            ),
+            Self::Ext(pat, from_end) => {
+                let bounds = text.char_indices().map(|(i, _)| i).chain([text.len()]);
+                let fits =
+                    |&b: &usize| glob_match(pat, if from_end { &text[b..] } else { &text[..b] });
+                // Longest first: the end furthest out, or the start furthest in.
+                let mut bounds: Vec<usize> = bounds.collect();
+                if longest != from_end {
+                    bounds.reverse();
+                }
+                bounds.into_iter().find(fits)
+            }
+        }
+    }
+
+    /// The first non-empty match in `val` at or after byte `from`, as its
+    /// start and end, taking the longest match at that start.
+    fn next_match(&self, val: &str, from: usize) -> Option<(usize, usize)> {
+        if let Self::Literal(pat, _) = *self {
+            let start = from + val[from..].find(pat)?;
+            return Some((start, start + pat.len()));
+        }
+        let first = match self {
+            Self::Glob(glob) => glob.first_literal(),
+            _ => None,
+        };
+        val[from..]
+            .char_indices()
+            .filter(|&(_, c)| first.is_none_or(|f| f == c))
+            .find_map(|(i, _)| {
+                let start = from + i;
+                let len = self.anchored(&val[start..], true).filter(|&len| len > 0)?;
+                Some((start, start + len))
+            })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum GlobTok {
+    Star,
+    Any,
+    Char(char),
+    /// A bracket expression, by the index of its `[` in [`Glob::chars`].
+    Class(usize),
+}
+
+/// A `*`/`?`/`[...]` pattern run as a set of states over the text, so one
+/// pass finds every length of the text it matches: the candidate-by-
+/// candidate alternative is quadratic for `#`/`%` and cubic for `//`.
+struct Glob {
+    chars: Vec<char>,
+    /// In pattern order, or reversed when matching from the end.
+    toks: Vec<GlobTok>,
+    from_end: bool,
+}
+
+impl Glob {
+    fn new(pat: &str, from_end: bool) -> Self {
+        let chars: Vec<char> = pat.chars().collect();
+        let mut toks = Vec::new();
+        let mut i = 0;
+        while let Some(&c) = chars.get(i) {
+            let (tok, next) = match c {
+                '*' => (GlobTok::Star, i + 1),
+                '?' => (GlobTok::Any, i + 1),
+                '\\' if i + 1 < chars.len() => (GlobTok::Char(chars[i + 1]), i + 2),
+                '[' => match_bracket(&chars, i, '\0')
+                    .map_or((GlobTok::Char('['), i + 1), |(_, next)| {
+                        (GlobTok::Class(i), next)
+                    }),
+                _ => (GlobTok::Char(c), i + 1),
+            };
+            toks.push(tok);
+            i = next;
+        }
+        if from_end {
+            toks.reverse();
+        }
+        Self {
+            chars,
+            toks,
+            from_end,
+        }
+    }
+
+    fn first_literal(&self) -> Option<char> {
+        match self.toks.first() {
+            Some(&GlobTok::Char(c)) if !self.from_end => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Feeds `text` (each char with the boundary after it) through the
+    /// pattern, returning the boundary of the longest or shortest match.
+    fn run(
+        &self,
+        start: usize,
+        text: impl Iterator<Item = (usize, char)>,
+        longest: bool,
+    ) -> Option<usize> {
+        let n = self.toks.len();
+        let mut cur = vec![false; n + 1];
+        let mut next = vec![false; n + 1];
+        cur[0] = true;
+        self.skip_stars(&mut cur);
+        let mut best = cur[n].then_some(start);
+        if best.is_some() && !longest {
+            return best;
+        }
+        for (at, c) in text {
+            next.fill(false);
+            let mut alive = false;
+            for (i, tok) in self.toks.iter().enumerate() {
+                if !cur[i] {
+                    continue;
+                }
+                let to = match *tok {
+                    GlobTok::Star => i,
+                    GlobTok::Any => i + 1,
+                    GlobTok::Char(p) if p == c => i + 1,
+                    GlobTok::Class(at)
+                        if match_bracket(&self.chars, at, c).is_some_and(|(m, _)| m) =>
+                    {
+                        i + 1
+                    }
+                    _ => continue,
+                };
+                next[to] = true;
+                alive = true;
+            }
+            if !alive {
+                break;
+            }
+            self.skip_stars(&mut next);
+            std::mem::swap(&mut cur, &mut next);
+            if cur[n] {
+                best = Some(at);
+                if !longest {
+                    break;
+                }
+            }
+        }
+        best
+    }
+
+    /// A `*` can match nothing, so a state before one is also after it.
+    fn skip_stars(&self, states: &mut [bool]) {
+        for (i, tok) in self.toks.iter().enumerate() {
+            if states[i] && matches!(tok, GlobTok::Star) {
+                states[i + 1] = true;
+            }
+        }
+    }
+}
+
+// Arithmetic: C integer rules on `i64` with every C operator but `sizeof`,
+// and bash's `**` and `base#digits`. Overflow wraps. `$` references are
+// expanded by the caller.
 
 /// Why an arithmetic expression could not be evaluated.
 #[derive(Debug, Clone, PartialEq, Eq)]

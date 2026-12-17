@@ -708,7 +708,7 @@ mod tests {
         Some(first)
     }
 
-    // Found by the `unparse` fuzz target: brace expansion left a word
+    // Brace expansion left a word
     // starting with `#`, which printed bare read back as a comment.
     #[test]
     fn leading_hash_is_quoted() {
@@ -718,7 +718,6 @@ mod tests {
         );
     }
 
-    // Found by the `unparse` fuzz target once the case above was fixed:
     // `{#` printed as `'{'#`, which read back as two parts printed `'{#'`.
     #[test]
     fn hash_after_brace_stays_bare() {
@@ -728,7 +727,7 @@ mod tests {
         );
     }
 
-    // Found by the `unparse` fuzz target: brace expansion left a word `h[`,
+    // Brace expansion left a word `h[`,
     // which printed bare took the next word into an assignment subscript.
     #[test]
     fn open_subscript_name_is_quoted() {
@@ -738,7 +737,7 @@ mod tests {
         );
     }
 
-    // Found by the `unparse` fuzz target: the subscript `[\x01$]` printed
+    // The subscript `[\x01$]` printed
     // its `]` in quotes, so the word read back was no assignment.
     #[test]
     fn subscript_brackets_are_quoted_when_unbalanced() {
@@ -748,7 +747,7 @@ mod tests {
         );
     }
 
-    // Found by the `unparse` fuzz target: brace expansion left a word `f=`
+    // Brace expansion left a word `f=`
     // before the command name, which printed bare read back as an
     // assignment.
     #[test]
@@ -763,7 +762,7 @@ mod tests {
         );
     }
 
-    // Found by the `unparse` fuzz target: the parser reads `s[=Q{]=` as a
+    // The parser reads `s[=Q{]=` as a
     // plain word, but printed with its `{` quoted it is an assignment.
     #[test]
     fn subscript_shaped_word_is_quoted() {
@@ -781,7 +780,7 @@ mod tests {
         );
     }
 
-    // Found by the `unparse` fuzz target: the lexer's look-ahead counted the
+    // The lexer's look-ahead counted the
     // `]` inside `$(...)` and its subscript reading did not, so the
     // subscript ran on past the blank into the next word.
     #[test]
@@ -792,7 +791,7 @@ mod tests {
         );
     }
 
-    // Found by the `unparse` fuzz target: a process substitution printed
+    // A process substitution printed
     // right after a redirect operator made another operator.
     #[test]
     fn process_substitution_redirect_target() {
@@ -806,7 +805,7 @@ mod tests {
         );
     }
 
-    // Found by the `unparse` fuzz target: `$()` printed as `$( (`, a line
+    // `$()` printed as `$( (`, a line
     // break, then `))`, and the break read as the end of a here-document
     // line or of a comment.
     #[test]
@@ -821,7 +820,7 @@ mod tests {
         );
     }
 
-    // Found by the `unparse` fuzz target: inside `$(...)`, a `#` right
+    // Inside `$(...)`, a `#` right
     // after a process substitution was read as a comment, though the word
     // goes on there as it does outside.
     #[test]
@@ -832,7 +831,7 @@ mod tests {
         );
     }
 
-    // Found by the `unparse` fuzz target: inside `$(...)`, the here-document
+    // Inside `$(...)`, the here-document
     // in a process substitution was read along with the one before it.
     #[test]
     fn heredoc_in_process_substitution_in_substitution() {
@@ -842,7 +841,7 @@ mod tests {
         );
     }
 
-    // Found by the `unparse` fuzz target: `{` is quoted and `}` was not, so
+    // `{` is quoted and `}` was not, so
     // the parser no longer found the subscript's end.
     #[test]
     fn braces_in_subscript() {
@@ -852,7 +851,7 @@ mod tests {
         );
     }
 
-    // Found by the `unparse` fuzz target: the parser took a marker byte
+    // The parser took a marker byte
     // inside `$(...)` in a subscript for a quote, so the word was no
     // assignment.
     #[test]
@@ -863,7 +862,7 @@ mod tests {
         );
     }
 
-    // Found by the `unparse` fuzz target: inside `$(...)`, the `case` of
+    // Inside `$(...)`, the `case` of
     // the word `case'{'in` was taken for the reserved word.
     #[test]
     fn quoted_keyword_in_substitution() {
@@ -873,7 +872,7 @@ mod tests {
         );
     }
 
-    // Found by the `unparse` fuzz target: in `"$$(...)"` the lexer started
+    // In `"$$(...)"` the lexer started
     // a command substitution at the second `$`, where the parser read `$$`.
     #[test]
     fn pid_before_paren_in_double_quotes() {
@@ -883,7 +882,7 @@ mod tests {
         );
     }
 
-    // Found by the `unparse` fuzz target: the parser reads the item `[{]=`
+    // The parser reads the item `[{]=`
     // as a plain value, but printed with its `{` quoted it had an index.
     #[test]
     fn index_shaped_array_item() {
@@ -901,7 +900,7 @@ mod tests {
         );
     }
 
-    // Found by the `unparse` fuzz target: the parser ends the subscript
+    // The parser ends the subscript
     // `[[}]` at its `]`, but the lexer looked on past the word for another.
     #[test]
     fn subscript_the_lexer_reads_on_past() {
@@ -911,7 +910,7 @@ mod tests {
         );
     }
 
-    // Found by the `unparse` fuzz target: the parser counted the `(` inside
+    // The parser counted the `(` inside
     // double quotes in a subscript, so it found no end to it.
     #[test]
     fn paren_in_double_quoted_subscript() {
@@ -921,7 +920,7 @@ mod tests {
         );
     }
 
-    // Found by the `unparse` fuzz target: `{,$}` joined a `$` before
+    // `{,$}` joined a `$` before
     // `${...}`, which left its text plain, and a marker byte in it then read
     // as a process substitution.
     #[test]

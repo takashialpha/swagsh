@@ -1,11 +1,4 @@
-//! `type` and `command` share this file rather than each getting their own:
-//! `command`'s default mode *runs* something (bypassing function lookup),
-//! which on its face is a different concern from `type`'s pure
-//! introspection; but `command -v`/`-V` really are introspection, and
-//! both builtins need the exact same "is NAME a builtin, a function, or a
-//! file on PATH" classification (`classify`/`Kind`/`find_in_path` below) to
-//! answer it. Keeping them together avoids either duplicating that logic
-//! or extracting it into a third file for two callers.
+//! `type` and `command`, which share the lookup of what a name runs.
 
 use anyhow::Result;
 use clap::Parser;
@@ -16,6 +9,7 @@ use crate::eval::Shell;
 use crate::jobs::ExitStatus;
 
 use super::Builtin;
+use super::cli::{operand_first, owned};
 
 enum Kind {
     Builtin,
@@ -125,16 +119,22 @@ pub struct CommandBuiltin {
     /// Print a fuller description of what would invoke COMMAND
     #[arg(short = 'V')]
     print_verbose: bool,
-    // COMMAND followed by its own argv, kept as one trailing field (like
-    // `exec`'s `command_and_args`) so a flag-shaped argument to COMMAND
-    // itself (`command grep -v x`) isn't misparsed as belonging to
-    // `command`.
+    // One field, as for `exec`: `command grep -v x` passes `-v` to grep.
     /// The command to run or describe, and its arguments
     #[arg(allow_hyphen_values = true, value_name = "COMMAND")]
     command_and_args: Vec<String>,
 }
 
 impl Builtin for CommandBuiltin {
+    fn quick(args: &[&str]) -> Option<Self> {
+        (!args.is_empty() && operand_first(args)).then(|| Self {
+            default_path: false,
+            print_word: false,
+            print_verbose: false,
+            command_and_args: owned(args),
+        })
+    }
+
     fn run(self, shell: &mut Shell) -> Result<ExitStatus> {
         let Some((name, rest)) = self.command_and_args.split_first() else {
             return Ok(ExitStatus::SUCCESS);
@@ -144,10 +144,7 @@ impl Builtin for CommandBuiltin {
             return describe_command(shell, name, self.print_verbose);
         }
 
-        // Bypassing function lookup is the entire point of `command`: a
-        // builtin still runs (`command cd` is still the `cd` builtin), but
-        // a same-named function is skipped in favor of PATH/builtin
-        // resolution, unlike plain `cd`.
+        // `command` skips functions, not builtins.
         if let Some(f) = crate::builtins::lookup_builtin(name) {
             let arg_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
             return f(shell, &arg_refs);
@@ -174,9 +171,7 @@ impl Builtin for CommandBuiltin {
     }
 }
 
-/// `command -v`/`-V`: unlike `type`, only the first match is ever reported
-/// (no `-a`), and `-v`'s output is a bare word rather than `type`'s "NAME
-/// is ..." sentence.
+/// `command -v`/`-V`: the first match only; `-v` prints a bare word.
 fn describe_command(shell: &mut Shell, name: &str, verbose: bool) -> Result<ExitStatus> {
     let Some(kind) = classify(name, &shell.env).into_iter().next() else {
         if verbose {

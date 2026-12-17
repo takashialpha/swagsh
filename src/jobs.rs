@@ -26,13 +26,9 @@ impl ExitStatus {
     }
 }
 
-/// Decodes a `waitpid`/`waitpgid` status for the two cases that end a wait
-/// loop: normal exit, or death by signal.
-///
-/// Death by signal is reported as `128 + signum`, the POSIX convention `$?`
-/// follows. Returns `None` for a stopped process, since `wait_for_pid` and
-/// `fg` each handle that case differently (job-table bookkeeping vs.
-/// terminal ownership).
+/// Decodes a `waitpid` status that ends a wait: an exit, or death by a
+/// signal as `128 + signum`. `None` for a stop, which callers handle
+/// differently.
 #[must_use]
 pub fn decode_wait_status(status: WaitStatus) -> Option<ExitStatus> {
     status

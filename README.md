@@ -98,35 +98,26 @@ Syntax highlighting, Tab completion (other programs' options too, from their man
 
 ## Performance
 
-Measured with `hyperfine --shell=none` on Linux x86-64, across a battery of
-workloads: interpretation-heavy loops, function calls and recursion,
-parameter expansion, `case`/glob pattern matching, real filesystem
-globbing, and process-spawn-heavy pipelines and command substitution.
+Median of 10 runs with `hyperfine --shell=none` on Linux x86-64; each
+workload is a small script looping over the one thing named.
 
-| Workload | vs bash |
-|:---|:---:|
-| Recursive function calls | **~6.6x faster** |
-| Parameter expansion (`${var...}`) | **~3.6x faster** |
-| Function calls | **~3.2x faster** |
-| Arithmetic/conditional loops | **~2.7x faster** |
-| `case`/glob pattern matching | **~2.5x faster** |
-| Real filesystem globbing | **~2.1x faster** |
-| Startup | **~1.4x faster** |
-| Pipelines, command substitution (process-spawn heavy) | **~1.2-1.4x faster** |
+| Workload | vs bash | vs dash |
+|:---|:---:|:---:|
+| Building a string (`s="$s$i,"`) | **~32x faster** | **~1.8x faster** |
+| `while read` over a file | **~5.2x faster** | ~1.4x slower |
+| Recursive function calls | **~4.5x faster** | ~1.1x slower |
+| Parameter expansion (`${x##*/}`, `${x/a/b}`, ...) | **~3.1x faster** | (dash lacks `${x/a/b}`) |
+| Arithmetic and `[ ]` loops | **~2.6x faster** | **~1.3x faster** |
+| `eval` and many distinct variables | **~2.6x faster** | **~3.8x faster** |
+| `case` pattern matching | **~2.7x faster** | **~1.2x faster** |
+| Function calls with a redirect | **~1.7x faster** | about even |
+| Command substitution (`$(...)`) | **~1.4x faster** | ~1.2x slower |
+| Startup (`-c :`) | **~1.25x faster** | ~1.2x slower |
+| Pipelines (`echo \| cat`) | about even | about even |
+| Parsing a 40,000-function script | ~1.1x slower | **~1.5x faster** |
 
-`dash` is the harder bar: hand-tuned C, no interpreter overhead to shave.
-swagsh wins outright there too on every interpretation-heavy workload
-above (loops, function calls, pattern matching, glob expansion,
-recursion), and sits within single-digit percent on the rest. The two
-categories where `dash` still comes out ahead (parsing a very large script,
-and a workload built around thousands of distinct variables) are real,
-modest, and understood: not a mystery to chase, just fork/exec and
-memory-layout mechanics that are hard to beat a decades-tuned C shell at.
-Against `busybox`'s `ash` (a statically-linked multi-call binary, structurally
-close to the fastest possible fork/exec cost) swagsh still wins the
-interpretation-heavy majority, trailing only on the narrow set of
-workloads that are almost pure process-spawn cost rather than
-interpretation.
+Where dash stays ahead, the cost is mostly `fork` and the kernel rather
+than interpretation.
 
 ---
 
@@ -365,17 +356,13 @@ when touching those modules.
 The syscall surface is deliberately confined, and `just boundaries` enforces it
 because Rust has no way to express it as a lint:
 
-- **`src/sys.rs` is the only place allowed to name `libc::`.** It holds the
-  four libc-like primitives rustix does not expose publicly (`fork`, `execve`,
-  `sigaction`, `sigprocmask`). rustix hid its `runtime` module behind a name it
-  says "will rotate periodically", so depending on that meant breaking on every
-  rustix release; keeping the FFI in one file is what made moving off it a
-  one-file change.
+- **`src/sys.rs` is the only place allowed to name `libc::`.** It holds what
+  rustix does not expose publicly (`fork`, `execve`, `sigaction`,
+  `sigprocmask`, and a few C library services).
 - **`src/fd.rs` owns every raw-descriptor conversion.** No `borrow_raw` or
   `from_raw_fd` outside it. Callers take its safe wrappers instead.
 
-Everything else goes through rustix's stable public API, which is worth using
-directly: it is the experimental `runtime` corner that moved, not the rest.
+Everything else goes through rustix's stable public API.
 
 The parser and other pure interpreter internals are fuzz-tested; see
 [`fuzz/README.md`](fuzz/README.md) for targets and how to run them.

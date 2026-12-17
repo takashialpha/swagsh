@@ -1,10 +1,6 @@
-# A command runner, not a build system: cargo already knows what is stale, and
-# a second layer of timestamps would only be another thing that can be wrong.
-#
-# Every command CI runs lives here, and CI calls these recipes rather than
-# spelling the flags out again, so a green local run and a green pipeline
-# cannot mean two different things. `fuzz/` needs its own recipes because it is
-# a standalone crate, not a workspace member (see fuzz/README.md).
+# Every command CI runs lives here, and CI calls these recipes, so a local
+# run and the pipeline check the same thing. `fuzz/` is a separate crate (see
+# fuzz/README.md), hence its own recipes.
 
 # list what there is to run
 default:
@@ -14,8 +10,7 @@ default:
 build target="":
     #!/bin/sh
     set -eu
-    # The release workflow needs an explicit target triple; a local build does
-    # not. Both go through here so the profile cannot differ between them.
+    # The release workflow passes a target triple; a local build does not.
     if [ -n "{{ target }}" ]; then
         cargo build --release --target "{{ target }}"
     else
@@ -45,12 +40,8 @@ deps:
 boundaries:
     #!/bin/sh
     set -eu
-    # `libc` is allowed in src/sys.rs and nowhere else. That module exists to
-    # be the single place holding the C library services rustix will not
-    # expose publicly, so that a future backend change stays a one-file edit.
-    # Nothing enforces this in the language, hence the grep.
-    # `grep -v ': *//'` drops comment lines: these modules explain themselves
-    # by naming the very APIs they wrap, and prose should not trip the check.
+    # `libc` is allowed in src/sys.rs only (see its module doc). Comment
+    # lines are skipped.
     stray=$(grep -rn 'libc::' src --include='*.rs' | grep -v ': *//' \
         | grep -v '^src/sys\.rs:' || true)
     if [ -n "$stray" ]; then
@@ -58,9 +49,8 @@ boundaries:
         echo "$stray" | sed 's/^/  /' >&2
         exit 1
     fi
-    # Raw file descriptors are fd.rs's business; everyone else takes the safe
-    # wrappers it exports. `borrow_raw`/`from_raw_fd` outside it means an
-    # unsafe fd conversion has leaked into ordinary code.
+    # Raw fd conversions belong in src/fd.rs; everything else uses its
+    # wrappers.
     stray=$(grep -rn 'borrow_raw\|from_raw_fd' src --include='*.rs' | grep -v ': *//' \
         | grep -vE '^src/(fd|sys)\.rs:' || true)
     if [ -n "$stray" ]; then
@@ -82,12 +72,9 @@ fuzz-list:
 fuzz target seconds="60":
     #!/bin/sh
     set -eu
-    # cargo-fuzz defaults `--target` to the triple it was itself built for,
-    # and prebuilt binaries (e.g. CI's install-action) are musl builds, which
-    # ASan rejects. Pin the real host triple instead.
-    # libFuzzer's default memory limit is 2 GiB. Brace expansion lets a short
-    # input make a program near the shell's cap (64 MiB of words), which
-    # takes close to that under ASan, so the limit is raised to 4 GiB.
+    # cargo-fuzz targets the triple it was built for, and prebuilt ones are
+    # musl, which ASan rejects: pin the host's. Brace expansion can reach its
+    # 64 MiB cap, near libFuzzer's 2 GiB default under ASan: allow 4 GiB.
     host=$(rustc +nightly -vV | sed -n 's/^host: //p')
     cargo +nightly fuzz run --target "$host" {{ target }} -- -max_total_time={{ seconds }} -rss_limit_mb=4096
 
@@ -95,10 +82,7 @@ fuzz target seconds="60":
 fuzz-all seconds="60":
     #!/bin/sh
     set -eu
-    # Read from cargo-fuzz rather than a list here, so a new target is picked
-    # up without editing this file.
-    # Pin the host triple and raise the memory limit for the same reasons as
-    # the `fuzz` recipe.
+    # Triple and memory limit as in `fuzz`.
     host=$(rustc +nightly -vV | sed -n 's/^host: //p')
     for t in $(cargo fuzz list --fuzz-dir fuzz); do
         echo "== $t =="
@@ -110,9 +94,8 @@ clean:
     #!/bin/sh
     set -eu
     cargo clean
-    # `fuzz/` is a separate crate, so the clean above never reaches it, and
-    # cargo-fuzz's corpus/artifacts/coverage are its own accumulation rather
-    # than cargo's: nothing but this removes them. See fuzz/README.md.
+    # fuzz/ is a separate crate, and its corpus/artifacts/coverage are not
+    # cargo's (see fuzz/README.md).
     cargo clean --manifest-path fuzz/Cargo.toml
     rm -rf fuzz/corpus fuzz/artifacts fuzz/coverage
     echo "removed target/, fuzz/target, fuzz/{corpus,artifacts,coverage}"

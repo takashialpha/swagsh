@@ -6,6 +6,7 @@ use crate::eval::Shell;
 use crate::jobs::ExitStatus;
 
 use super::Builtin;
+use super::cli::{lone_number, no_flags, operand_first, owned};
 use super::help::{Example, HandParsed, Help, HelpPage};
 
 #[derive(Parser)]
@@ -25,6 +26,15 @@ pub struct UnsetBuiltin {
 }
 
 impl Builtin for UnsetBuiltin {
+    fn quick(args: &[&str]) -> Option<Self> {
+        no_flags(args).then(|| Self {
+            variable: false,
+            function: false,
+            nameref: false,
+            names: owned(args),
+        })
+    }
+
     fn run(self, shell: &mut Shell) -> Result<ExitStatus> {
         let mut status = ExitStatus::SUCCESS;
         for name in &self.names {
@@ -79,26 +89,10 @@ fn unset_element(shell: &mut Shell, name: &str, index: &str) -> Result<()> {
     Ok(())
 }
 
-/// Not wired into `BUILTINS` via `dispatch::<SetOperandsBuiltin>` directly
-/// (unlike almost every other clap-backed builtin) because `set` is really
-/// three different jobs sharing one name, and clap alone can't do the
-/// leading-flags part at all, let alone tell all three apart:
-///
-/// - `set` with no arguments at all prints every variable.
-/// - `set -e`/`-x`/`-u`/`-o name`/`+e`/... (mixed `-`/`+` prefixes, toggling
-///   `errexit`/`xtrace`/`nounset`) has no clap equivalent: clap has no
-///   concept of a `+`-prefixed flag at all, so this is hand-scanned by
-///   `apply_set_flags` below, updating `shell` directly as a side effect
-///   before any clap parsing happens.
-/// - Whatever's left after that (real operands, or a lone `--`) replaces
-///   the positional parameters, and *that* part does go through clap
-///   normally, via `SetOperandsBuiltin`.
-///
-/// `set --` (an explicit `--` followed by zero operands) clears the
-/// positional parameters, while `set -e` alone (flags, no `--`, nothing
-/// after) does not touch them at all: both reduce to "nothing left" after
-/// flag-scanning, so `apply_set_flags` reports whether it actually saw a
-/// `--` to tell the two apart.
+/// `set` is three builtins: with no arguments it prints every variable;
+/// leading `-x`/`+x`/`-o name` flags (which clap cannot parse) set options;
+/// the rest, or everything after `--`, replaces the positional parameters,
+/// through clap. `set --` clears them, `set -e` alone does not.
 pub struct Set;
 
 impl Help for Set {
@@ -180,16 +174,9 @@ fn print_all_vars(shell: &mut Shell) -> Result<ExitStatus> {
     Ok(ExitStatus::SUCCESS)
 }
 
-/// Scans `args` for leading `-`/`+`-prefixed option flags, applying each to
-/// `shell` as it's recognized, and returns whatever's left (to be treated
-/// as operands) plus whether a `--` was the thing that ended the scan.
-///
-/// The POSIX options this shell implements are `-a`, `-b`, `-C`, `-e`,
-/// `-f`, `-m`, `-n`, `-u`, `-v` and `-x`, and bash's `-H`, plus their
-/// `-o`/`+o` long names
-/// (see [`OPTIONS`]). Accepting-and-ignoring the rest (`-h`, ...) would be
-/// a fake flag pretending to work, so an unrecognized one is a usage error
-/// (`invalid option`, exit 2) rather than a silent no-op.
+/// Applies the leading `-`/`+` options in `args` to `shell`, returning the
+/// rest and whether a `--` ended them. An option it does not implement is
+/// an error (exit 2), not ignored.
 fn apply_set_flags<'a>(shell: &mut Shell, args: &'a [&'a str]) -> Result<(&'a [&'a str], bool)> {
     let mut i = 0;
     let mut saw_double_dash = false;
@@ -201,9 +188,7 @@ fn apply_set_flags<'a>(shell: &mut Shell, args: &'a [&'a str]) -> Result<(&'a [&
             break;
         }
         if arg == "-" {
-            // Assign the rest to positional params; also turns off -x (the
-            // only one of the flags this bare form also disables that we
-            // implement).
+            // Bare `set -`: also turns off `-x`.
             shell.xtrace = false;
             i += 1;
             break;
@@ -431,6 +416,12 @@ impl Builtin for SetOperandsBuiltin {
         shell.env.set_positional_args(self.operands);
         Ok(ExitStatus::SUCCESS)
     }
+
+    fn quick(args: &[&str]) -> Option<Self> {
+        operand_first(args).then(|| Self {
+            operands: owned(args),
+        })
+    }
 }
 
 #[derive(Parser)]
@@ -457,5 +448,9 @@ impl Builtin for ShiftBuiltin {
         pos.drain(..n);
         shell.env.set_positional_args(pos);
         Ok(ExitStatus::SUCCESS)
+    }
+
+    fn quick(args: &[&str]) -> Option<Self> {
+        lone_number(args, |count| Some(Self { count }))
     }
 }

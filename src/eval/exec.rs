@@ -116,10 +116,7 @@ impl Shell {
         let (pgid, pids) = self.spawn_pipeline(pipeline)?;
         self.last_bg_pid = pids.last().copied();
         let job_id = self.jobs.add(pgid, pids, label);
-        // A backgrounded job's `[N] PID` is only announced under job
-        // control (monitor mode), which is on by default for interactive
-        // shells and off for `-c`/script runs; match that instead of
-        // always printing it.
+        // `[N] PID` is announced only under job control, as in other shells.
         if self.monitor {
             eprintln!("[{job_id}] {pgid}");
         }
@@ -191,12 +188,9 @@ impl Shell {
         Ok(ExitStatus::SUCCESS)
     }
 
-    /// Forks every stage of `pipeline`, wiring each stage's stdout to the
-    /// next stage's stdin via a pipe, and (under job control) placing them
-    /// all in one process group. Returns the first stage's pid, which is
-    /// that group's id under job control, and the pids of every forked stage,
-    /// in pipeline order. Shared by `run_pipeline` (waits synchronously) and
-    /// `run_pipeline_async` (registers a background job and returns).
+    /// Forks every stage of `pipeline`, piped together and, under job control,
+    /// in one process group. Returns the first pid (the group's id) and all of
+    /// them, in order.
     fn spawn_pipeline(&mut self, pipeline: &Pipeline) -> Result<(Pid, Vec<Pid>)> {
         let (pgid, pids, _) = self.spawn_stages(pipeline, pipeline.commands.len())?;
         Ok((pgid, pids))
@@ -286,15 +280,10 @@ impl Shell {
         Ok(status)
     }
 
-    /// Forks one pipeline stage.
-    ///
-    /// `unused_pipe_end` is the read end of the pipe this stage *writes* into.
-    /// That pipe has to exist before the fork, so the child inherits both of
-    /// its ends, and the child must drop the read end: nothing here reads from
-    /// it, and while it stays open the pipe still has a reader. The kernel
-    /// then never raises `SIGPIPE` when the next stage exits, so a writer that
-    /// outlives its reader (`yes | head -1`, `seq 1 100000 | head -1`) fills
-    /// the pipe and blocks on the write forever instead of dying.
+    /// Forks one pipeline stage. The child closes `unused_pipe_end`, the read
+    /// end of the pipe it writes to: while that stays open the pipe has a
+    /// reader, so `yes | head -1` would block forever instead of getting
+    /// `SIGPIPE`.
     fn fork_command(
         &mut self,
         cmd: &Command,
@@ -348,14 +337,9 @@ impl Shell {
         }
     }
 
-    /// Runs a `SimpleCmd` to completion inside a forked pipeline-stage
-    /// child, returning its exit code. Resolution (word expansion, alias
-    /// substitution, builtin/function/external lookup) is shared with the
-    /// top-level `Shell::run_simple` path via `resolve_simple`; this
-    /// function only decides how to *run* what was resolved, since a
-    /// disposable forked child runs things differently than the continuing
-    /// shell process does: assignments are exported (not scoped/restored)
-    /// and external commands are exec'd directly instead of forked again.
+    /// Runs a `SimpleCmd` to completion in a forked pipeline stage. Resolved as
+    /// in `run_simple`; a child that is about to exit exports its assignments
+    /// rather than restoring them, and execs programs without forking again.
     fn exec_simple_in_child(&mut self, sc: &SimpleCmd) -> i32 {
         if let Err(e) = self.apply_redirects(&sc.redirects) {
             emit(e);
@@ -408,12 +392,8 @@ impl Shell {
         }
     }
 
-    /// `pub` rather than `pub(super)` (the norm for this `impl Shell` block)
-    /// so the `command` builtin can run its resolved external command
-    /// through the same fork/job-control path as every other external
-    /// command, without duplicating it: `command` deliberately skips
-    /// *function* lookup but still needs the exact same spawn/wait/
-    /// foreground-pgid handling as an ordinary external command.
+    /// `pub` for the `command` builtin, which skips functions but runs programs
+    /// the same way.
     ///
     /// # Errors
     ///
@@ -517,12 +497,8 @@ impl Shell {
         Some(found)
     }
 
-    /// The `exec` builtin's no-COMMAND form applies its redirections
-    /// permanently to the current shell instead of scoping them to a single
-    /// call, the one case where `exec` doesn't replace the process image at
-    /// all. Called directly from `run_builtin` instead of going through the
-    /// usual `with_redirects`-wrapped `BuiltinFn` dispatch, since that
-    /// always restores the original fds once the call returns.
+    /// `exec` without COMMAND: its redirects stay applied to the shell, which
+    /// `with_redirects` would undo.
     pub(super) fn run_exec_builtin(
         &mut self,
         args: &[&str],
@@ -743,16 +719,10 @@ impl Shell {
                     move_fd(fd, r.fd)?;
                 }
                 RedirectKind::Dup => {
-                    // Expanded as a word rather than matched against
-                    // `Word::Literal`: `>&$fd` is an ordinary word, and the
-                    // literal-only match silently dropped the redirect for
-                    // anything else, leaving output on the original
-                    // descriptor with no error at all.
+                    // Expanded, so `>&$fd` works.
                     let target = self.expand_word_to_string(&r.target)?;
                     if target == "-" {
-                        // POSIX `>&-`/`<&-`: close the descriptor outright, and
-                        // quietly do nothing when it was not open to begin
-                        // with (see `close_if_open`).
+                        // `>&-`: close it; not an error when it was not open.
                         close_if_open(r.fd);
                     } else {
                         let target_fd: RawFd = target
@@ -783,12 +753,7 @@ impl Shell {
                     write_herestring(&content)?;
                 }
                 RedirectKind::HereString => {
-                    // `<<<`'s operand is an ordinary word by the time it
-                    // gets here (`parser::parse_redirect` already ran it
-                    // through the normal word-decomposition path), so it
-                    // just needs the normal word-expansion + a trailing
-                    // newline (always appended, even if the word already
-                    // ends with its own).
+                    // `<<<word`: the expanded word and a newline.
                     let mut content = self.expand_word_to_string(&r.target)?;
                     if !content.ends_with('\n') {
                         content.push('\n');
@@ -852,12 +817,8 @@ fn write_herestring(content: &str) -> Result<()> {
     Ok(())
 }
 
-/// Best-effort reconstruction of a pipeline's source text for job-control
-/// display (`[1]+  Running    sleep 5`, `jobs`, ...). The AST doesn't keep
-/// the original source span, so this rebuilds something close to it from
-/// the parsed words instead of the generic `"N commands"` placeholder that
-/// gave every backgrounded job the same uninformative label regardless of
-/// what it actually ran.
+/// Rebuilds a pipeline's text for job listings (`[1]+  Running  sleep 5`):
+/// the AST keeps no source span.
 fn describe_pipeline(pipeline: &Pipeline) -> String {
     let body = pipeline
         .commands
@@ -918,11 +879,8 @@ fn describe_word(word: &Word) -> String {
     }
 }
 
-/// `display_argv0`, when given, is what the exec'd program sees as its own
-/// `argv[0]` (`exec -a name`/`-l`) instead of whatever name/path was used to
-/// locate it on disk; those are independent by design in every Unix exec
-/// family. `empty_env` is `exec -c`: run with no inherited environment at
-/// all rather than the shell's own.
+/// `display_argv0` is what the program sees as `argv[0]` (`exec -a`/`-l`);
+/// `empty_env` is `exec -c`.
 fn execvp_path(
     argv: &[CString],
     display_argv0: Option<&CString>,
@@ -1029,13 +987,9 @@ fn exec_failure_status(e: &anyhow::Error) -> i32 {
     e.downcast_ref::<ExecFailure>().map_or(127, |f| f.status)
 }
 
-/// Moves a freshly opened descriptor onto the slot the redirection names,
-/// dropping the original.
-///
-/// The `fd == target` guard is the whole point: the kernel hands out the
-/// lowest free descriptor, so `exec 3>file` in a shell holding only 0-2 gets
-/// exactly fd 3 back. `dup2(3, 3)` is a documented no-op, and closing the
-/// original afterwards would then close the redirection itself.
+/// Moves a newly opened fd onto the one the redirect names. The open may
+/// already have returned that fd (`exec 3>f` with 3 free), and closing it
+/// then would undo the redirect.
 fn move_fd(fd: RawFd, target: RawFd) -> Result<()> {
     if fd == target {
         return Ok(());

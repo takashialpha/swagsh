@@ -17,10 +17,6 @@ use super::{LoopSignal, Shell, is_break, is_continue, is_return, loop_signal_lev
 impl Shell {
     pub(super) fn run_and_or(&mut self, aol: &AndOrList) -> Result<ExitStatus> {
         let items = &aol.items;
-        // The parser never emits an empty `items`, but `AndOrList` is an
-        // ordinary struct with public fields, so an empty one would reach
-        // the `items.len() - 1` below and underflow instead of harmlessly
-        // doing nothing.
         let Some(last_index) = items.len().checked_sub(1) else {
             return Ok(ExitStatus::SUCCESS);
         };
@@ -66,14 +62,8 @@ impl Shell {
             }
         }
         self.last_status = status;
-        // `set -e` only applies when the chain's syntactically *last* item
-        // is the one that actually ran and produced `status`: e.g.
-        // `false && true` never runs `true` at all (short-circuited), so
-        // even though `false` failed and `status` reflects that, this
-        // doesn't exit here since the command that failed wasn't the
-        // list's last one. Every earlier item's failure is likewise
-        // "explicitly tested" by the `&&`/`||` that follows it, whether or
-        // not the rest of the chain ran.
+        // `set -e` looks only at the list's last command, if it ran: the
+        // operators test the ones before.
         if last_executed == last_index {
             self.check_errexit(status, last_negated);
         }
@@ -106,12 +96,8 @@ impl Shell {
         Ok(ExitStatus::SUCCESS)
     }
 
-    /// Runs an `if`/`elif`/`while`/`until` condition list with `set -e`
-    /// suppressed for its whole duration (`condition_depth`), not just its
-    /// last statement: e.g. `if false; true; then :; fi` under `-e`
-    /// doesn't exit even though `false` isn't the part `if` actually
-    /// tests, so the exemption covers every statement in the list, not
-    /// only the one whose status matters.
+    /// Runs an `if`/`while`/`until` condition with `set -e` off for all of it,
+    /// not just its last command.
     fn run_condition(&mut self, condition: &[AndOrList]) -> Result<ExitStatus> {
         self.condition_depth += 1;
         let result = self.run_list(condition);
@@ -120,10 +106,7 @@ impl Shell {
     }
 
     pub(super) fn run_for(&mut self, fc: &ForClause) -> Result<ExitStatus> {
-        // `expand_words`, not a flatten of per-word `expand_word`: a `for`
-        // list is a word list exactly like a command's arguments, so an
-        // unquoted `$v` or `$(...)` in it undergoes IFS field splitting,
-        // which only `expand_words` does.
+        // Split and globbed like a command's arguments.
         let items = self.expand_words(&fc.items)?;
 
         self.loop_depth += 1;

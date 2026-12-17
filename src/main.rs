@@ -106,15 +106,8 @@ fn apply_set_options(shell: &mut Shell, options: &[String]) {
     }
 }
 
-/// Parses and (unless `--dry-run`) runs `src`, exiting with the program's
-/// status. Parse and execution errors go through `errfmt::emit`, the same
-/// path the interactive REPL uses, instead of being left to propagate via
-/// `?` to `main`'s default `Result` handler: that would print them as
-/// `Error: <Debug>` (a different prefix than the rest of swagsh's output,
-/// and without `emit`'s `(os error N)` stripping). Errors that don't fork
-/// (a builtin's or a shell function's own errors, since `run_builtin` and
-/// `run_function` run in this same process) take exactly this path, so
-/// skipping it here left them unformatted for `-c` and script invocations.
+/// Parses and runs `src` (unless `--dry-run`) and exits with its status.
+/// Errors go through `errfmt::emit`, as at the prompt, not `main`'s `Error:`.
 fn run_and_exit(shell: &mut Shell, src: &str, cli: &Cli) -> Result<()> {
     if cli.no_execute {
         if let Err(e) = parser::parse(src) {

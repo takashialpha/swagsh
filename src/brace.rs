@@ -1,10 +1,8 @@
 //! Brace expansion, as in bash: `a{b,c}d` is `abd acd`, `{1..5}` is
 //! `1 2 3 4 5`, `{a..e..2}` is `a c e`.
 //!
-//! It depends only on a word's text, never on a variable's value, so the
-//! parser does it, on the lexed text of each word: quoted text and
-//! expansions (`${...}`, `$(...)`) are left alone, and what comes out is
-//! parsed as words in the usual way.
+//! It needs no variable values, so the parser does it on each word's lexed
+//! text, leaving quotes and expansions alone.
 
 use crate::lexer::{QUOTE_END, QUOTE_START, quoted_end};
 

@@ -35,11 +35,8 @@ thread_local! {
     static BYTE_ORDER: Cell<bool> = const { Cell::new(true) };
 }
 
-/// Makes `locale` the one later sorts follow.
-///
-/// Before a named locale, a change still pending is applied first, so that
-/// an unknown one leaves the order the previous one set, as it leaves the C
-/// library's.
+/// Makes `locale` the one later sorts follow. A pending change is applied
+/// first, so an unknown locale keeps the previous order, as libc does.
 pub fn select(locale: &str) {
     if matches!(locale, "" | "C" | "POSIX" | "C.UTF-8" | "C.utf8") {
         PENDING.set(Pending::Bytes);

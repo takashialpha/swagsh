@@ -8,9 +8,7 @@ use crate::jobs::{ExitStatus, JobState, Waited};
 
 use super::Builtin;
 
-/// Resolves a `wait` operand (`%N` or a bare pid) to a job-table id: unlike
-/// `fg`/`bg`'s `%job`-only argument, `wait` also accepts a raw pid, and that
-/// pid may be any stage of a pipeline job, not just its process-group leader.
+/// A `wait` operand, `%N` or the pid of any process of a job, as a job id.
 fn find_job_by_pid_or_spec(shell: &Shell, spec: &str) -> Option<usize> {
     if let Some(id_str) = spec.strip_prefix('%') {
         let id: usize = id_str.parse().ok()?;

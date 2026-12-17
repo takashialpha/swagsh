@@ -1,12 +1,6 @@
-//! `clap`-based flag parsing for [`super::Builtin`] implementations.
-//!
-//! Builtins take POSIX-style single-dash flags (`cd -L`, `read -r -p`, ...),
-//! not a full CLI-app argument model, so [`parse_args`] strips `clap`'s
-//! defaults down to that shape: no `--version`, `argv[0]` omitted (builtins
-//! are already matched by name before their handler runs), and errors
-//! reformatted to a single line on the builtin's own name instead of
-//! clap's multi-paragraph "Usage: ..." block. `-h` and `--help` show the
-//! builtin's help page, the one `help NAME` shows.
+//! clap parsing for [`super::Builtin`]s, cut down to builtin shape: no
+//! `--version` or `argv[0]`, one-line errors on the builtin's name, and
+//! `-h`/`--help` showing its `help` page.
 use anyhow::Result;
 use clap::{Command, Parser, error::ErrorKind};
 
@@ -15,31 +9,19 @@ use crate::errfmt::emit;
 use crate::eval::Shell;
 use crate::jobs::ExitStatus;
 
-/// Outcome of parsing a builtin's arguments: the parsed struct, a request
-/// for its help page (`-h`, `--help`), or a bad-flag usage error already
-/// printed.
-///
-/// Kept distinct from a builtin's own runtime errors (a bad directory, a
-/// missing file, ...) so [`dispatch`] can give usage mistakes the
-/// conventional exit status 2 while runtime failures still get 1, the same
-/// distinction most Unix tools make.
+/// The parsed builtin, a request for its help page, or a usage error,
+/// already printed, which gets status 2 rather than a failure's 1.
 pub enum ParsedArgs<T> {
     Ok(T),
     Help,
     UsageError,
 }
 
-/// Adapts any [`Builtin`] into the plain
-/// `fn(&mut Shell, &[&str]) -> Result<ExitStatus>` shape the `BUILTINS`
-/// lookup table stores.
-///
-/// `dispatch::<CdBuiltin>` slots directly into that
-/// table in place of a hand-written wrapper function.
-///
-/// # Errors
-///
-/// Returns an error if the builtin itself fails.
+/// Runs any [`Builtin`] as a `BuiltinFn`, for the builtins table.
 pub fn dispatch<B: Builtin>(shell: &mut Shell, args: &[&str]) -> Result<ExitStatus> {
+    if let Some(b) = B::quick(args) {
+        return b.run(shell);
+    }
     match parse_args::<B>(args)? {
         ParsedArgs::Ok(b) => b.run(shell),
         ParsedArgs::Help => {
@@ -51,6 +33,37 @@ pub fn dispatch<B: Builtin>(shell: &mut Shell, args: &[&str]) -> Result<ExitStat
     }
 }
 
+/// Whether no argument could be a flag, so clap would take them all as
+/// operands.
+pub(super) fn no_flags(args: &[&str]) -> bool {
+    !args.iter().any(|a| a.starts_with('-'))
+}
+
+/// Whether the first argument, if any, is an operand: for a builtin whose
+/// operands run to the end (`trailing_var_arg`), clap looks for no flags
+/// after it.
+pub(super) fn operand_first(args: &[&str]) -> bool {
+    args.first().is_none_or(|a| !a.starts_with('-'))
+}
+
+/// Builds a builtin that takes one optional number (`return 3`, `shift`)
+/// with `make`, when that is all `args` holds.
+pub(super) fn lone_number<N: std::str::FromStr, T>(
+    args: &[&str],
+    make: impl FnOnce(Option<N>) -> Option<T>,
+) -> Option<T> {
+    match args {
+        [] => make(None),
+        [n] => make(Some(n.parse().ok()?)),
+        _ => None,
+    }
+}
+
+/// `args` as owned strings, for a builtin's operand list.
+pub(super) fn owned(args: &[&str]) -> Vec<String> {
+    args.iter().map(|&a| a.to_owned()).collect()
+}
+
 pub(super) fn command_for<T: Parser>() -> Command {
     T::command()
         .no_binary_name(true)
@@ -58,17 +71,7 @@ pub(super) fn command_for<T: Parser>() -> Command {
         .styles(super::help::STYLES)
 }
 
-/// Parses `args` as `T`, using `T`'s own command name for error text.
-///
-/// `exec` calls this directly (see `Shell::run_exec_builtin`) instead of
-/// going through the normal [`dispatch`]/`with_redirects` path: a bare
-/// `exec` (no COMMAND) must keep its redirects applied permanently instead
-/// of scoping them to one call, something the generic dispatch flow has no
-/// way to ask for.
-///
-/// # Errors
-///
-/// Returns an error if `T::from_arg_matches` fails after a successful parse.
+/// Parses `args` as `T`, naming `T` in errors.
 pub fn parse_args<T: Parser>(args: &[&str]) -> Result<ParsedArgs<T>> {
     let cmd = command_for::<T>();
     let name = cmd.get_name().to_owned();

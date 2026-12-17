@@ -6,15 +6,14 @@ use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr
 
 use crate::errfmt::strerror;
 use crate::eval::{ExpandedAssign, ExpandedValue, Shell};
-use crate::fd::{read_raw, seek_back};
+use crate::fd::{read_buffered, read_raw};
 use crate::jobs::ExitStatus;
 use rustix::fd::RawFd;
 
 use super::Builtin;
 
-/// Toggles the terminal's `ECHO` flag off for the duration of `read -s`,
-/// restoring it on drop regardless of how the caller returns (including via
-/// `?`). A no-op when stdin isn't a terminal.
+/// Turns terminal echo off for `read -s`, back on when dropped; a no-op
+/// when stdin is not a terminal.
 struct EchoGuard(Option<Termios>);
 
 impl EchoGuard {
@@ -28,10 +27,7 @@ impl EchoGuard {
         Self(Some(saved))
     }
 
-    /// Whether this guard actually suppressed terminal echo (stdin is a
-    /// real terminal), as opposed to being a no-op because stdin is piped:
-    /// the caller only owes the user a compensating newline in the former
-    /// case, since piped input was never echoed in the first place.
+    /// Whether echo was turned off, so the user's newline was not shown.
     const fn is_active(&self) -> bool {
         self.0.is_some()
     }
@@ -45,50 +41,39 @@ impl Drop for EchoGuard {
     }
 }
 
-/// Reads raw bytes from descriptor `fd` up to (and excluding) `delim`,
-/// never consuming input past it, which would strand what a later command
-/// (or a second `read`) still needs: a file is read in blocks and its
-/// offset moved back over what was not used, anything else (a pipe, a
-/// terminal) one byte at a time. In non-raw mode, a backslash immediately
-/// before `delim` escapes it: both bytes are dropped and reading continues,
-/// matching a shell's usual backslash-newline continuation but generalized
-/// to `-d`'s delimiter.
-///
-/// Returns the bytes read and whether `delim` was actually seen (`false`
-/// means EOF cut the read short, the caller's cue to report failure while
-/// still assigning whatever partial data came through).
+/// Reads `fd` up to `delim`, never past it, which would take input a later
+/// reader needs: a file a block at a time with the rest kept for later (see
+/// [`read_buffered`]), anything else a byte at a time. Unless `raw`, a
+/// backslash before `delim` escapes it, and both are dropped. Also returns
+/// whether `delim` was seen, rather than the end of input.
 pub(super) fn read_until_delim(
     fd: RawFd,
     delim: u8,
     raw: bool,
 ) -> std::io::Result<(Vec<u8>, bool)> {
     let mut out = Vec::new();
-    let mut block = [0u8; 512];
-    // Probed with an empty seek: only a file can take its input back.
-    let size = if seek_back(fd, 0) { block.len() } else { 1 };
-    loop {
-        let n = match read_raw(fd, &mut block[..size]) {
-            Ok(0) => return Ok((out, false)),
-            Ok(n) => n,
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(e) => return Err(e.into()),
-        };
-        let mut i = 0;
-        while i < n {
-            let b = block[i];
-            i += 1;
+    let mut take = |block: &[u8]| {
+        for (i, &b) in block.iter().enumerate() {
             if b != delim {
                 out.push(b);
-                continue;
-            }
-            if !raw && out.last() == Some(&b'\\') {
+            } else if !raw && out.last() == Some(&b'\\') {
                 out.pop();
-                continue;
+            } else {
+                return Some(i + 1);
             }
-            if i < n {
-                seek_back(fd, n - i);
-            }
-            return Ok((out, true));
+        }
+        None
+    };
+    if let Some(found) = read_buffered(fd, &mut take) {
+        return Ok((out, found?));
+    }
+    let mut byte = [0u8];
+    loop {
+        match read_raw(fd, &mut byte) {
+            Ok(0) => return Ok((out, false)),
+            Ok(_) if take(&byte).is_some() => return Ok((out, true)),
+            Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
         }
     }
 }
@@ -186,6 +171,34 @@ pub struct ReadBuiltin {
 }
 
 impl Builtin for ReadBuiltin {
+    /// `read NAME...` and `read -r NAME...`, the usual forms.
+    fn quick(args: &[&str]) -> Option<Self> {
+        let mut quick = Self {
+            raw: false,
+            prompt: None,
+            silent: false,
+            delim: None,
+            array: None,
+            names: Vec::new(),
+        };
+        for &arg in args {
+            match arg.strip_prefix('-') {
+                None => quick.names.push(arg.to_owned()),
+                Some(flags) if !flags.is_empty() => {
+                    for flag in flags.chars() {
+                        match flag {
+                            'r' => quick.raw = true,
+                            's' => quick.silent = true,
+                            _ => return None,
+                        }
+                    }
+                }
+                Some(_) => return None,
+            }
+        }
+        Some(quick)
+    }
+
     fn run(self, shell: &mut Shell) -> Result<ExitStatus> {
         let delim = self
             .delim
@@ -204,9 +217,7 @@ impl Builtin for ReadBuiltin {
         if echo_guard.is_some_and(|g| g.is_active()) {
             shell.outln("")?;
         } else if hit_delim && delim == b'\n' {
-            // No `-s`, so the terminal's own local echo already showed the
-            // newline the user typed to submit this line; nothing of ours
-            // to flush, but the cursor really is at a fresh line now.
+            // Without `-s`, the terminal echoed the user's newline.
             shell.note_stdout("\n");
         }
         let line = String::from_utf8_lossy(&raw_bytes).into_owned();

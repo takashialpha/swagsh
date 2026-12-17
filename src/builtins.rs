@@ -44,19 +44,18 @@ impl std::fmt::Display for BuiltinFailed {
 
 impl std::error::Error for BuiltinFailed {}
 
-/// The alternative to [`BuiltinFn`] for a builtin whose flags are worth
-/// real parsing.
-///
-/// A `clap`-derived struct that carries its own name, flags,
-/// and help text (via `#[command(name = "...")]`/`#[arg(...)]`) and knows
-/// how to run itself. `dispatch::<T>` adapts any `T: Builtin` back into a
-/// plain `BuiltinFn`, so the struct is the entire builtin: no separate
-/// wrapper function to keep in sync with it.
+/// A builtin whose flags clap parses: the struct holds its name, flags and
+/// help text, and runs itself. `dispatch::<T>` makes it a `BuiltinFn`.
 pub trait Builtin: clap::Parser {
-    /// # Errors
-    ///
-    /// Returns an error if the builtin fails.
     fn run(self, shell: &mut Shell) -> anyhow::Result<ExitStatus>;
+
+    /// Parses the common flag-free call without clap, whose parse costs
+    /// more than most builtins' work. `None` defers to clap; only answer
+    /// where clap would give the same result.
+    #[must_use]
+    fn quick(_args: &[&str]) -> Option<Self> {
+        None
+    }
 
     /// Examples for its `help` page, beyond what clap describes.
     #[must_use]
@@ -74,11 +73,9 @@ pub trait Builtin: clap::Parser {
 /// A builtin's help page, for the builtins table.
 pub type HelpFn = fn() -> HelpPage;
 
-// Sorted table: binary search in lookup_builtin requires strict lexicographic order.
-// Each entry is a builtin's name, how to run it, and its help page. A builtin
-// is either a `Builtin` flag struct, run through `dispatch`, or a
-// `HandParsed` type for one whose argument grammar isn't clap-shaped (each
-// such case is documented at its definition), run through `hand_parsed`.
+// Sorted by name, for `lookup_builtin`'s binary search: each builtin's name,
+// how to run it (`dispatch` for a `Builtin`, `hand_parsed` for a
+// `HandParsed` one), and its help page.
 pub static BUILTINS: &[(&str, BuiltinFn, HelpFn)] = &[
     (
         ".",
@@ -301,10 +298,6 @@ pub static BUILTINS: &[(&str, BuiltinFn, HelpFn)] = &[
 
 /// Reads one line from descriptor `fd`, as `read -r` does, without the
 /// newline; and whether the line ended in one rather than at end of input.
-///
-/// # Errors
-///
-/// Returns an error if the read fails.
 pub fn read_line(fd: i32) -> std::io::Result<(Vec<u8>, bool)> {
     read::read_until_delim(fd, b'\n', true)
 }

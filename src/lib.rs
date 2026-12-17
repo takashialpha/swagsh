@@ -1,16 +1,5 @@
-//! swagsh as a library: `main.rs` is a thin binary wrapper around this.
-//! Exists so `parser`/`expand` (and anything else worth exercising in
-//! isolation) can be linked against directly, without going through a
-//! process boundary; a `cargo fuzz` target against `parser::parse` is the
-//! motivating case (see `fuzz/`), but the same split is also just the
-//! ordinary way to make a Rust binary's internals testable.
-//!
-//! Only what those two consumers actually reach is `pub`: `main.rs` needs
-//! `cli`/`env`/`errfmt`/`eval`/`parser`/`repl`/`signal`/`stdin_script`, and the fuzz
-//! targets need `ast`, `brace`, `expand`, `parser`, `repl` and `unparse`.
-//! Everything else is `pub(crate)`, so
-//! the interpreter's internals are not load-bearing API that a change has
-//! to stay compatible with.
+//! swagsh as a library, for `main.rs` and the fuzz targets (`fuzz/`): only
+//! the modules they use are `pub`.
 
 pub mod ast;
 pub mod brace;

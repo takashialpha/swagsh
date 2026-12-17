@@ -1,10 +1,8 @@
 use std::fmt;
 
-// UTF-8 byte classification used by the lexer to handle multi-byte characters.
-// Any byte >= 0x80 is part of a multi-byte sequence: start bytes are 0xC0-0xFF,
-// continuation bytes are 0x80-0xBF. ASCII is 0x00-0x7F (< 0x80).
-const UTF8_CONT_START: u8 = 0x80; // first continuation byte
-const UTF8_CONT_END: u8 = 0xBF; // last continuation byte
+// Bytes from 0x80 up are part of a multi-byte UTF-8 character.
+const UTF8_CONT_START: u8 = 0x80;
+const UTF8_CONT_END: u8 = 0xBF;
 
 // Sentinels used to communicate single-quote boundaries to decompose_word.
 // The same characters in the source are written backslash-escaped (see
@@ -22,10 +20,6 @@ pub const QUOTE_END_BYTE: u8 = QUOTE_END as u8;
 pub const fn is_marker(b: u8) -> bool {
     matches!(b, 0x01..=0x03)
 }
-
-// ---------------------------------------------------------------------------
-// Token types
-// ---------------------------------------------------------------------------
 
 /// Every syntactic atom the shell lexer can emit.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,19 +151,13 @@ impl fmt::Display for Token {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Lexer errors
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LexError {
     pub line: usize,
     pub col: usize,
     pub msg: &'static str,
-    /// Set when this error means "ran out of source before a quote or
-    /// substitution closed" rather than a genuinely malformed construct;
-    /// the REPL uses this to tell "keep reading more lines" (an unclosed
-    /// `'`/`"`/`$(`/`${`/`` ` `` at end of input) apart from a hard error.
+    /// Input ran out inside a quote or substitution, so the REPL reads another
+    /// line rather than reporting an error.
     pub incomplete: bool,
 }
 
@@ -180,10 +168,6 @@ impl fmt::Display for LexError {
 }
 
 impl std::error::Error for LexError {}
-
-// ---------------------------------------------------------------------------
-// Lexer state machine
-// ---------------------------------------------------------------------------
 
 pub struct Lexer<'src> {
     src: &'src [u8],
@@ -283,10 +267,6 @@ impl<'src> Lexer<'src> {
         (self.line, self.col)
     }
 
-    // ------------------------------------------------------------------
-    // Cursor helpers
-    // ------------------------------------------------------------------
-
     #[inline]
     fn peek(&self) -> Option<u8> {
         self.src.get(self.pos).copied()
@@ -332,31 +312,17 @@ impl<'src> Lexer<'src> {
         }
     }
 
-    /// Push a complete UTF-8 scalar to `buf`.
-    ///
-    /// Call this after `advance()` has consumed the first byte of the sequence
-    /// and returned it. `start` must be `self.pos - 1` (the byte just consumed).
-    /// Continuation bytes (0x80-0xBF) are consumed and the full sequence is
-    /// appended to `buf` as a valid UTF-8 str slice.
-    ///
-    /// SAFETY: `self.src` is from a valid `&str`, so any run of bytes starting
-    /// with a non-continuation byte and followed only by continuation bytes is
-    /// a complete, valid UTF-8 scalar. Slicing at these positions is safe.
+    /// Pushes the UTF-8 character whose first byte, at `start`, `advance` just
+    /// returned.
     #[inline]
     fn push_utf8(&mut self, buf: &mut String, start: usize) {
         while matches!(self.peek(), Some(UTF8_CONT_START..=UTF8_CONT_END)) {
             self.advance();
         }
-        // SAFETY: `self.src` is from a valid `&str`, so any run of bytes
-        // starting with a non-continuation byte and followed only by
-        // continuation bytes is a complete, valid UTF-8 scalar; slicing at
-        // these positions is safe.
+        // SAFETY: `src` came from a `&str`, and this slice runs from a lead byte
+        // through its continuation bytes: one whole character.
         buf.push_str(unsafe { std::str::from_utf8_unchecked(&self.src[start..self.pos]) });
     }
-
-    // ------------------------------------------------------------------
-    // Whitespace & comments
-    // ------------------------------------------------------------------
 
     fn skip_whitespace(&mut self) {
         while let Some(b) = self.peek() {
@@ -381,10 +347,6 @@ impl<'src> Lexer<'src> {
             self.advance();
         }
     }
-
-    // ------------------------------------------------------------------
-    // Quoted regions
-    // ------------------------------------------------------------------
 
     /// The rest of a `'...'` string, after its opening quote, as it stands.
     fn lex_single_quoted(&mut self, buf: &mut String) -> Result<(), LexError> {
@@ -436,12 +398,8 @@ impl<'src> Lexer<'src> {
                         buf.push('\\');
                     }
                 },
-                // A `$(...)`/`${...}` here can itself contain quotes (e.g.
-                // `"result: $(echo "nested")"`), so it has to be lexed with
-                // the same nested-quote/paren-depth tracking used at the
-                // top level, not treated as literal text: otherwise the
-                // inner `"` reads as this string's own closing quote and
-                // cuts everything short.
+                // `$(...)` and `${...}` can hold quotes of their own (`"$(echo "x")"`),
+                // so they are lexed as at top level, not as string text.
                 Some(b'$') => match self.peek() {
                     Some(b'(') => {
                         self.advance();
@@ -540,10 +498,6 @@ impl<'src> Lexer<'src> {
         Ok(())
     }
 
-    // ------------------------------------------------------------------
-    // Here-document
-    // ------------------------------------------------------------------
-
     fn lex_heredoc(&mut self, strip_tabs: bool) -> Result<Token, LexError> {
         self.skip_whitespace();
         let mut delim = String::new();
@@ -559,11 +513,7 @@ impl<'src> Lexer<'src> {
                     self.lex_single_quoted(&mut delim)?;
                     quoted = true;
                 }
-                // POSIX: if *any* character of the delimiter word is
-                // quoted, the body is not expanded. Single quotes already
-                // set this; double quotes and a backslash escape are the
-                // other two spellings and were both being missed, so
-                // `<<"EOF"` wrongly expanded `$VAR` in the body.
+                // POSIX: if any part of the delimiter is quoted, the body is not expanded.
                 Some(b'"') => {
                     self.advance();
                     let start = delim.len();
@@ -583,10 +533,7 @@ impl<'src> Lexer<'src> {
                     }
                     quoted = true;
                 }
-                // `b as char` on a lead byte would mangle a non-ASCII
-                // delimiter into mojibake (`é` became `Ã©`), which then
-                // never matched the properly decoded body line and ran the
-                // here-document to end of input.
+                // Decoded whole, so a non-ASCII delimiter matches its line.
                 Some(b) if b < UTF8_CONT_START => {
                     self.advance();
                     delim.push(b as char);
@@ -657,12 +604,8 @@ impl<'src> Lexer<'src> {
             if check == delim {
                 break;
             }
-            // Input ran out before the delimiter line ever appeared. Every
-            // other shell warns and uses the body it managed to collect, so
-            // do the same rather than failing the parse outright. A last
-            // line with no trailing newline still has content in `check` and
-            // belongs to the body; a body that ended cleanly on a newline
-            // leaves `check` empty, and must not gain a stray blank line.
+            // Input ended before the delimiter: like other shells, warn and keep the
+            // body. A last line without a newline belongs to it.
             if at_eof {
                 if !check.is_empty() {
                     body.push_str(check);
@@ -683,14 +626,7 @@ impl<'src> Lexer<'src> {
         body
     }
 
-    // ------------------------------------------------------------------
-    // Redirection
-    // ------------------------------------------------------------------
-
-    /// Callers only ever invoke this with the cursor on `<`, `>`, or an `&`
-    /// that is confirmed (via `peek`/`peek2`) to be followed by `>`; the
-    /// error path below exists only to keep this total rather than panic if
-    /// that invariant is ever violated.
+    /// Called on `<`, `>`, or an `&` followed by `>`.
     fn lex_redir(&mut self, fd: Option<i32>) -> Result<Token, LexError> {
         let kind = match self.advance() {
             Some(b'>') => {
@@ -745,14 +681,6 @@ impl<'src> Lexer<'src> {
         }))
     }
 
-    // ------------------------------------------------------------------
-    // Word accumulation
-    // ------------------------------------------------------------------
-
-    /// # Errors
-    ///
-    /// Returns an error if a quote or substitution inside the word is
-    /// malformed or left unclosed.
     pub fn lex_word_into(&mut self, buf: &mut String) -> Result<(), LexError> {
         self.lex_word(buf, false).map(drop)
     }
@@ -806,16 +734,7 @@ impl<'src> Lexer<'src> {
                             buf.push('\\');
                             buf.push(b as char);
                         }
-                        // A multi-byte character right after the escaping
-                        // backslash: `b` is only its *lead* byte, so
-                        // casting it straight to `char` (as the ASCII arm
-                        // above does) would both corrupt the character
-                        // and orphan its continuation byte(s) at the next
-                        // `self.pos`, producing invalid UTF-8 that a later
-                        // `unsafe` `str::from_utf8_unchecked` (`push_utf8`)
-                        // would then read as if it were valid. Route
-                        // through `push_utf8` instead, which consumes the
-                        // rest of the sequence properly.
+                        // A multi-byte character: push all of it, not just its lead byte.
                         Some(_) => {
                             buf.push('\\');
                             self.push_utf8(buf, self.pos - 1);
@@ -871,11 +790,6 @@ impl<'src> Lexer<'src> {
     }
 
     /// The next token inside `[[ ... ]]`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error at the end of input, where the expression is
-    /// incomplete, or on a character that cannot start a token.
     pub fn cond_token(&mut self) -> Result<CondToken, LexError> {
         loop {
             match self.peek() {
@@ -922,10 +836,6 @@ impl<'src> Lexer<'src> {
 
     /// The right side of `=~` inside `[[ ... ]]`: one word, in which `(`,
     /// `)` and `|` belong to the regular expression.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if a quote or expansion in it is not closed.
     pub fn cond_regex(&mut self) -> Result<String, LexError> {
         while matches!(self.peek(), Some(b' ' | b'\t')) {
             self.advance();
@@ -1261,10 +1171,6 @@ impl<'src> Lexer<'src> {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Public interface
-    // ------------------------------------------------------------------
-
     /// True when the brace under the cursor is a complete word by itself,
     /// i.e. what follows it delimits a word rather than continuing one.
     fn brace_is_own_word(&self) -> bool {
@@ -1276,10 +1182,6 @@ impl<'src> Lexer<'src> {
         )
     }
 
-    /// # Errors
-    ///
-    /// Returns an error if the next token is malformed (e.g. an unclosed
-    /// quote, substitution, or here-doc).
     pub fn next_token(&mut self) -> Result<Token, LexError> {
         self.read_due_heredocs();
         self.skip_whitespace();
@@ -1329,11 +1231,8 @@ impl<'src> Lexer<'src> {
                 self.advance();
                 return Ok(Token::RParen);
             }
-            // `{`/`}` are reserved words only where a command can start
-            // and only as a word of their own (`{ list; }`). Glued to other
-            // text they are ordinary characters, so `echo a{b}c` is a single
-            // word: falling through hands them to `lex_word`, which does not
-            // break on them.
+            // `{` and `}` are reserved only as a word of their own where a command can
+            // start; glued to other text (`a{b}c`) they are part of a word.
             Some(b'{') if self.brace_is_own_word() => {
                 self.advance();
                 return Ok(Token::LBrace);
@@ -1352,7 +1251,6 @@ impl<'src> Lexer<'src> {
             _ => {}
         }
 
-        // Room for most words up front, rather than growing it a few times.
         let mut buf = String::with_capacity(16);
         if let Some(items) = self.lex_word(&mut buf, true)? {
             return Ok(Token::ArrayAssign(Box::new(ArrayLiteral {
@@ -1361,13 +1259,8 @@ impl<'src> Lexer<'src> {
             })));
         }
 
-        // A leading digit run only introduces a redirection if it actually
-        // fits a file descriptor. `9999999999>file` is not fd 9999999999:
-        // bash treats an out-of-range run as an ordinary command word (and
-        // then reports "command not found"), which is exactly what falling
-        // through to `keyword_or_word` below does. A saturated value would
-        // reach the parser as fd -1 once signed, which no descriptor call
-        // accepts.
+        // Digits are a redirect's fd only if they fit one: like bash, an
+        // out-of-range run (`9999999999>f`) is an ordinary word.
         if !buf.is_empty()
             && buf.chars().all(|c| c.is_ascii_digit())
             && matches!(self.peek(), Some(b'<' | b'>'))
@@ -1731,12 +1624,10 @@ fn skip_quoted(s: &[u8], i: usize, in_dquotes: bool) -> Option<usize> {
     }
 }
 
-/// Pushes `text`, the source text of a `$(...)` or `${...}`, onto `buf`.
-/// In a word (`marked`), each marker byte in it is backslash-escaped, as
-/// everywhere else in a word: brace expansion can join a `$` before the
-/// expansion's `$` (`{,$}${x}` makes `$${x}`), which leaves the text plain
-/// word text, where a bare marker would read as one. The parser takes the
-/// backslashes out again when it takes the expansion's text.
+/// Pushes `text`, the source of a `$(...)` or `${...}`, onto `buf`. In a word
+/// (`marked`), its marker bytes are escaped as everywhere in a word: brace
+/// expansion can make its text plain word text (`{,$}${x}`). The parser
+/// removes the backslashes again.
 fn push_source(buf: &mut String, text: &str, marked: bool) {
     if !marked || !text.bytes().any(is_marker) {
         return buf.push_str(text);

@@ -7,6 +7,7 @@ use crate::expand::{unescape, unescape_format};
 use crate::jobs::ExitStatus;
 
 use super::Builtin;
+use super::cli::{operand_first, owned};
 
 /// A width or precision: given in the format, or taken from the next
 /// argument (`*`).
@@ -417,25 +418,9 @@ impl Output {
     }
 }
 
-// `printf`'s one real flag (`-v var`, assign the output to a shell
-// variable instead of printing it) goes through clap like any other
-// builtin's flags; FORMAT's own mini-language (`%s`, `%-10.3f`, `%b`, ...)
-// is not an argument grammar at all, it's what `printf` computes, not how
-// it was invoked, so that part (`parse_format` and `Output` above) stays
-// hand-written, the same as `test`'s expression evaluator or `getopts`'s
-// option-matching state machine.
-//
-// FORMAT and ARGUMENTS share one trailing field rather than a separate
-// `format: String` + `arguments: Vec<String>`, for the same reason `exec`
-// and `command` do: split across two positional fields, clap resumes
-// trying to recognize flags (`printf "-n"` would misparse as `-n` itself)
-// for everything after the first one, even with `allow_hyphen_values` on
-// both.
-//
-// (Plain `//`, not `///`: a multi-paragraph `///` doc comment here becomes
-// clap's `long_about` even with an explicit `about =` set below, dumping
-// this whole rationale into `printf --help` instead of just "Format and
-// print data".)
+// FORMAT and its arguments share one field, as for `exec`: split, clap
+// parsed flags again after the first (`printf "%%s" -n`).
+// Plain `//`: a `///` comment here would become clap's `long_about`.
 #[derive(Parser)]
 #[command(
     name = "printf",
@@ -452,6 +437,13 @@ pub struct PrintfBuiltin {
 }
 
 impl Builtin for PrintfBuiltin {
+    fn quick(args: &[&str]) -> Option<Self> {
+        (!args.is_empty() && operand_first(args)).then(|| Self {
+            var: None,
+            format_and_args: owned(args),
+        })
+    }
+
     fn run(self, shell: &mut Shell) -> Result<ExitStatus> {
         let Some((fmt, arguments)) = self.format_and_args.split_first() else {
             bail!("printf: missing format string");

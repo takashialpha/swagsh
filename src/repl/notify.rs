@@ -1,13 +1,9 @@
 //! `set -b`: announcing finished background jobs while the prompt waits.
 //!
-//! The line editor holds the main thread while it waits for input, so a
-//! helper thread watches the running jobs and prints through rustyline's
-//! external printer, which redraws the prompt and the typed text below the
-//! notice. The thread lives only for one `readline` call: the shell never
-//! forks while it exists, so no child inherits a lock held by it. It never
-//! reaps either; it reads exit statuses and stops with `WNOWAIT` and leaves
-//! the reaping to the main loop. Exits wake it through pidfds, stops
-//! through a pipe `SIGCHLD` writes to.
+//! A thread watches the jobs during one `readline` call and prints through
+//! rustyline's external printer. The shell does not fork while it runs, and
+//! it only peeks (`WNOWAIT`), leaving reaping to the main loop. Exits wake it
+//! through pidfds, stops through a pipe `SIGCHLD` writes to.
 
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -121,11 +117,9 @@ impl Watcher {
         })
     }
 
-    /// Stops the thread, returning the jobs it announced.
-    ///
-    /// The wait for it is bounded: should the printer block (rustyline
-    /// queues one message at a time), the thread is left to finish on its
-    /// own, and its jobs are announced again before the next prompt.
+    /// Stops the thread, returning the jobs it announced. The wait is bounded:
+    /// if the printer blocks, the thread is left to finish, and its jobs are
+    /// announced again before the next prompt.
     pub fn finish(self) -> Announced {
         notify_sigchld(None);
         drop(self.chld_tx);

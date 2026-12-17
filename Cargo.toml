@@ -2,10 +2,8 @@
 name = "swagsh"
 version = "1.0.0"
 edition = "2024"
-# The current stable at the time of release, not a support floor: swagsh tracks
-# the stable channel (see rust-toolchain.toml). Raise this to the new stable
-# whenever the channel moves. It is here so an old toolchain fails with a clear
-# message instead of a syntax error on a feature it does not have.
+# The stable of the day, not a support floor (see rust-toolchain.toml): an
+# older toolchain fails with a clear message. Raise it with the channel.
 rust-version = "1.100"
 description = "A fast, minimal, modern Linux shell. Named after swag, slang for stylish flair."
 authors = ["takashialpha <dev@takashialpha.com>"]
@@ -34,9 +32,8 @@ rustix = { version = "1", features = [
   "termios",
   "process",
 ] }
-# Only for the C library services rustix does not expose publicly (fork,
-# execve, sigaction and the like); see src/sys.rs. Already in the graph via
-# rustyline, so it costs nothing to compile.
+# Only in src/sys.rs, for what rustix does not expose. Already pulled in by
+# rustyline.
 libc = "0"
 
 [profile.release]
@@ -72,19 +69,14 @@ pedantic = { level = "deny", priority = -1 }
 nursery = { level = "deny", priority = -1 }
 cargo = { level = "deny", priority = -1 }
 
-# Not actionable in this repo: flags duplicate transitive dependency versions
-# pulled in via our dependency tree.
+# Duplicate versions come from dependencies, out of our hands.
 multiple_crate_versions = "allow"
 
-# Not applicable to a shell: forked pipeline/job-control children and the
-# `exit` builtin must call `process::exit` directly wherever they are, not
-# just from `main`, since unwinding back up through Rust destructors after a
-# `fork()` is unsafe and not what a shell's own `exit` means anyway.
+# Forked children and the `exit` builtin must call `process::exit` where they
+# are: unwinding after `fork()` is unsafe.
 exit = "allow"
 
-# Selected `clippy::restriction` lints (not enabled as a group: many of its
-# lints actively conflict with each other or with pedantic/nursery choices
-# above).
+# Chosen `clippy::restriction` lints (the group as a whole conflicts with itself).
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"

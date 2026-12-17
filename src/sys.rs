@@ -1,33 +1,10 @@
-//! The libc-like primitives a shell needs and `rustix` will not hand out.
+//! The C library services rustix does not expose: `fork`, `execve`,
+//! `sigaction` and `sigprocmask` (only in rustix's unstable `runtime`
+//! module), real-time signals, `getpwnam_r`, CPU times, collation, regular
+//! expressions and float formatting.
 //!
-//! `fork`, `execve`, `sigaction` and `sigprocmask` exist in rustix only inside
-//! its `runtime` module, and as of rustix 1.1.5 that module is no longer
-//! reachable: it was renamed to carry a random suffix which upstream states
-//! "will rotate periodically", explicitly as a counter-measure against
-//! outside crates using it. Following that name would mean a build break on
-//! every rustix release, so these four call `libc` directly instead. `libc`
-//! is already in the dependency graph (via `rustyline`), and its 0.2 surface
-//! is the most stable FFI target in the ecosystem.
-//!
-//! So do the other C library services rustix has no API for: the
-//! password-database lookup behind `~user` ([`home_dir_of`]), the CPU-time
-//! query behind `times`/`time` ([`cpu_times`]), locale collation for sorting
-//! globs ([`set_collation`], [`strcoll`]), the real-time signals
-//! ([`sigaction_raw`], [`kill`]) along with signal descriptions, and the
-//! regular expressions of `[[ =~ ]]` ([`regex_match`]).
-//!
-//! Everything else the shell needs (`fs`, `io`, `pipe`, `termios`, `process`,
-//! `fd`) still comes from rustix's stable public API.
-//!
-//! **This module is the only place in the crate allowed to name `libc::`.**
-//! Keeping the FFI in one file is what made the rustix break a one-file fix
-//! rather than a hunt through five, and it is the only reason the next such
-//! break will be cheap too. The rule cannot be expressed as a lint, since
-//! Rust has no per-module capability system, so `just boundaries` greps for it
-//! and CI runs that alongside clippy. Its companion is [`crate::fd`], which
-//! owns every raw-descriptor conversion for the same reason; between them they
-//! hold the whole unsafe syscall surface, and ordinary interpreter code calls
-//! only their safe wrappers.
+//! The only module allowed to name `libc::` (`just boundaries` checks), so
+//! the FFI stays in one file. [`crate::fd`] does the same for raw fds.
 
 use core::ffi::c_int;
 use std::ffi::CStr;
@@ -43,22 +20,14 @@ pub enum Fork {
     Child,
 }
 
-/// Forks the calling process.
-///
-/// Unlike rustix's `kernel_fork`, this goes through libc's `fork`, so glibc's
-/// `pthread_atfork` handlers run. The shell is single-threaded, so there are
-/// none of its own to worry about, and every other shell forks this way.
+/// Forks through libc, so `pthread_atfork` handlers run, as in other shells.
 ///
 /// # Safety
 ///
-/// The child side may run only async-signal-safe code until it execs or
-/// exits. Every call site calls [`crate::signal::restore_child_signals`]
-/// first, which is itself bound by the same rule.
-///
-/// # Errors
-///
-/// Returns the `fork(2)` errno if the child could not be created.
+/// The child may run only async-signal-safe code until it execs or exits;
+/// every call site starts with [`crate::signal::restore_child_signals`].
 pub unsafe fn fork() -> Result<Fork, Errno> {
+    crate::fd::give_back_read_ahead();
     // SAFETY: `fork` takes no arguments, and the caller upholds the child-side
     // restriction documented above.
     match unsafe { libc::fork() } {
@@ -70,16 +39,24 @@ pub unsafe fn fork() -> Result<Fork, Errno> {
     }
 }
 
-/// Replaces the current process image.
-///
-/// Returns only on failure, carrying the errno, exactly as `execve(2)` does.
+/// Has `exit` hand back input `read` read ahead, so whatever runs after the
+/// shell finds the offset where its last `read` stopped.
+pub fn give_back_read_ahead_at_exit() {
+    extern "C" fn give_back() {
+        crate::fd::give_back_read_ahead();
+    }
+    // SAFETY: `give_back` takes no arguments and never unwinds.
+    unsafe { libc::atexit(give_back) };
+}
+
+/// Replaces the process image; returns only on failure, with the errno.
 ///
 /// # Safety
 ///
-/// `argv` and `envp` must each be a null-terminated array of pointers to
-/// NUL-terminated strings, all of which stay live for the duration of the
-/// call.
+/// `argv` and `envp` must be null-terminated arrays of pointers to
+/// NUL-terminated strings, live for the call.
 pub unsafe fn execve(path: &CStr, argv: *const *const u8, envp: *const *const u8) -> Errno {
+    crate::fd::give_back_read_ahead();
     // SAFETY: `path` is a `&CStr` and so already NUL-terminated; the caller
     // guarantees `argv`/`envp` are null-terminated arrays of valid C strings.
     unsafe { libc::execve(path.as_ptr(), argv.cast(), envp.cast()) };
@@ -97,40 +74,25 @@ pub enum SigHandler {
     Handler(extern "C" fn(c_int)),
 }
 
-/// Installs `handler` as `sig`'s disposition, with no flags and an empty mask.
-///
-/// That fixed shape is all this shell has ever needed, which is why there is
-/// no builder here.
+/// Installs `handler` for `sig`, with no flags and an empty mask.
 ///
 /// # Safety
 ///
-/// A [`SigHandler::Handler`] must be async-signal-safe. In a forked child
-/// this has to run before any async-signal-unsafe code does.
-///
-/// # Errors
-///
-/// Returns the `sigaction(2)` errno, which for the fixed set of signals used
-/// here means only that the kernel rejected the signal number.
+/// A [`SigHandler::Handler`] must be async-signal-safe. In a forked child,
+/// call this before any async-signal-unsafe code.
 pub unsafe fn sigaction(sig: Signal, handler: SigHandler) -> Result<(), Errno> {
     // SAFETY: the caller upholds the same contract.
     unsafe { sigaction_raw(sig.as_raw(), handler) }
 }
 
-/// [`sigaction`] by signal number, for the real-time signals rustix has no
-/// `Signal` value for.
+/// [`sigaction`] by number, for the real-time signals rustix has no
+/// `Signal` for.
 ///
 /// # Safety
 ///
 /// As for [`sigaction`].
-///
-/// # Errors
-///
-/// Returns the `sigaction(2)` errno, `EINVAL` for a number the kernel does
-/// not accept.
 pub unsafe fn sigaction_raw(signum: c_int, handler: SigHandler) -> Result<(), Errno> {
-    // SAFETY: `libc::sigaction` is a plain C struct of integers and pointers,
-    // for which an all-zero bit pattern is a valid starting state; every field
-    // this shell cares about is assigned below.
+    // SAFETY: a C struct of integers and pointers, valid all-zero.
     let mut act: libc::sigaction = unsafe { core::mem::zeroed() };
     act.sa_sigaction = match handler {
         SigHandler::Default => libc::SIG_DFL,
@@ -168,13 +130,8 @@ pub fn rt_signals() -> core::ops::RangeInclusive<c_int> {
     libc::SIGRTMIN()..=libc::SIGRTMAX()
 }
 
-/// Sends signal `signum` to `pid`, or to process group `-pid` when `pid`
-/// is negative, as `kill(2)` does. rustix only sends signals it has a
-/// `Signal` value for, which leaves out the real-time ones.
-///
-/// # Errors
-///
-/// Returns the `kill(2)` errno.
+/// `kill(2)`: to process group `-pid` when `pid` is negative. rustix cannot
+/// send the real-time signals.
 pub fn kill(pid: c_int, signum: c_int) -> Result<(), Errno> {
     // SAFETY: `kill` takes two integers and touches no memory.
     if unsafe { libc::kill(pid, signum) } < 0 {
@@ -199,15 +156,11 @@ pub fn signal_description(signum: c_int) -> String {
         .into_owned()
 }
 
-/// Unblocks every signal for the calling thread.
+/// Unblocks every signal.
 ///
 /// # Safety
 ///
-/// Meant for a forked child before it execs; see [`fork`].
-///
-/// # Errors
-///
-/// Returns the `sigprocmask(2)` errno.
+/// For a forked child before it execs; see [`fork`].
 pub unsafe fn unblock_all_signals() -> Result<(), Errno> {
     // SAFETY: `sigset_t` is a plain bitset, for which all-zero is valid; the
     // `sigemptyset` below is the portable way to put it in a defined state.
@@ -228,9 +181,8 @@ fn last_errno() -> Errno {
     Errno::from_raw_os_error(std::io::Error::last_os_error().raw_os_error().unwrap_or(0))
 }
 
-/// The home directory of the user named `user`, from the password database
-/// (`getpwnam_r(3)`, so NSS sources such as LDAP count too). Used for `~user`
-/// tilde expansion; rustix has no password-database API.
+/// The home directory of `user` from the password database (`getpwnam_r`,
+/// so NSS sources count), for `~user`.
 #[must_use]
 pub fn home_dir_of(user: &str) -> Option<String> {
     let name = std::ffi::CString::new(user).ok()?;
@@ -324,15 +276,9 @@ pub fn strcoll(a: &CStr, b: &CStr) -> core::cmp::Ordering {
 /// groups, `None` for one that took no part.
 pub type RegexGroups = Vec<Option<(usize, usize)>>;
 
-/// Matches `text` against the POSIX extended regular expression `pattern`
-/// (`regcomp(3)`, `regexec(3)`), for `[[ text =~ pattern ]]`, ignoring
-/// case with `nocase`. On a match,
-/// the byte range of the whole match and of each group, `None` for a group
-/// that took no part.
-///
-/// # Errors
-///
-/// Returns the C library's message for a pattern that does not compile.
+/// Matches `text` against POSIX extended regular expression `pattern`, for
+/// `[[ =~ ]]`. On a match, the byte range of the match and of each group
+/// (`None` for a group that took no part).
 pub fn regex_match(pattern: &str, text: &str, nocase: bool) -> Result<Option<RegexGroups>, String> {
     let groups = 1 + regex_groups(pattern);
     let pattern = std::ffi::CString::new(pattern).map_err(|e| e.to_string())?;

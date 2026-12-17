@@ -50,10 +50,6 @@ pub struct ArrayItem {
     pub value: Word,
 }
 
-// ---------------------------------------------------------------------------
-// Redirections
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RedirectKind {
     /// `>file`
@@ -88,10 +84,6 @@ pub struct Redirect {
     /// the command, and `name` gets its number. Boxed, as rare.
     pub fd_var: Option<Box<str>>,
 }
-
-// ---------------------------------------------------------------------------
-// Commands
-// ---------------------------------------------------------------------------
 
 /// A simple command: `prog arg1 arg2 >out`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -243,10 +235,6 @@ pub enum Command {
     Redirected(Box<Self>, Vec<Redirect>),
 }
 
-// ---------------------------------------------------------------------------
-// And-or lists  (`&&` / `||`)
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AndOrOp {
     And, // &&
@@ -269,10 +257,6 @@ pub struct AndOrList {
     pub is_async: bool,
 }
 
-// ---------------------------------------------------------------------------
-// Top-level program
-// ---------------------------------------------------------------------------
-
 /// A complete parsed script or interactive input.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Program {
@@ -280,9 +264,7 @@ pub struct Program {
 }
 
 impl Program {
-    /// Collapse a parsed program into a single `Command` for use in `$()` and
-    /// backtick substitutions. A simple single-statement body is unwrapped to
-    /// the inner `Command` directly; anything else becomes a subshell group.
+    /// The body of a `$(...)`: its one command, or a group of them.
     #[must_use]
     pub fn into_command(mut self) -> Command {
         if self.body.len() == 1 && self.body[0].items.len() == 1 && !self.body[0].is_async {

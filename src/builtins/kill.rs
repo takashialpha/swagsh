@@ -10,11 +10,8 @@ use crate::sys::{kill, rt_signals};
 use super::Builtin;
 use super::jobs::find_job;
 
-/// `(display name, signal)`, in the numeric order `kill -l` lists them.
-/// rustix names a few of these differently from their C/POSIX spelling
-/// (`ABORT` not `ABRT`, `ALARM` not `ALRM`, `CHILD` not `CHLD`, `VTALARM`
-/// not `VTALRM`, `POWER` not `PWR`); the display names here are the
-/// conventional `SIGxxx` ones `signal(7)` uses.
+/// `(name, signal)` in `kill -l` order, with the `signal(7)` names (rustix
+/// spells some differently: `ABORT`, `CHILD`, ...).
 const SIGNAL_TABLE: &[(&str, Signal)] = &[
     ("HUP", Signal::HUP),
     ("INT", Signal::INT),
@@ -49,10 +46,7 @@ const SIGNAL_TABLE: &[(&str, Signal)] = &[
     ("SYS", Signal::SYS),
 ];
 
-/// The conventional real-time signal naming: `SIGRTMIN`, `SIGRTMIN+1`, ...,
-/// `SIGRTMAX-1`, `SIGRTMAX`, switching from a `RTMIN+` to a `RTMAX-` offset
-/// at whichever is closer to `n` (ties go to `RTMIN+`: with `SIGRTMIN`/
-/// `SIGRTMAX` 34/64, `49` is `RTMIN+15` not `RTMAX-15`).
+/// `SIGRTMIN+N` or `SIGRTMAX-N`, whichever is nearer (ties to `RTMIN+`).
 fn rt_signal_name(n: i32) -> Option<String> {
     let rt = rt_signals();
     if !rt.contains(&n) {
@@ -161,11 +155,8 @@ fn builtin_kill_list(shell: &mut Shell, args: &[&str]) -> Result<ExitStatus> {
 const KILL_USAGE: &str =
     "kill: usage: kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]";
 
-/// `kill`'s flags proper (`-s`/`-n`/`-l`/`-L`) are ordinary clap options, but
-/// the traditional `-SIGNAL`/`-9` shorthand isn't representable as a static
-/// flag (its name varies with every signal): it's resolved from `targets`'s
-/// first element in `run` below instead, treating anything after the known
-/// options as "maybe a signal shorthand, then pids/jobspecs."
+/// `-SIGNAL` and `-9` cannot be clap flags: `run` reads them from the first
+/// target.
 #[derive(Parser)]
 #[command(
     name = "kill",
@@ -209,9 +200,6 @@ impl Builtin for KillBuiltin {
         };
 
         if targets.is_empty() {
-            // A usage mistake, not a runtime failure: exit 2 like every
-            // other usage error (clap's own included), not the plain 1
-            // `?`-propagating this as a bare error would give it.
             emit(KILL_USAGE);
             return Ok(ExitStatus(2));
         }

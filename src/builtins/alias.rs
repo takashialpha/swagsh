@@ -29,10 +29,7 @@ impl Builtin for AliasBuiltin {
             }
             return Ok(ExitStatus::SUCCESS);
         }
-        // Every NAME is tried even after an earlier one wasn't found
-        // (`alias bad1 ll bad2` reports both `bad1` and `bad2` missing,
-        // not just the first), so this tracks failure and keeps going
-        // rather than returning on the first miss.
+        // Every NAME is tried, so each missing one is reported.
         let mut status = ExitStatus::SUCCESS;
         for arg in &self.names {
             if let Some((k, v)) = arg.split_once('=') {

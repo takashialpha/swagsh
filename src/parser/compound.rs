@@ -90,8 +90,6 @@ impl Parser<'_> {
     }
 
     /// The rest of `for (( init; condition; step ))`, from its body.
-    // Kept out of line: rare, and inlined it bloats the hot parser
-    // frames that call it.
     #[inline(never)]
     fn parse_arith_for(&mut self, text: &str) -> ParseResult<Command> {
         let mut parts = Vec::with_capacity(3);
@@ -122,8 +120,6 @@ impl Parser<'_> {
     /// The expression has a grammar of its own, in which `(`, `<` and the
     /// like are not the shell's operators, so whatever was already lexed
     /// past the `[[` is dropped and read again in that grammar.
-    // Kept out of line: rare, and inlined it bloats the hot parser
-    // frames that call it.
     #[inline(never)]
     pub(super) fn parse_cond(&mut self) -> ParseResult<Command> {
         let Spanned { line, col, end, .. } = self.tokens[self.pos];
@@ -158,8 +154,6 @@ impl Parser<'_> {
     /// `coproc [name] command`. A name is only taken when a compound
     /// command follows it; otherwise the word is the command's own name
     /// and the coprocess is `COPROC`.
-    // Kept out of line: rare, and inlined it bloats the hot parser
-    // frames that call it.
     #[inline(never)]
     pub(super) fn parse_coproc(&mut self) -> ParseResult<Command> {
         self.advance();
@@ -196,8 +190,6 @@ impl Parser<'_> {
 
     /// `select name [in words]; do body; done`, which has the shape of a
     /// `for` loop.
-    // Kept out of line: rare, and inlined it bloats the hot parser
-    // frames that call it.
     #[inline(never)]
     pub(super) fn parse_select(&mut self) -> ParseResult<Command> {
         self.advance();
@@ -249,10 +241,7 @@ impl Parser<'_> {
             loop {
                 match self.take() {
                     Token::Word(p) => patterns.push(self.parse_word_str(p)?),
-                    // A case pattern is always plain text, never a
-                    // reserved word, regardless of what precedes it
-                    // (`in`, `;;`, `|` all precede a pattern here):
-                    // `case $x in done) ...` is completely standard.
+                    // A pattern is text, never a reserved word: `case $x in done)`.
                     ref other if let Some(text) = keyword_text(other) => {
                         patterns.push(self.parse_word_str(text.to_owned())?);
                     }

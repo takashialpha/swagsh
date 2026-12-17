@@ -1,11 +1,4 @@
-//! Dynamic-execution builtins: `eval` (parse and run a string in the
-//! current shell), `exec` (replace the shell's own process image), and
-//! `source`/`.` (run a file's commands in the current shell).
-//!
-//! Grouped
-//! separately from `flow.rs`'s loop/function control-flow signals since
-//! this is a different concern: each of these runs *new* code rather than
-//! altering control flow through code already running.
+//! `eval`, `exec` and `source`/`.`: the builtins that run new code.
 
 use anyhow::{Result, bail};
 use clap::Parser;
@@ -15,18 +8,11 @@ use crate::eval::Shell;
 use crate::jobs::ExitStatus;
 
 use super::Builtin;
+use super::cli::{no_flags, operand_first, owned};
 use super::help::{Example, Help, HelpPage};
 
-/// `eval` has no real flags of its own (just `eval [arg ...]`), but still
-/// goes through clap for the same reasons every other flagless-but-variadic
-/// builtin does.
-///
-/// Uniform `--help` (confirmed `eval --help` should show this
-/// exact text, not try to run `--help` as a command), and uniform
-/// bad-argument handling. `allow_hyphen_values` +
-/// `trailing_var_arg` keep a `-`-led word (`eval "echo -n hi"` has none,
-/// but `eval -n foo` legitimately should try to run `-n foo` as a command)
-/// from being misread as a flag of `eval`'s own.
+/// `eval` takes no flags; clap is for `--help` and errors.
+/// `trailing_var_arg` keeps a word like `-n` its own.
 #[derive(Parser)]
 #[command(
     name = "eval",
@@ -41,6 +27,10 @@ pub struct EvalBuiltin {
 }
 
 impl Builtin for EvalBuiltin {
+    fn quick(args: &[&str]) -> Option<Self> {
+        operand_first(args).then(|| Self { words: owned(args) })
+    }
+
     fn run(self, shell: &mut Shell) -> Result<ExitStatus> {
         if self.words.is_empty() {
             return Ok(ExitStatus::SUCCESS);
@@ -50,14 +40,8 @@ impl Builtin for EvalBuiltin {
     }
 }
 
-/// `exec`'s flags, parsed via `cli::parse_args` directly rather than the
-/// usual `Builtin`/`dispatch` path.
-///
-/// A bare `exec` (no COMMAND) needs its
-/// redirects applied *permanently* to the current shell rather than scoped
-/// to a single call the way every other builtin's redirects are, which only
-/// `Shell::run_exec_builtin` (in `eval/exec.rs`, where `apply_redirects`
-/// lives) is positioned to do.
+/// `exec` is parsed by `Shell::run_exec_builtin` itself: without COMMAND its
+/// redirects stay applied, which `dispatch` would undo.
 #[derive(Parser)]
 #[command(
     name = "exec",
@@ -75,12 +59,8 @@ pub struct ExecBuiltin {
     /// Place a dash in the zeroth argument to COMMAND
     #[arg(short = 'l')]
     pub login: bool,
-    // COMMAND followed by *its* argv, kept as one trailing field (rather
-    // than a separate `command: Option<String>` + `arguments: Vec<String>`)
-    // so `trailing_var_arg` actually disables flag-parsing for all of it:
-    // split across two positional fields, clap kept recognizing e.g. the
-    // `-c` in `exec -a x sh -c "..."` as exec's own `-c` instead of
-    // COMMAND's argument, even with `allow_hyphen_values` on both.
+    // COMMAND and its arguments in one field: split in two, clap took the `-c`
+    // of `exec -a x sh -c ...` for exec's own.
     /// The command to replace the shell with, and its arguments
     #[arg(allow_hyphen_values = true, value_name = "COMMAND")]
     pub command_and_args: Vec<String>,
@@ -107,16 +87,7 @@ impl Help for Exec {
     }
 }
 
-/// Placeholder for the `BUILTINS` table.
-///
-/// `eval::Shell::run_builtin`
-/// special-cases the name `"exec"` before ever calling the resolved
-/// `BuiltinFn`, so this never actually runs (see `ExecBuiltin`'s doc comment).
-/// Returns an error rather than panicking if that invariant is ever broken.
-///
-/// # Errors
-///
-/// Always returns an error: this placeholder is never meant to run.
+/// In the table for lookup only: `run_builtin` handles `exec` itself.
 pub fn builtin_exec_unreachable(_: &mut Shell, _: &[&str]) -> Result<ExitStatus> {
     bail!("internal error: exec builtin reached without being special-cased")
 }
@@ -136,10 +107,8 @@ pub struct SourceBuiltin {
     arguments: Vec<String>,
 }
 
-/// Resolves `filename` the conventional `source` way: used as-is if it
-/// contains a `/` or exists relative to the current directory, otherwise
-/// searched for as a bare name across `search_path` (`-p`'s argument, or
-/// `$PATH` if `-p` wasn't given) the same way an external command is.
+/// Finds `filename` as `source` does: as it is with a `/` or when it exists
+/// here, else on `search_path` (`-p`), or `$PATH`.
 fn resolve_source_path(filename: &str, search_path: Option<&str>, shell: &Shell) -> String {
     if filename.contains('/')
         || std::path::Path::new(filename).exists()
@@ -161,14 +130,21 @@ fn resolve_source_path(filename: &str, search_path: Option<&str>, shell: &Shell)
 }
 
 impl Builtin for SourceBuiltin {
+    fn quick(args: &[&str]) -> Option<Self> {
+        let (filename, arguments) = args.split_first()?;
+        no_flags(args).then(|| Self {
+            path: None,
+            filename: (*filename).to_owned(),
+            arguments: owned(arguments),
+        })
+    }
+
     fn run(self, shell: &mut Shell) -> Result<ExitStatus> {
         let resolved = resolve_source_path(&self.filename, self.path.as_deref(), shell);
         let src = std::fs::read_to_string(&resolved)
             .map_err(|e| anyhow::anyhow!("source: {resolved}: {}", strerror(e)))?;
 
-        // Extra arguments become $1, $2, ... only for this run, restored
-        // afterward; with none given, the caller's own positional params
-        // stay visible to the sourced script.
+        // Arguments replace `$@` for this run only; with none, the caller's stay.
         let old_args = (!self.arguments.is_empty())
             .then(|| shell.env.replace_positional_args(self.arguments.clone()));
         shell.sources.push(std::rc::Rc::from(resolved.as_str()));

@@ -1,9 +1,4 @@
-//! Job listing and foreground/background movement (`jobs`, `fg`, `bg`).
-//! `kill` and `wait` also operate on the job table but each has enough of
-//! its own machinery (a signal-name table, a wait-for-completion loop) to
-//! warrant its own file; `find_job`/`parse_job_id` here are specific to
-//! `fg`/`bg`'s `%job`-only argument, `wait.rs` has its own pid-or-jobspec
-//! lookup since it additionally accepts a raw pid.
+//! `jobs`, `fg` and `bg`.
 
 use anyhow::{Result, anyhow};
 use clap::Parser;
@@ -16,10 +11,7 @@ use crate::jobs::{ExitStatus, Job, JobState, decode_wait_status};
 
 use super::Builtin;
 
-/// Parses the `%job` argument `fg`/`bg` take, defaulting to job 1 (`%%`,
-/// the "current job", which this shell doesn't distinguish from job 1).
-/// A job id from `%N`, `N`, or the current job (`%%`, `%+`, or none given:
-/// the most recently started), or the previous one (`%-`).
+/// The job `%N`, `N`, `%%`/`%+` or none (the current job), or `%-` names.
 pub(super) fn parse_job_id(shell: &Shell, job: Option<&str>) -> usize {
     let mut ids: Vec<usize> = shell.jobs.iter().map(|j| j.id).collect();
     ids.sort_unstable();
@@ -36,10 +28,7 @@ pub(super) fn find_job(shell: &Shell, id: usize) -> Option<&Job> {
 
 #[derive(Parser)]
 #[command(name = "jobs", about = "List active jobs")]
-// Each bool is an independent clap-derived CLI flag (`-l`/`-p`/`-r`/`-s`),
-// always constructed by clap from named flags rather than positionally, so
-// there's no risk of the "which bool means what" confusion this lint guards
-// against.
+// Each bool is a separate clap flag, never built positionally.
 #[allow(clippy::struct_excessive_bools)]
 pub struct JobsBuiltin {
     /// Also list each job's process group id
@@ -84,13 +73,6 @@ impl Builtin for JobsBuiltin {
         Ok(ExitStatus::SUCCESS)
     }
 }
-
-// `fg`/`bg`'s `job` field deliberately doesn't set `allow_hyphen_values`:
-// real jobspecs are `%`-prefixed (`%1`, `%%`, `%+`, ...), never `-`-led, so
-// leaving clap's default flag-vs-positional heuristic in place means a
-// bogus `-x` is rejected as an unrecognized flag (a UsageError, exit 2)
-// instead of silently accepted as jobspec data, closer to `fg -x` being an
-// "invalid option" than treating it as a job to look up.
 
 #[derive(Parser)]
 #[command(name = "fg", about = "Move a job to the foreground")]

@@ -255,17 +255,10 @@ pub trait HandParsed: Help {
     /// could be given `--help` as an operand (`echo --help` prints it).
     const HELP_FLAG: bool = true;
 
-    /// # Errors
-    ///
-    /// Returns an error if the builtin fails.
     fn run(shell: &mut Shell, args: &[&str]) -> Result<ExitStatus>;
 }
 
 /// Runs hand-parsed builtin `H`, or shows its page for `--help`.
-///
-/// # Errors
-///
-/// Returns an error if the builtin fails.
 pub fn hand_parsed<H: HandParsed>(shell: &mut Shell, args: &[&str]) -> Result<ExitStatus> {
     if H::HELP_FLAG && args == ["--help"] {
         let color = color(shell);

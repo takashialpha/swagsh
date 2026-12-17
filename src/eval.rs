@@ -5,7 +5,7 @@ use anyhow::{Error, Result};
 use rustix::process::{Pid, Signal, getpid, setpgid};
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcsetattr, tcsetpgrp};
 
-use crate::ast::{Command, Program, Redirect, SimpleCmd, Word};
+use crate::ast::{Command, Program, Redirect, RedirectKind, SimpleCmd, Word};
 use crate::builtins::flow::ExitRequest;
 use crate::builtins::{self, BuiltinFailed, BuiltinFn};
 use crate::env::Env;
@@ -25,16 +25,8 @@ mod exec;
 mod expand;
 mod param;
 
-// ---------------------------------------------------------------------------
-// Control-flow signals: propagate through the call stack via anyhow::Error.
-// ---------------------------------------------------------------------------
-
-/// The `u32` is how many enclosing loops remain to unwind through.
-///
-/// `break 2` starts as `Break(2)`, and each loop that catches it either
-/// absorbs it (count was 1) or exits and re-raises `Break(count - 1)` to the
-/// next loop out. `continue N` follows the same decrement, except the loop
-/// that finally absorbs it re-runs its condition instead of exiting.
+/// How many enclosing loops are left to unwind: each loop it passes takes
+/// one, and the loop that takes the last absorbs it.
 #[derive(Debug)]
 pub enum LoopSignal {
     Break(u32),
@@ -63,15 +55,8 @@ impl fmt::Display for ReturnSignal {
 
 impl std::error::Error for ReturnSignal {}
 
-/// Raised at the top of `run_command` when `SIGINT` has arrived since the
-/// last check (see `signal::take_interrupted`).
-///
-/// Unwinds through the same
-/// `anyhow::Error` control-flow path as `break`/`continue`/`return` so a
-/// `^C` mid-loop aborts the current top-level command instead of running
-/// forever: there's no forked child for the OS to deliver a fatal default
-/// `SIGINT` to in that case, since builtins/functions/loops all run
-/// in-process.
+/// `^C` arrived while running in-process (builtins, functions, loops), where
+/// no child takes the default `SIGINT`: unwinds to the top-level command.
 #[derive(Debug)]
 pub struct Interrupted;
 
@@ -102,11 +87,6 @@ pub fn is_continue(e: &Error) -> bool {
 }
 
 /// Levels left to unwind for a caught `break`/`continue`.
-///
-/// I.e. the `N` in `break N`/`continue N` minus however many enclosing loops
-/// already passed it along. Only meaningful once `is_break`/`is_continue`
-/// confirmed the variant, so callers that already checked can safely
-/// default to `1`.
 #[must_use]
 pub fn loop_signal_level(e: &Error) -> u32 {
     match e.downcast_ref::<LoopSignal>() {
@@ -120,9 +100,7 @@ pub fn is_return(e: &Error) -> bool {
     e.downcast_ref::<ReturnSignal>().is_some()
 }
 
-/// Catches a `return` propagated as an error at a function-call boundary and
-/// turns it into that function's exit status, so `return` doesn't keep
-/// unwinding past the function that should absorb it.
+/// Turns a `return` unwinding out of a function into its exit status.
 fn catch_return(result: Result<ExitStatus>) -> Result<ExitStatus> {
     match result {
         Err(e) if is_return(&e) => match e.downcast::<ReturnSignal>() {
@@ -133,14 +111,7 @@ fn catch_return(result: Result<ExitStatus>) -> Result<ExitStatus> {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Shell: the shared execution context.
-// ---------------------------------------------------------------------------
-
-// Each bool is an independently-named, independently-documented piece of
-// shell state (`interactive`, `errexit`, `xtrace`, ...), set one field at a
-// time via `set`/`Shell::new`, never constructed positionally, so there's no
-// risk of the "which bool means what" confusion this lint guards against.
+// Each bool is a separately named shell option, never built positionally.
 #[allow(clippy::struct_excessive_bools)]
 pub struct Shell {
     pub env: Env,
@@ -157,31 +128,15 @@ pub struct Shell {
     /// '%(fmt)T' -2`).
     pub started_at: i64,
     sane_termios: Option<Termios>,
-    /// Whether the cursor is at the start of a fresh terminal line, i.e.
-    /// the last thing a builtin wrote to stdout ended in `\n`. Builtins
-    /// write through [`Shell::out`], which keeps this up to date: rustyline
-    /// clears the current line before redrawing its next prompt, which
-    /// would otherwise silently erase that output before it's ever seen,
-    /// since nothing separates it onto its own line first. The REPL loop
-    /// bridges with a real newline when this is `false`.
+    /// Whether the last builtin output ended in `\n`. rustyline clears the line
+    /// before drawing a prompt, so the REPL adds a newline when this is false.
     pub at_line_start: bool,
-    /// The `$!` special parameter: pid of the last process in the most
-    /// recently backgrounded pipeline. `None` (expands empty) until the
-    /// first `&` command runs.
+    /// `$!`: the last process of the most recent background pipeline.
     pub last_bg_pid: Option<Pid>,
-    /// How many `for`/`while`/`until` loops currently enclose execution,
-    /// scoped per function call (see `run_function`). `break`/`continue`
-    /// clamp their `N` argument to this so a level exceeding the actual
-    /// nesting just unwinds everything instead of escaping as an error, and
-    /// treat `0` as "not in a loop at all" (the `"only meaningful in a
-    /// 'for', 'while', or 'until' loop"` case).
+    /// How many loops enclose execution, per function call. `break N` and
+    /// `continue N` clamp to it, and 0 means not in a loop.
     pub loop_depth: u32,
-    /// `getopts`'s position within the *current* `$OPTIND` word: how many
-    /// of its option characters have already been consumed by prior calls
-    /// (`0` means start that word fresh). `getopts` calls are one-option-
-    /// per-call, so this has to persist somewhere between them; unlike
-    /// `$OPTIND` itself, this part isn't exposed as a shell variable, so
-    /// it lives on `Shell` instead. See `builtins::getopts`.
+    /// How far `getopts` has got within the current `$OPTIND` word.
     pub getopts_state: GetoptsState,
     /// `set -e`/`+e`: exit the shell when a command that isn't otherwise
     /// exempt (see `Shell::check_errexit`) fails.
@@ -280,11 +235,8 @@ pub struct Shell {
     /// up only when `trap` first touches a signal, so startup pays nothing.
     signals_checked: u64,
     ignored_on_entry: u64,
-    /// How many `if`/`while`/`until` *condition* lists currently enclose
-    /// execution: `errexit` doesn't apply inside one (a command's failure
-    /// there is "explicitly tested", not a script-ending error), the same
-    /// way `loop_depth` scopes `break`/`continue`. A counter, not a bool,
-    /// since conditions can nest (`if while false; do :; done`).
+    /// How many `if`/`while`/`until` conditions enclose execution: `errexit`
+    /// does not apply in one. A count, as conditions can nest.
     pub condition_depth: u32,
 }
 
@@ -672,13 +624,9 @@ impl Shell {
         .collect()
     }
 
-    /// Writes `text` to standard output for a builtin, recording where the
-    /// cursor ends up (see [`Shell::note_stdout`]).
-    ///
-    /// Goes to descriptor 1 directly rather than through `print!`, which
-    /// panics on a full disk and silently drops output when the descriptor is
-    /// closed. Either failure is a [`WriteError`] here instead, which
-    /// `run_builtin` reports as `NAME: write error: ...` with status 1.
+    /// Writes `text` to standard output for a builtin, tracking whether it ended
+    /// a line. Writes fd 1 directly: `print!` panics on a full disk and drops
+    /// output to a closed fd, where this returns a [`WriteError`].
     ///
     /// # Errors
     ///
@@ -712,26 +660,17 @@ impl Shell {
         self.out(&line)
     }
 
-    /// Records whether the text just written to stdout ended in a newline.
-    /// [`Shell::out`] calls this itself; pass the exact string that was
-    /// printed so the check is exact rather than assumed.
+    /// Records whether `printed`, just written to stdout, ended in a newline.
     pub fn note_stdout(&mut self, printed: &str) {
         if !printed.is_empty() {
             self.at_line_start = printed.ends_with('\n');
         }
     }
 
-    /// `set -e`: exits the shell if `status` is a failure that isn't
-    /// exempt. Exemptions: inside an `if`/`while`/`until` condition
-    /// (`condition_depth > 0`, the caller's job to track), and a pipeline
-    /// ending in `!` (`negated`) regardless of its resulting status, since
-    /// negation counts as "explicitly tested" even when the negated result
-    /// is still a failure (`! true` does not exit under `-e`, despite
-    /// `! true` itself being status 1). Called once per `AndOrList` (a
-    /// `&&`/`||` chain), on the last item actually executed: short-
-    /// circuiting already means every earlier item's failure was
-    /// "explicitly tested" by the operator that follows it, so only the
-    /// chain's final outcome is a candidate to exit on.
+    /// `set -e`: exits the shell if `status` is a failure that is not tested.
+    /// It is tested inside an `if`/`while`/`until` condition, or when `negated`
+    /// by `!` (even `! true`, status 1, does not exit). Called once per `&&`/`||`
+    /// list, on its last command run: the operators test the ones before.
     pub fn check_errexit(&mut self, status: ExitStatus, negated: bool) {
         if self.condition_depth != 0 || negated || status.is_success() {
             return;
@@ -742,28 +681,22 @@ impl Shell {
         }
     }
 
-    /// Reasserts the shell's own known-good terminal modes after reclaiming
-    /// the foreground process group from a child. A foreground job that
-    /// disables echo (a password prompt, `su`/`sudo`'s pty relay, ...) and
-    /// then dies to a signal before undoing that (e.g. `^C` mid-prompt)
-    /// otherwise leaves the terminal stuck in that state for every command
-    /// typed afterwards, us included.
+    /// Puts back the shell's terminal modes on taking the terminal back from a
+    /// job, which may have died with echo off (`^C` at a password prompt).
     pub fn restore_terminal(&self) {
         if let Some(t) = &self.sane_termios {
             let _ = tcsetattr(std::io::stdin(), OptionalActions::Drain, t);
         }
     }
 
-    /// Parses and runs `src` one complete command at a time, the way a
-    /// script is read: an alias defined by one command applies from the
-    /// next on, and a syntax error only stops the run once it is reached.
-    /// `set -v` echoes each command's source to stderr as it is read.
-    /// `context` prefixes a syntax error's message (`"eval: "`, a path, ...).
+    /// Parses and runs `src` one command at a time, the way a script is read:
+    /// an alias defined by one command applies from the next, and a syntax error
+    /// stops the run only once reached. `context` prefixes a syntax error.
     ///
     /// # Errors
     ///
-    /// Returns a [`SyntaxError`] for the first malformed command, or
-    /// whatever running a command returns.
+    /// Returns a [`SyntaxError`] for the first malformed command, or what
+    /// running a command returns.
     pub fn run_source(&mut self, src: &str, context: &str) -> Result<ExitStatus> {
         let mut parser = Parser::new(src);
         let mut status = ExitStatus::SUCCESS;
@@ -802,9 +735,8 @@ impl Shell {
 
     /// # Errors
     ///
-    /// Returns an error if running `cmd` fails, or (via the same
-    /// `anyhow::Error` control-flow path) to propagate `break`/`continue`/
-    /// `return`/an interrupt.
+    /// Returns an error if running `cmd` fails, and to unwind `break`,
+    /// `continue`, `return` and interrupts.
     pub fn run_command(&mut self, cmd: &Command) -> Result<ExitStatus> {
         if self.interactive && take_interrupted() {
             return Err(Error::new(Interrupted));
@@ -864,10 +796,8 @@ impl Shell {
         }
         match resolved {
             Resolved::AssignOnly => {
-                // Nothing to run (`resolve_simple` already set the vars):
-                // apply redirects for their side effects, e.g. `> file`
-                // still truncates it. POSIX: the status is that of the last
-                // command substitution, if there was one.
+                // Nothing to run: the redirects still happen (`> file` truncates). POSIX:
+                // the status is that of the last command substitution, if any.
                 let status = self.cmdsub_status.take().unwrap_or(ExitStatus::SUCCESS);
                 self.with_redirects(&sc.redirects, false, |_| Ok(status))
             }
@@ -893,10 +823,8 @@ impl Shell {
         }
     }
 
-    /// `set -x`: prints the fully-expanded command about to run, prefixed
-    /// with `$PS4` (defaulting to `"+ "`), before it runs. Values are
-    /// space-joined without re-quoting: simple, not always round-trippable,
-    /// but that's the conventional shell `-x` trace format.
+    /// `set -x`: prints the expanded command after `$PS4`, words space-joined
+    /// without quoting, as other shells do.
     fn print_xtrace(&mut self, assignments: &[String], resolved: &Resolved) {
         let mut trace: Vec<&str> = assignments.iter().map(String::as_str).collect();
         match resolved {
@@ -914,17 +842,10 @@ impl Shell {
         }
     }
 
-    /// Splits off any leading `VAR=val` assignment words (recognized as
-    /// written, before expansion), expands the rest, and looks up what kind
-    /// of command the name refers to. Aliases were already expanded by the
-    /// parser.
-    ///
-    /// Shared by `run_simple` (which may run the result in-process or fork
-    /// once for an external command) and `exec::exec_simple_in_child`,
-    /// which is already inside a forked pipeline-stage child and just runs
-    /// the resolved command to completion before the child exits. Keeping
-    /// this resolution logic in one place means both paths agree on what
-    /// counts as a builtin, a function, or an external command.
+    /// Splits off the leading `VAR=val` words (as written, before expansion),
+    /// expands the rest, and finds what the name runs. Shared by `run_simple`
+    /// and `exec_simple_in_child`, so both agree on what is a builtin, a
+    /// function or a program.
     fn resolve_simple(&mut self, sc: &SimpleCmd) -> Result<(Vec<String>, Resolved)> {
         self.cmdsub_status = None;
         let assign_count = sc
@@ -1040,29 +961,14 @@ impl Shell {
             self.apply_temp_assignments(assignments)
         };
 
-        // `exec`'s redirect handling can't go through the generic
-        // `with_redirects` path below: a bare `exec` (no COMMAND) applies
-        // its redirects permanently to this shell instead of scoping them
-        // to one call. See `run_exec_builtin`'s doc comment.
+        // A bare `exec` keeps its redirects, so it cannot use `with_redirects`.
         if name == "exec" {
             return self.run_exec_builtin(&arg_refs, &sc.redirects);
         }
 
-        // A builtin's own error (bad flag, ENOENT, ...) is a normal command
-        // failure: it should set `$?` and let the script go on to the next
-        // statement, the same as an external command exiting non-zero would.
-        // `break`/`continue`/`return`/`^C` are the exception: those builtins
-        // deliberately raise this same `Result<ExitStatus>` channel to signal
-        // control flow, and must keep unwinding rather than being absorbed
-        // here. Without this, any failing builtin (e.g. `cd` into a missing
-        // directory) would `?` all the way out and abort everything after it
-        // in the current script/line, not just that one command.
-        //
-        // This has to happen *inside* the `with_redirects` closure, while
-        // any `2>...` on this command is still in effect: `with_redirects`
-        // restores the original fds as soon as the closure returns, so
-        // catching the error out here would `emit` it to the shell's real
-        // stderr regardless of what the command's own redirects said.
+        // A builtin's failure sets `$?` and the script goes on, as with a program;
+        // only `break`/`continue`/`return`/`^C` keep unwinding. Caught inside the
+        // closure so the message still goes to this command's `2>`.
         let result =
             self.with_redirects(&sc.redirects, special, |shell| match f(shell, &arg_refs) {
                 Err(e) if e.is::<WriteError>() => {
@@ -1083,8 +989,7 @@ impl Shell {
                         },
                         |failed| failed.0,
                     );
-                    // POSIX: a special builtin's error ends a
-                    // non-interactive shell.
+                    // POSIX: a special builtin's error ends a non-interactive shell.
                     if special && !shell.interactive {
                         shell.exit(status.0);
                     }
@@ -1107,10 +1012,7 @@ impl Shell {
         let saved_vars = self.apply_temp_assignments(assignments);
 
         let old_args = self.env.replace_positional_args(args.to_vec());
-        // `break`/`continue` don't reach through a function call into a
-        // loop the caller happens to be inside: each function body has its
-        // own independent loop nesting, so hide the caller's depth for the
-        // duration of this call.
+        // A function has its own loop nesting: `break` does not reach the caller's loops.
         let outer_loop_depth = std::mem::take(&mut self.loop_depth);
         self.env.push_scope();
         let file = self
@@ -1141,10 +1043,8 @@ impl Shell {
         catch_return(result)
     }
 
-    /// Sets each `VAR=val` word in the environment, returning the previous
-    /// values so `Env::restore_vars` can undo them once the command the
-    /// assignments were scoped to has finished (POSIX: a `VAR=val cmd`
-    /// prefix only applies for the duration of `cmd`).
+    /// Sets each `VAR=val` word, returning the old values for
+    /// `Env::restore_vars`: a prefix assignment lasts only for its command.
     fn apply_temp_assignments(&mut self, assignments: &[String]) -> Vec<(String, Option<String>)> {
         assignments
             .iter()
@@ -1157,21 +1057,10 @@ impl Shell {
             .collect()
     }
 
-    /// Saves fds 0/1/2 and every fd a redirect targets, applies `redirects`,
-    /// runs `f`, then restores the original fds regardless of outcome. If
-    /// applying the redirects fails, `f` doesn't run and that error is
-    /// returned.
-    ///
-    /// Skips the save/restore dance entirely when there are no redirects to
-    /// apply: `run_builtin`/`run_function` call this unconditionally for
-    /// every invocation, and the no-redirect case (`f() { ...; }`, `[ ... ]`,
-    /// `:`, ...) is by far the common one in loops and functions, and each
-    /// save/restore round-trip is 3 `dup`s out plus 3 `dup2`s and 3
-    /// `close`s back in: 9 syscalls for nothing to restore.
-    ///
-    /// A redirect that fails is reported and gives status 1 without running
-    /// `f`, except for a `special` builtin, where POSIX makes it fatal and the
-    /// error is returned instead.
+    /// Applies `redirects` around `f`, saving and restoring only the fds they
+    /// replace (each save is a syscall in and two out). A failed redirect
+    /// gives status 1 without running `f`, or an error for a `special`
+    /// builtin, where POSIX makes it fatal.
     fn with_redirects(
         &mut self,
         redirects: &[Redirect],
@@ -1181,8 +1070,16 @@ impl Shell {
         if redirects.is_empty() {
             return f(self);
         }
-        let mut fds = vec![0, 1, 2];
-        fds.extend(redirects.iter().map(|r| r.fd).filter(|&fd| fd > 2));
+        // `{var}>` opens a new fd that outlives the command: nothing to save.
+        let mut fds: Vec<i32> = redirects
+            .iter()
+            .filter(|r| r.fd_var.is_none())
+            .flat_map(|r| match r.kind {
+                RedirectKind::Both => [1, 2].as_slice(),
+                _ => std::slice::from_ref(&r.fd),
+            })
+            .copied()
+            .collect();
         fds.sort_unstable();
         fds.dedup();
         let saved_fds = save_fds(&fds)?;
@@ -1205,17 +1102,11 @@ enum Resolved {
     /// No command words after expansion (e.g. a bare `FOO=bar`).
     AssignOnly,
     Builtin(BuiltinFn, String, Vec<String>),
-    /// The function's own name, kept around for `xtrace` display (`run_function`
-    /// itself doesn't need it: a function's `$0` stays whatever the caller's
-    /// was, unlike positional args) alongside its body and arguments.
+    /// The name is kept for `set -x`.
     Function(String, Rc<Command>, Vec<String>),
     /// `name` followed by its arguments.
     External(Vec<String>),
 }
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
 
 /// Whether `word`, as written, is a `NAME=value` assignment. Decided before
 /// expansion, so `$v` holding `a=b` is an ordinary word.
@@ -1223,9 +1114,7 @@ pub(crate) const fn is_assignment_word(word: &Word) -> bool {
     matches!(word, Word::Assign(_))
 }
 
-/// Splits `NAME=VALUE` text from an expanded assignment into its name and
-/// value. Text without an `=` is all name, rather than a panic over an
-/// internal bug.
+/// Splits expanded `NAME=VALUE` text. Text without `=` is all name.
 fn split_assignment(word: &str) -> (&str, &str) {
     word.split_once('=').unwrap_or((word, ""))
 }

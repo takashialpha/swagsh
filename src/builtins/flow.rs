@@ -1,8 +1,5 @@
-//! Control-flow builtins: the trivial no-ops (`:`/`true`/`false`) and the
-//! signals that unwind through `run_command`'s `anyhow::Error` channel.
-//!
-//! (`break`/`continue`/`return`/`exit`). `eval`/`exec`/`source` (dynamic
-//! execution rather than control flow) live in `script.rs`.
+//! `:`, `true`, `false`, and `break`/`continue`/`return`/`exit`, which
+//! unwind through `run_command`'s error channel.
 
 use anyhow::{Error, Result};
 use clap::Parser;
@@ -12,14 +9,11 @@ use crate::eval::{LoopSignal, ReturnSignal, Shell};
 use crate::jobs::ExitStatus;
 
 use super::Builtin;
+use super::cli::lone_number;
 use super::help::{Example, HandParsed, Help, HelpPage};
 
-// `:`/`true`/`false` are hand-parsed, not clap: they ignore every argument
-// unconditionally, `--help` included (`true --help` exits 0 silently, and
-// `false --help` exits 1: a clap wrapper's generic `--help` handling always
-// returns 0, which would be a real, wrong exit code for `false`, not just
-// different text). Their entire job is to do nothing with whatever they're
-// given.
+// `:`/`true`/`false` ignore every argument, `--help` included (`false
+// --help` must still fail), so they are not clap builtins.
 
 pub struct Colon;
 
@@ -78,9 +72,7 @@ impl HandParsed for False {
     }
 }
 
-/// Not inside any loop (of the current function call) is only a warning,
-/// not an abort: it prints the message and execution just continues on to
-/// the next statement, exit status 0.
+/// Outside a loop, `break`/`continue` only warn, with status 0.
 fn not_in_loop(name: &str) -> ExitStatus {
     emit(format!(
         "{name}: only meaningful in a 'for', 'while', or 'until' loop"
@@ -88,15 +80,8 @@ fn not_in_loop(name: &str) -> ExitStatus {
     ExitStatus::SUCCESS
 }
 
-/// `break`/`continue`'s `N` (how many enclosing loops to unwind) has to be a
-/// positive integer.
-///
-/// `clap::value_parser!(u32).range(1..)` rejects `0`,
-/// negative numbers, and non-numeric tokens uniformly, the same `UsageError`
-/// path (exit 2, nothing unwound) every other clap-backed builtin's bad
-/// argument already takes. Bash instead special-cases these as "still
-/// unwind one level despite the error," a real (minor) divergence, traded
-/// for not hand-parsing this at all.
+/// `N` must be a positive integer; a bad one is a usage error (bash still
+/// unwinds one level).
 #[derive(Parser)]
 #[command(
     name = "break",
@@ -117,6 +102,12 @@ impl Builtin for BreakBuiltin {
         }
         let n = self.level.unwrap_or(1).min(shell.loop_depth);
         Err(Error::new(LoopSignal::Break(n)))
+    }
+
+    fn quick(args: &[&str]) -> Option<Self> {
+        lone_number(args, |level: Option<u32>| {
+            (level != Some(0)).then_some(Self { level })
+        })
     }
 }
 
@@ -140,6 +131,12 @@ impl Builtin for ContinueBuiltin {
         let n = self.level.unwrap_or(1).min(shell.loop_depth);
         Err(Error::new(LoopSignal::Continue(n)))
     }
+
+    fn quick(args: &[&str]) -> Option<Self> {
+        lone_number(args, |level: Option<u32>| {
+            (level != Some(0)).then_some(Self { level })
+        })
+    }
 }
 
 #[derive(Parser)]
@@ -158,6 +155,10 @@ impl Builtin for ReturnBuiltin {
         let code = self.code.unwrap_or(shell.last_status.0);
         Err(Error::new(ReturnSignal(code)))
     }
+
+    fn quick(args: &[&str]) -> Option<Self> {
+        lone_number(args, |code| Some(Self { code }))
+    }
 }
 
 #[derive(Parser)]
@@ -175,6 +176,10 @@ impl Builtin for ExitBuiltin {
             return Err(Error::new(ExitRequest(code)));
         }
         shell.exit(code);
+    }
+
+    fn quick(args: &[&str]) -> Option<Self> {
+        lone_number(args, |code| Some(Self { code }))
     }
 }
 

@@ -1,14 +1,4 @@
-//! `getopts optstring name [arg ...]`: parses positional-parameter-shaped
-//! options one flag per call, POSIX-style.
-//!
-//! `optstring`/`name`/`arg...` are `getopts`'s own argument *shape* (three
-//! plain positionals, the last variadic), so that part goes through clap
-//! like every other builtin's argument list. What clap can't do anything
-//! about is what `getopts` actually computes once those are in hand: which
-//! option character `optstring` recognizes, whether it takes an argument,
-//! and where `$OPTIND` resumes next time: that's `getopts`'s whole reason
-//! to exist, not argument parsing, so it stays hand-written below like
-//! any other option-parsing implementation would.
+//! `getopts optstring name [arg ...]`: one option per call, POSIX-style.
 
 use anyhow::Result;
 use clap::Parser;
@@ -18,6 +8,7 @@ use crate::eval::Shell;
 use crate::jobs::ExitStatus;
 
 use super::Builtin;
+use super::cli::{operand_first, owned};
 
 #[derive(Parser)]
 #[command(
@@ -37,11 +28,8 @@ pub struct GetoptsBuiltin {
     arg: Vec<String>,
 }
 
-/// Ends option processing for this call: advances `$OPTIND` to
-/// `next_optind`, resets the intra-word offset, sets `name` to `"?"`, and
-/// unsets `OPTARG`: the state left behind once `getopts` runs out of
-/// options to report (a real end, `--`, or a bounds/state inconsistency
-/// that shouldn't be able to happen but shouldn't panic if it somehow does).
+/// Ends the options: `$OPTIND` to `next_optind`, `name` to `?`, and `OPTARG`
+/// unset.
 fn end_of_options(shell: &mut Shell, name: &str, next_optind: i64) -> ExitStatus {
     shell.env.set("OPTIND", next_optind.to_string());
     shell.getopts_state.optind = next_optind;
@@ -52,6 +40,17 @@ fn end_of_options(shell: &mut Shell, name: &str, next_optind: i64) -> ExitStatus
 }
 
 impl Builtin for GetoptsBuiltin {
+    fn quick(args: &[&str]) -> Option<Self> {
+        let [optstring, name, arg @ ..] = args else {
+            return None;
+        };
+        operand_first(args).then(|| Self {
+            optstring: (*optstring).to_owned(),
+            name: (*name).to_owned(),
+            arg: owned(arg),
+        })
+    }
+
     fn run(self, shell: &mut Shell) -> Result<ExitStatus> {
         let name = self.name.as_str();
         let silent = self.optstring.starts_with(':');

@@ -1,12 +1,5 @@
-// `echo` can't go through clap: clap's whole model is "recognize known
-// flags, error on anything else that starts with `-`," but `echo`'s actual
-// rule is the opposite: a `-`-led word that *isn't* a valid n/e/E cluster
-// is not an error, it's the first word of the output (`echo -x` prints
-// `-x` literally). clap also hard-codes `--` as an unconditional
-// end-of-options marker with no way to opt out, whereas `echo` doesn't
-// treat `--` as special at all (`echo -- foo` prints `-- foo`, not `foo`).
-// Both are load-bearing, tested differences from every clap-backed
-// builtin's error-on-unknown-flag convention, not an oversight.
+// `echo` is not clap: a `-` word that is not an `n`/`e`/`E` cluster is
+// output (`echo -x`), and `--` is not special (`echo -- a`).
 
 use anyhow::Result;
 
@@ -16,11 +9,8 @@ use crate::jobs::ExitStatus;
 
 use super::help::{Example, HandParsed, Help, HelpPage};
 
-/// `echo` treats a word as an option cluster only if it starts with
-/// `-` and every character after that is `n`/`e`/`E` (so `-ne`, `-en`, and
-/// repeats like `-nnee` all count, but `-x` or `-en3` don't): the first
-/// word that doesn't qualify, option-looking or not, ends option scanning
-/// and starts the output instead.
+/// Whether `arg` is an option cluster: `-` and then only `n`, `e` and `E`
+/// (`-nne`, not `-x` or `-en3`). The first word that is not ends the options.
 fn is_echo_option(arg: &str) -> bool {
     arg.len() > 1 && arg.starts_with('-') && arg[1..].chars().all(|c| matches!(c, 'n' | 'e' | 'E'))
 }

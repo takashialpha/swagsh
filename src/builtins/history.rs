@@ -62,7 +62,7 @@ impl Builtin for HistoryBuiltin {
     about = "List, edit and re-run commands from the history",
     allow_negative_numbers = true
 )]
-// Each bool is an independent clap-derived CLI flag.
+// Each bool is a separate clap flag, never built positionally.
 #[allow(clippy::struct_excessive_bools)]
 pub struct FcBuiltin {
     /// List the commands instead of editing them
@@ -195,11 +195,6 @@ pub fn default_editor(shell: &Shell) -> String {
 
 /// Writes `text` to a temporary file, runs `editor` on it, and returns what
 /// the file holds afterwards. `who` names the caller in messages.
-///
-/// # Errors
-///
-/// Returns an error if the file cannot be written or read, or the editor
-/// fails.
 pub fn edit_in(shell: &mut Shell, who: &str, editor: &str, text: &str) -> Result<String> {
     let path = std::env::temp_dir().join(format!("swagsh-{who}-{}.sh", std::process::id()));
     std::fs::write(&path, text).map_err(|e| anyhow!("{who}: {}: {e}", path.display()))?;

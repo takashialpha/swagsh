@@ -7,11 +7,10 @@ use crate::expand::expand_tilde;
 use crate::jobs::ExitStatus;
 
 use super::Builtin;
+use super::cli::no_flags;
 
-/// Collapses `.`/`..` components in `base/target` purely as text, without
-/// touching the filesystem, so a directory reached through a symlink keeps
-/// the traversed (not resolved) path in `$PWD` by default: the same
-/// `-L`/`-P` distinction `cd`/`pwd` make.
+/// Resolves `.` and `..` in `base/target` as text, so a symlink gone through
+/// stays in `$PWD` (`cd -L`).
 fn normalize_logical(base: &str, target: &str) -> String {
     let joined = if target.starts_with('/') {
         target.to_owned()
@@ -35,8 +34,7 @@ fn normalize_logical(base: &str, target: &str) -> String {
 
 #[derive(Parser)]
 #[command(name = "cd", about = "Change the shell working directory")]
-// Each bool is an independent clap-derived CLI flag, always constructed by
-// clap from named flags rather than positionally.
+// Each bool is a separate clap flag, never built positionally.
 #[allow(clippy::struct_excessive_bools)]
 pub struct CdBuiltin {
     /// Resolve symlinks after processing `..` in DIR (default)
@@ -56,6 +54,16 @@ pub struct CdBuiltin {
 }
 
 impl Builtin for CdBuiltin {
+    fn quick(args: &[&str]) -> Option<Self> {
+        (args.len() <= 1 && no_flags(args)).then(|| Self {
+            logical: false,
+            physical: false,
+            exit_on_fail: false,
+            xattr: false,
+            dir: args.first().map(|&d| d.to_owned()),
+        })
+    }
+
     fn run(self, shell: &mut Shell) -> Result<ExitStatus> {
         let _ = self.xattr;
         let physical = self.physical && !self.logical;
@@ -105,10 +113,6 @@ fn search_cdpath(shell: &Shell, dir: &str) -> (String, bool) {
 /// text, so a symlink traversed stays in the path; physically, the kernel
 /// resolves `target` as given and `$PWD` is read back from it. `None` when
 /// the directory changed but `-P` could not read the new path back.
-///
-/// # Errors
-///
-/// Returns an error if the directory cannot be entered.
 pub(super) fn change_dir(
     shell: &mut Shell,
     target: &str,
@@ -179,7 +183,7 @@ fn print_dirs(shell: &mut Shell) -> Result<()> {
 
 #[derive(Parser)]
 #[command(name = "dirs", about = "Show the directory stack")]
-// Each bool is an independent clap-derived CLI flag.
+// Each bool is a separate clap flag, never built positionally.
 #[allow(clippy::struct_excessive_bools)]
 pub struct DirsBuiltin {
     /// Clear the stack
@@ -319,6 +323,13 @@ pub struct PwdBuiltin {
 }
 
 impl Builtin for PwdBuiltin {
+    fn quick(args: &[&str]) -> Option<Self> {
+        args.is_empty().then_some(Self {
+            logical: false,
+            physical: false,
+        })
+    }
+
     fn run(self, shell: &mut Shell) -> Result<ExitStatus> {
         let physical = self.physical && !self.logical;
         if !physical && let Some(pwd) = shell.env.get("PWD").filter(|p| !p.is_empty()) {

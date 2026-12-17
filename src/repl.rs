@@ -75,10 +75,7 @@ pub fn run_interactive(mut shell: Shell, cli: &Cli) -> Result<()> {
                 if shell.verbose {
                     eprint!("{full_text}");
                 }
-                // Recorded once the whole (possibly multi-line) command has
-                // been read, as one entry holding every line, so one Up-arrow
-                // press recalls a `for ...; do` loop typed over several
-                // continuation lines whole.
+                // One history entry for the whole command, however many lines it took.
                 let entry = if settings.history.ignore_space {
                     full_text.trim_end()
                 } else {
@@ -114,23 +111,8 @@ pub fn run_interactive(mut shell: Shell, cli: &Cli) -> Result<()> {
                         let _ = rl.add_history_entry(entry.as_str());
                     }
                 }
-                // `print!`/`echo -n`/`printf` never end in `\n`, so Rust's
-                // line-buffered stdout can leave their output sitting
-                // unflushed until something *else* happens to write a
-                // newline later. Left alone, that stale output surfaces at
-                // the wrong time (interleaved with a later prompt or
-                // command's output, or worse: appearing in the middle of
-                // the next line rustyline reads). Force it out before
-                // drawing the next prompt.
-                //
-                // That alone isn't enough, though: rustyline's next
-                // `readline()` call clears the current terminal line
-                // before drawing its prompt, on the assumption that line
-                // is either empty or holds its own previous prompt. If a
-                // builtin left the cursor mid-line (tracked via
-                // `Shell::at_line_start`), that clear would erase the
-                // output we just flushed before it's ever seen, so bridge
-                // onto a fresh line ourselves first.
+                // Flush output a builtin left without a newline, and start a new line for
+                // the prompt: rustyline clears the line it draws on, which would erase it.
                 if !shell.at_line_start {
                     println!();
                     shell.at_line_start = true;
@@ -406,19 +388,11 @@ fn source_if_exists(shell: &mut Shell, path: &std::path::Path) {
     }
 }
 
-/// Reads `first_line` plus as many further lines as needed for it to parse
-/// as a complete `Program`, printing the continuation prompt (`$PS2`) for each one.
-///
-/// Whenever the only problem is that the input ran out mid-construct
-/// (`ParseError::incomplete`: an unclosed `if`/`while`/`for`/`case`/`{`/`(`,
-/// an unterminated quote, or a here-document still waiting for its
-/// delimiter, whether its `<<` was typed or came from an alias), one more
-/// line is read and the whole text parsed again. A line inside a
-/// here-document is taken as it stands; any other line first has its
-/// trailing `\` continuations joined (see `join_backslash_continuations`).
-///
-/// Returns the full text read, every physical line joined by `\n`, so the
-/// caller can record the whole command as a single history entry.
+/// Reads `first_line` and as many more lines (prompting with `$PS2`) as it
+/// takes to parse: a line more each time the input ran out inside a
+/// construct, a quote or a here-document. A line inside a here-document is
+/// taken as it is; others first have their `\` continuations joined.
+/// Returns the whole text, for one history entry.
 fn read_program(
     shell: &mut Shell,
     first_line: &str,
@@ -448,15 +422,9 @@ fn read_program(
     }
 }
 
-/// Joins `line` with however many further lines are needed to resolve every
-/// trailing `\` continuation, stripping each such backslash and splicing
-/// the next line directly onto it (matching what an unescaped `\<newline>`
-/// inside a single buffer already lexes as: nothing). An odd number of
-/// trailing backslashes means the last one escapes the newline; an even
-/// number means they're literal escaped backslashes and the line really
-/// does end there, the same rule the lexer itself would apply if this
-/// were one contiguous buffer instead of one `readline()` call per line.
-/// `before` is the lines of the command read before this one.
+/// Joins `line` with further lines while it ends in a `\` continuation: an
+/// odd number of trailing backslashes escapes the newline, an even number
+/// is literal backslashes. `before` is the lines of the command read so far.
 fn join_backslash_continuations(
     shell: &mut Shell,
     before: &str,

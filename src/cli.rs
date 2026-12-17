@@ -1,8 +1,7 @@
 use clap::Parser;
 
 /// A fast, minimal, modern Linux shell. Named after swag, slang for stylish flair.
-// CLI flag structs legitimately hold many booleans; grouping them would add
-// indirection without any benefit.
+// Each bool is a separate flag, never built positionally.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Parser, Clone)]
 #[command(name = "swagsh", version)]

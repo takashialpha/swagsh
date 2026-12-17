@@ -13,20 +13,13 @@ use crate::lexer::{
 
 mod compound;
 
-// ---------------------------------------------------------------------------
-// Parse errors
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone)]
 pub struct ParseError {
     pub line: usize,
     pub col: usize,
     pub msg: String,
-    /// Set when the parser ran out of tokens mid-construct (an unclosed
-    /// `if`/`while`/`for`/`case`/`{`/`(`, or an unterminated quote or
-    /// substitution from the lexer) rather than hitting a genuinely wrong
-    /// token. The REPL uses this to decide whether to prompt for more
-    /// input (`> `) instead of reporting a hard error.
+    /// The input ran out inside a construct (an unclosed `if`, `{`, quote, ...)
+    /// rather than holding a wrong token: the REPL reads another line.
     pub incomplete: bool,
     /// The input ended inside a here-document body (only reported by
     /// [`parse_with_aliases`]), so the next line belongs to the body as it
@@ -56,10 +49,6 @@ impl From<LexError> for ParseError {
 
 type ParseResult<T> = Result<T, ParseError>;
 
-// ---------------------------------------------------------------------------
-// Spanned token
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Clone)]
 struct Spanned {
     token: Token,
@@ -68,10 +57,6 @@ struct Spanned {
     /// Byte offset just past this token in the source, for `set -v`.
     end: usize,
 }
-
-// ---------------------------------------------------------------------------
-// Parser
-// ---------------------------------------------------------------------------
 
 /// Alias definitions, by name, as the parser sees them.
 pub type Aliases = crate::env::AliasMap;
@@ -132,15 +117,8 @@ pub struct Parser<'src> {
     alias_next: Option<usize>,
 }
 
-/// Every level of nested compound command (`{ }`, `( )`, `if`/`while`/...)
-/// recurses through `parse_command` exactly once, so bounding this bounds
-/// the whole `parse_command` -> `parse_pipeline` -> `parse_and_or` ->
-/// `parse_list` -> `parse_command` cycle (found unbounded by fuzzing, see
-/// fuzz/README.md: a few hundred levels of `{ }` nesting overflowed the
-/// native stack).
-/// A power of two, both well below the observed crash point (a few
-/// hundred levels) and far deeper than any script would plausibly nest by
-/// hand.
+/// Bounds the recursion through `parse_command`, which every nested compound
+/// command passes once: deep `{ { ...` nesting overflowed the stack.
 const MAX_PARSE_DEPTH: usize = 256;
 
 impl<'src> Parser<'src> {
@@ -155,14 +133,9 @@ impl<'src> Parser<'src> {
         Self::new_at_depth(src, 0, aliases)
     }
 
-    /// `Parser::new`, but starting the nesting counter at `depth` instead of
-    /// zero.
-    ///
-    /// A `$(...)` or backtick substitution is parsed by handing its interior
-    /// to a *new* `Parser`. Carrying the depth across that boundary makes
-    /// `MAX_PARSE_DEPTH` bound the real recursion, which crosses parser
-    /// instances: otherwise a few thousand nested `$(` would overflow the
-    /// stack even though the identical depth of `{ }` is rejected cleanly.
+    /// `Parser::new`, starting the nesting count at `depth`: a `$(...)` is parsed
+    /// by a new `Parser`, and carrying the depth over keeps `MAX_PARSE_DEPTH` a
+    /// bound on the whole recursion.
     fn new_at_depth(src: &'src str, depth: usize, aliases: Option<Rc<Aliases>>) -> Self {
         Self::with_lexer(Lexer::new(src), depth, aliases)
     }
@@ -301,10 +274,6 @@ impl<'src> Parser<'src> {
         Ok(true)
     }
 
-    // ------------------------------------------------------------------
-    // Cursor helpers
-    // ------------------------------------------------------------------
-
     #[inline]
     fn peek(&self) -> &Token {
         &self.tokens[self.pos].token
@@ -368,11 +337,8 @@ impl<'src> Parser<'src> {
         }
     }
 
-    /// The token the error points at ran out (`Token::Eof`): the grammar
-    /// wanted more but the input simply ended, e.g. `if true` with no
-    /// `then` yet. Every hard syntax error instead points at a real,
-    /// unexpected token, so this check alone is enough to tell the two
-    /// apart everywhere `err`/`expect` are used.
+    /// A syntax error at `Token::Eof` means the input ended early (`if true`
+    /// with no `then` yet); any other points at a wrong token.
     fn err(&self, msg: impl Into<String>) -> ParseError {
         if let Some(e) = self.reached_lex_error() {
             return e.clone();
@@ -401,10 +367,6 @@ impl<'src> Parser<'src> {
             false
         }
     }
-
-    // ------------------------------------------------------------------
-    // Top-level entry point
-    // ------------------------------------------------------------------
 
     /// # Errors
     ///
@@ -509,10 +471,6 @@ impl<'src> Parser<'src> {
         }
     }
 
-    // ------------------------------------------------------------------
-    // List  ::=  (NewlineList | AndOrList (';' | '&' | '\n')*)*
-    // ------------------------------------------------------------------
-
     fn parse_list(&mut self) -> ParseResult<Vec<AndOrList>> {
         let mut list = Vec::new();
         self.skip_newlines();
@@ -554,15 +512,7 @@ impl<'src> Parser<'src> {
         )
     }
 
-    // ------------------------------------------------------------------
-    // AndOrList  ::=  Pipeline (('&&' | '||') Newlines Pipeline)* ('&'|';')?
-    // ------------------------------------------------------------------
-
     fn parse_and_or(&mut self) -> ParseResult<AndOrList> {
-        // Almost always exactly one: a bare `&&`/`||` chain is the
-        // uncommon case. Sized to that instead of `Vec::new()`'s capacity
-        // 0, which over-allocates relative to the common single-item case
-        // on its first growth.
         let mut items = Vec::with_capacity(1);
         let pipeline = self.parse_pipeline()?;
 
@@ -609,10 +559,6 @@ impl<'src> Parser<'src> {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Pipeline  ::=  '!'? Command ('|' Newlines Command)*
-    // ------------------------------------------------------------------
-
     fn parse_pipeline(&mut self) -> ParseResult<Pipeline> {
         // `time` is reserved only here, at the start of a pipeline.
         let timed = if matches!(self.peek(), Token::Word(w) if w == "time") {
@@ -627,8 +573,6 @@ impl<'src> Parser<'src> {
             None
         };
         let negated = self.eat(&Token::Bang);
-        // Almost always exactly one: most commands aren't part of a `|`
-        // pipeline. See `parse_and_or`'s `items` for the same reasoning.
         let mut commands = Vec::with_capacity(1);
 
         commands.push(self.parse_command()?);
@@ -653,16 +597,7 @@ impl<'src> Parser<'src> {
         })
     }
 
-    // ------------------------------------------------------------------
-    // Command  ::=  CompoundCommand | FunctionDef | SimpleCommand
-    // ------------------------------------------------------------------
-
-    // Depth-limited wrapper around the real parser below: see
-    // `MAX_PARSE_DEPTH`. Found by fuzzing `parser::parse` (see
-    // fuzz/README.md) as an uncontrolled stack-overflow crash on deeply
-    // nested compound commands; not a memory-safety bug like the UTF-8
-    // escape bug that same fuzzing pass found and fixed elsewhere, just an
-    // uncontrolled crash on adversarial/pathological input.
+    // Depth-limited: see `MAX_PARSE_DEPTH`.
     fn parse_command(&mut self) -> ParseResult<Command> {
         self.depth += 1;
         let result = if self.depth > MAX_PARSE_DEPTH {
@@ -719,18 +654,7 @@ impl<'src> Parser<'src> {
         false
     }
 
-    // ------------------------------------------------------------------
-    // SimpleCommand
-    // ------------------------------------------------------------------
-
     fn parse_simple_cmd(&mut self) -> ParseResult<SimpleCmd> {
-        // Never worse than `Vec::new()`'s capacity 0 (anything beyond 1
-        // word reallocates regardless of where it started), and a real
-        // win for the bare-command/assignment-only case, which is common
-        // enough on its own (see `parse_and_or`'s `items` for the same
-        // reasoning). `redirects` stays `Vec::new()`: most commands have
-        // none at all, so pre-sizing it would waste an allocation outright
-        // more often than it would save one.
         let line = self.peek_spanned().line;
         let mut words = Vec::with_capacity(1);
         let mut redirects = Vec::new();
@@ -788,10 +712,7 @@ impl<'src> Parser<'src> {
                 redirects.push(self.parse_redirect()?);
                 continue;
             }
-            // A reserved word is only reserved as a command's *first*
-            // word; past that it's just text like any other argument
-            // (`echo done` prints `done`, it doesn't need a loop to
-            // close). `words` non-empty is exactly "not the first word."
+            // A reserved word is reserved only as a command's first word.
             if !words.is_empty()
                 && let Some(text) = keyword_text(self.peek())
             {
@@ -813,10 +734,6 @@ impl<'src> Parser<'src> {
             line,
         })
     }
-
-    // ------------------------------------------------------------------
-    // Word parsing
-    // ------------------------------------------------------------------
 
     /// Parses `raw` into the words its brace expansion makes, onto `words`.
     pub(super) fn push_words(&self, raw: String, words: &mut Vec<Word>) -> ParseResult<()> {
@@ -875,8 +792,6 @@ impl<'src> Parser<'src> {
     }
 
     /// `name=(items)`, from its lexed head (`name=` or `name+=`) and items.
-    // Kept out of line: rare, and inlined it bloats the hot parser
-    // frames that call it.
     #[inline(never)]
     fn parse_array_assign(&self, head: &str, raw_items: &[String]) -> ParseResult<Assign> {
         let name = head.trim_end_matches('=');
@@ -915,16 +830,6 @@ impl<'src> Parser<'src> {
         })
     }
 
-    // Takes `raw` by value, not `&str`: every call site already holds an
-    // owned `String` at the point it calls this (each already had to
-    // clone a token out of `self.tokens` to satisfy the borrow checker
-    // around the `self.advance()` right next to it), and the common case
-    // here is just handing that same text back inside `Word::Literal`
-    // unchanged. Borrowing it and re-`to_owned()`-ing on that path was a
-    // second, wholly redundant allocation of the same content; found
-    // during a page-fault-heavy parse benchmark (4500+ minor faults
-    // parsing a 20k-line script, vs. ~100-150 for bash/dash on the same
-    // input) that traced back to exactly this kind of doubled allocation.
     fn parse_word_str(&self, raw: String) -> ParseResult<Word> {
         let bytes = raw.as_bytes();
 
@@ -949,10 +854,6 @@ impl<'src> Parser<'src> {
         }
         Ok(Word::Compound(parts))
     }
-
-    // ------------------------------------------------------------------
-    // Redirect
-    // ------------------------------------------------------------------
 
     fn parse_redirect(&mut self) -> ParseResult<Redirect> {
         self.read_heredoc_body_at(self.pos);
@@ -1000,10 +901,6 @@ impl<'src> Parser<'src> {
             Token::HereString(s) => Ok(Redirect {
                 kind: RedirectKind::HereString,
                 fd: 0,
-                // `<<<`'s operand is an ordinary word (quote removal,
-                // parameter/command substitution, ...), not a heredoc body:
-                // `parse_word_str` is what every other redirect target
-                // above already goes through for exactly that reason.
                 target: self.parse_word_str(s)?,
                 fd_var: None,
             }),
@@ -1033,10 +930,6 @@ fn with_stderr_to_stdout(command: Command) -> Command {
         other => Command::Redirected(Box::new(other), vec![redirect]),
     }
 }
-
-// ---------------------------------------------------------------------------
-// Word decomposition
-// ---------------------------------------------------------------------------
 
 fn parse_dollar(
     raw: &str,
@@ -1095,21 +988,9 @@ fn parse_dollar(
     }
 }
 
-/// The word each reserved-word `Token` variant was lexed from: the text to
-/// fall back to at a grammar position that expects a plain word (a
-/// command's 2nd+ word, a case pattern, a `for` loop's variable, a case
-/// subject, a redirection target) but got a reserved-word token instead.
-///
-/// The lexer recognizes reserved words unconditionally, with no notion of
-/// where commands start and end, since it tokenizes one character at a
-/// time with no lookback. That's *right* for the position that actually
-/// matters, the first word of a new command (`if`/`while`/`done`/... need
-/// to be reserved there, unconditionally, for the grammar to work at all),
-/// but wrong everywhere else: `echo done` should print `done`, not fail to
-/// parse, and `case $x in done) ...` needs `done` as a pattern. Each call
-/// site above already knows from its own grammatical position that a
-/// reserved-word token here can only mean the plain text it was lexed
-/// from, so they fall back to it via this function instead of erroring.
+/// The text a reserved-word token was lexed from. The lexer reserves words
+/// everywhere, but they are reserved only where a command starts: elsewhere
+/// (`echo done`, `case $x in done)`) the parser takes them back as text.
 const fn keyword_text(tok: &Token) -> Option<&'static str> {
     Some(match tok {
         Token::If => "if",
@@ -1126,9 +1007,7 @@ const fn keyword_text(tok: &Token) -> Option<&'static str> {
         Token::Case => "case",
         Token::Esac => "esac",
         Token::Function => "function",
-        // Not reserved words in the `if`/`while` sense, but subject to the
-        // same positional rule: a standalone `{`/`}` anywhere but the start
-        // of a command is just that character as text (`echo }` prints `}`).
+        // `{` and `}` follow the same rule: `echo }` prints `}`.
         Token::LBrace => "{",
         Token::RBrace => "}",
         Token::Bang => "!",
@@ -1136,20 +1015,12 @@ const fn keyword_text(tok: &Token) -> Option<&'static str> {
     })
 }
 
-/// Splits a lexed word buffer into `Word` parts, resolving `$`/backtick
-/// expansions and backslash escapes as it goes. `in_dquotes` selects which
-/// escape rule the trailing `'\\'` arm applies: outside quotes, `\X` always
-/// becomes a quoted `X` (any character), so it loses any special meaning
-/// such as globbing or tilde expansion; inside double quotes,
-/// POSIX narrows that to `\$ \` \" \\` and a trailing `\<newline>` (dropped
-/// entirely); a backslash before anything else stays a literal backslash
-/// followed by that character, e.g. `"\t"` is the two characters `\` and
-/// `t`, not a tab.
+/// Splits a lexed word into `Word` parts, resolving expansions and escapes.
+/// Outside quotes `\X` quotes any `X`; inside double quotes (`in_dquotes`)
+/// only `\$`, ``\` ``, `\"`, `\\` and `\<newline>` are escapes (`"\t"` stays `\t`).
 fn decompose_word(raw: &str, nest: Nest<'_>, in_dquotes: bool) -> ParseResult<Vec<Word>> {
-    // Backstop for the nesting this function reaches on its own (a quoted
-    // region re-enters it, a `$(...)` re-enters the whole parser). The
-    // sub-parsers below carry `depth` onward so the limit spans every hop,
-    // not just the ones inside one `Parser`.
+    // A quoted region re-enters this, and a `$(...)` the whole parser: `depth`
+    // travels with both so `MAX_PARSE_DEPTH` bounds every hop.
     if nest.depth > MAX_PARSE_DEPTH {
         return Err(ParseError {
             line: 0,
@@ -1267,21 +1138,15 @@ fn read_double_quoted(
     while let Some((_, c)) = chars.next() {
         match c {
             '"' => break,
-            // An escaped quote can't be the closing delimiter; consume the
-            // pair atomically so the `"` isn't seen as anything but data
-            // here (`decompose_word` resolves the escape on its own pass).
+            // An escaped quote is data, not the closing quote.
             '\\' => {
                 inner.push('\\');
                 if let Some((_, next)) = chars.next() {
                     inner.push(next);
                 }
             }
-            // A nested `$(...)` can itself contain quotes (e.g.
-            // `"result: $(echo "nested")"`); skip the whole balanced span as
-            // one unit so an inner `"` isn't mistaken for this string's
-            // closing quote. The `decompose_word` call below re-parses it
-            // properly once `inner` is correctly bounded.
-            // `$$` is a parameter, so a `(` after it starts nothing.
+            // A `$(...)` inside can hold quotes of its own (`"$(echo "x")"`): skip it
+            // whole. `$$` is a parameter, so a `(` after it starts nothing.
             '$' if chars.peek().map(|&(_, c)| c) == Some('$') => {
                 chars.next();
                 inner.push_str("$$");
@@ -1379,10 +1244,6 @@ fn expansion_source(fragment: &str) -> String {
     out
 }
 
-// ---------------------------------------------------------------------------
-// Public convenience
-// ---------------------------------------------------------------------------
-
 /// Parses `raw`, already-lexed word text such as a `${var:-word}` operand,
 /// into a [`Word`], with backslashes following double-quote rules when
 /// `in_dquotes`.
@@ -1463,12 +1324,9 @@ pub fn parse(src: &str) -> ParseResult<Program> {
     Parser::new(src).parse()
 }
 
-/// [`parse`], expanding `aliases` while parsing, for input typed at the
-/// prompt.
-///
-/// A here-document whose body runs into the end of `src`, wherever its
-/// `<<` came from, makes the input incomplete (see
-/// [`ParseError::in_heredoc`]) instead of ending there with a warning.
+/// [`parse`], expanding `aliases`, for input typed at the prompt. A
+/// here-document running into the end of `src` makes the input incomplete
+/// (see [`ParseError::in_heredoc`]) rather than ending with a warning.
 ///
 /// # Errors
 ///
