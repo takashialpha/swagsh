@@ -20,6 +20,10 @@ build target="":
 # everything CI runs
 check: fmt lint test boundaries deps fuzz-build
 
+# time swagsh against bash and dash; NAMES picks workloads from bench/
+bench *names: build
+    sh bench/run.sh {{ names }}
+
 # check formatting
 fmt:
     cargo fmt --all -- --check

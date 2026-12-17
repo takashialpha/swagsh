@@ -14,7 +14,6 @@
 **A fast, minimal, modern Linux shell. Named after swag, slang for stylish flair.**
 
 [![crates.io](https://img.shields.io/crates/v/swagsh?style=flat-square&color=64b4ff&labelColor=161616)](https://crates.io/crates/swagsh)
-[![AUR](https://img.shields.io/aur/version/swagsh?style=flat-square&color=64b4ff&labelColor=161616)](https://aur.archlinux.org/packages/swagsh)
 [![License](https://img.shields.io/crates/l/swagsh?style=flat-square&color=64b4ff&labelColor=161616)](LICENSE)
 
 </div>
@@ -98,8 +97,10 @@ Syntax highlighting, Tab completion (other programs' options too, from their man
 
 ## Performance
 
-Median of 10 runs with `hyperfine --shell=none` on Linux x86-64; each
-workload is a small script looping over the one thing named.
+Measured with `hyperfine --shell=none` on Linux x86-64. Each workload is a
+small script in [`bench/`](bench) looping over the one thing named; `just
+bench` runs them all against bash and dash, and `just bench recursion
+read-loop` just those.
 
 | Workload | vs bash | vs dash |
 |:---|:---:|:---:|
@@ -127,12 +128,6 @@ than interpretation.
 
 ```sh
 cargo install swagsh
-```
-
-**AUR (Arch Linux)**
-
-```sh
-paru -S swagsh   # or: yay -S swagsh
 ```
 
 **From source**
@@ -335,6 +330,7 @@ own lists what there is; `just check` is the whole gate:
 
 ```sh
 just check        # fmt + lint + test + boundaries + deps + fuzz-build
+just bench        # time swagsh against bash and dash (needs hyperfine)
 just fuzz parse   # fuzz one target (needs nightly and cargo-fuzz)
 just clean        # target/, and the corpus/artifacts cargo does not own
 ```
