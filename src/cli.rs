@@ -64,7 +64,7 @@ impl Cli {
 }
 
 /// The letters of the `set` options that may be given on the command line.
-const SET_LETTERS: &str = "abCefHmnuvx";
+const SET_LETTERS: &str = "aBbCEefHmnTuvx";
 
 /// Splits the shell's arguments (without `argv[0]`) into those for [`Cli`]
 /// and the `set` options among them (`-e`, `+x`, `-o pipefail`).

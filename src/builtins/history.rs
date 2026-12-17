@@ -196,8 +196,7 @@ pub fn default_editor(shell: &Shell) -> String {
 /// Writes `text` to a temporary file, runs `editor` on it, and returns what
 /// the file holds afterwards. `who` names the caller in messages.
 pub fn edit_in(shell: &mut Shell, who: &str, editor: &str, text: &str) -> Result<String> {
-    let path = std::env::temp_dir().join(format!("swagsh-{who}-{}.sh", std::process::id()));
-    std::fs::write(&path, text).map_err(|e| anyhow!("{who}: {}: {e}", path.display()))?;
+    let path = create_private_temp(who, text).map_err(|e| anyhow!("{who}: {e}"))?;
     let command = format!(
         "{editor} {}",
         crate::expand::shell_quote(&path.to_string_lossy())
@@ -209,4 +208,33 @@ pub fn edit_in(shell: &mut Shell, who: &str, editor: &str, text: &str) -> Result
         bail!("{who}: {editor} failed");
     }
     edited.map_err(|e| anyhow!("{who}: {e}"))
+}
+
+/// A new file in the temporary directory holding `text`, readable only by
+/// the user. Its name is unpredictable and it is created exclusively, so a
+/// file or symlink planted there in advance is never written through.
+pub fn create_private_temp(who: &str, text: &str) -> std::io::Result<std::path::PathBuf> {
+    use std::hash::{BuildHasher, RandomState};
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let dir = std::env::temp_dir();
+    let mut attempt = 0u64;
+    loop {
+        let tag = RandomState::new().hash_one((std::process::id(), attempt));
+        let path = dir.join(format!("swagsh-{who}-{tag:016x}.sh"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                file.write_all(text.as_bytes())?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 16 => attempt += 1,
+            Err(e) => return Err(e),
+        }
+    }
 }

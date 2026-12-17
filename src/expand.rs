@@ -543,7 +543,8 @@ fn unescape_with(s: &str, format: bool) -> (String, bool) {
 }
 
 /// Decodes the inside of a `$'...'` string: the escapes of C, plus `\e`
-/// and `\E` for escape and `\cX` for control-X.
+/// and `\E` for escape and `\cX` for control-X. As in bash, a NUL ends
+/// the string.
 #[must_use]
 pub fn ansi_c_unescape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -604,6 +605,9 @@ pub fn ansi_c_unescape(s: &str) -> String {
                 out.push(other);
             }
         }
+    }
+    if let Some(nul) = out.find('\0') {
+        out.truncate(nul);
     }
     out
 }
@@ -1783,7 +1787,7 @@ impl<'t> ArithParser<'t, '_> {
             } else {
                 op.precedence() + 1
             };
-            let rhs = self.binary(next_prec, rhs_eval)?;
+            let rhs = self.nested(|p| p.binary(next_prec, rhs_eval))?;
             lhs = if eval { op.apply(lhs, rhs)? } else { 0 };
         }
         Ok(lhs)

@@ -361,6 +361,15 @@ impl Output {
             Some(Count::Arg) => usize::try_from(args.next_count()).ok(),
             None => None,
         };
+        // Past `INT_MAX`, as in bash: C's printf cannot take more, and a
+        // huge width would be allocated before it is written.
+        let limit = usize::try_from(i32::MAX).unwrap_or(usize::MAX);
+        if width > limit || precision.is_some_and(|p| p > limit) {
+            emit("printf: width or precision too large".to_owned());
+            args.failed = true;
+            self.stopped = true;
+            return;
+        }
         let truncate = |s: String| match precision {
             Some(p) => s.chars().take(p).collect(),
             None => s,

@@ -55,7 +55,11 @@ pub fn expand(line: &str, history: &[String]) -> Result<Option<Expanded>, String
             out.push(chars[i + 1]);
             i += 2;
             continue;
-        } else if c == '!' && !in_single && starts_reference(chars.get(i + 1).copied()) {
+        } else if c == '!'
+            && !in_single
+            && !is_parameter(&chars[..i])
+            && starts_reference(chars.get(i + 1).copied())
+        {
             let (text, next) = state.reference(&chars, i + 1)?;
             out.push_str(&text);
             i = next;
@@ -69,6 +73,12 @@ pub fn expand(line: &str, history: &[String]) -> Result<Option<Expanded>, String
         line: out,
         print_only: state.print_only,
     }))
+}
+
+/// Whether a `!` after `before` is part of a parameter, `$!` or `${!name}`,
+/// which bash leaves alone too.
+const fn is_parameter(before: &[char]) -> bool {
+    matches!(before, [.., '$'] | [.., '$', '{'])
 }
 
 /// What may follow a `!` for it to begin a reference: not a blank, the end,

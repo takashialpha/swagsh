@@ -24,6 +24,9 @@ pub fn expand(raw: &str) -> Option<Vec<String>> {
 
 /// Expands `raw`, whose first `from` bytes hold no brace expression.
 fn expand_into(raw: &str, from: usize, out: &mut Vec<String>, bytes: &mut usize) -> Option<()> {
+    if crate::sys::stack_exhausted() {
+        return None;
+    }
     let Some((open, close, items)) = first_brace(raw, from) else {
         *bytes += raw.len();
         if out.len() >= MAX_WORDS || *bytes > MAX_BYTES {

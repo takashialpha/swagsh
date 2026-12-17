@@ -3,7 +3,7 @@ use crate::ast::{
     GroupCmd, IfClause, WhileClause, Word,
 };
 use crate::expand::find_unnested;
-use crate::lexer::{CondToken, PROC_SUB, QUOTE_END, QUOTE_START, Token};
+use crate::lexer::{CondToken, Lexer, PROC_SUB, QUOTE_END, QUOTE_START, Token};
 
 use super::{ParseResult, Parser, Spanned, keyword_text};
 
@@ -77,7 +77,7 @@ impl Parser<'_> {
             }
             words
         } else {
-            vec![Word::Var("@".to_owned())]
+            vec![Word::Quoted(Box::new(Word::Var("@".to_owned())))]
         };
 
         self.skip_newlines();
@@ -122,19 +122,28 @@ impl Parser<'_> {
     /// past the `[[` is dropped and read again in that grammar.
     #[inline(never)]
     pub(super) fn parse_cond(&mut self) -> ParseResult<Command> {
+        let pos = self.pos;
+        if let Some((name, start, end)) = self
+            .alias_spans
+            .iter()
+            .find(|(_, start, end)| (*start..*end).contains(&pos))
+            .cloned()
+        {
+            return self.parse_alias_cond(&name, pos - start, end);
+        }
         let Spanned { line, col, end, .. } = self.tokens[self.pos];
         self.tokens.truncate(self.pos + 1);
         self.lexed_eof = false;
         if self.lex_error.as_ref().is_some_and(|(i, _)| *i > self.pos) {
             self.lex_error = None;
         }
-        let pos = self.pos;
         self.unfilled_heredocs.retain(|&i| i <= pos);
         self.lexer.rewind(end, line, col + 2);
         // `pos` stays on the `[[` until the expression is read, so that an
         // error in it has a token to point at.
         let mut cond = CondParser {
             parser: self,
+            alias: None,
             peeked: Vec::new(),
         };
         let expr = cond.or()?;
@@ -146,6 +155,61 @@ impl Parser<'_> {
                     .err(format!("unexpected `{}` in `[[`", cond_text(&other))));
             }
         }
+        self.pos += 1;
+        self.fill();
+        Ok(Command::Cond(Box::new(expr)))
+    }
+
+    /// `[[` as the word at `index` of alias `name`, whose tokens end at
+    /// `span_end`: the expression is lexed from the alias's text, which
+    /// must hold all of it, and what follows `]]` there is lexed again.
+    fn parse_alias_cond(
+        &mut self,
+        name: &str,
+        index: usize,
+        span_end: usize,
+    ) -> ParseResult<Command> {
+        let value = self
+            .aliases
+            .as_ref()
+            .and_then(|a| a.get(name))
+            .cloned()
+            .unwrap_or_default();
+        let mut lexer = Lexer::new(&value);
+        for _ in 0..index {
+            lexer.next_token()?;
+        }
+        if !matches!(lexer.next_token()?, Token::Word(w) if w == "[[") {
+            return Err(self.err("`[[` in an alias must be its own word"));
+        }
+        let mut cond = CondParser {
+            parser: self,
+            alias: Some(lexer),
+            peeked: Vec::new(),
+        };
+        let expr = cond.or()?;
+        match cond.next()? {
+            CondToken::End => {}
+            other => {
+                return Err(cond
+                    .parser
+                    .err(format!("unexpected `{}` in `[[`", cond_text(&other))));
+            }
+        }
+        let rest = cond.alias.map_or(0, |l| l.offset());
+        let rest = super::lex_alias_value(&value[rest..])?;
+        let Spanned { line, col, end, .. } = self.tokens[self.pos];
+        let rest = rest
+            .tokens
+            .into_iter()
+            .map(|token| Spanned {
+                token,
+                line,
+                col,
+                end,
+            })
+            .collect();
+        self.replace_tokens(self.pos + 1..span_end, rest);
         self.pos += 1;
         self.fill();
         Ok(Command::Cond(Box::new(expr)))
@@ -366,16 +430,27 @@ fn cond_text(token: &CondToken) -> String {
 
 /// Parses the expression of `[[ ... ]]`, reading tokens straight from the
 /// lexer.
-struct CondParser<'p, 'src> {
+struct CondParser<'p, 'src, 'a> {
     parser: &'p mut Parser<'src>,
+    /// Lexes an alias's text instead of the input, for a `[[` from one.
+    alias: Option<Lexer<'a>>,
     /// Tokens read ahead, next first.
     peeked: Vec<CondToken>,
 }
 
-impl CondParser<'_, '_> {
+impl CondParser<'_, '_, '_> {
+    fn lex(&mut self) -> ParseResult<CondToken> {
+        match &mut self.alias {
+            Some(lexer) => lexer
+                .cond_token()
+                .map_err(|_| self.parser.err("`[[` in an alias must end in it")),
+            None => Ok(self.parser.lexer.cond_token()?),
+        }
+    }
+
     fn next(&mut self) -> ParseResult<CondToken> {
         if self.peeked.is_empty() {
-            return Ok(self.parser.lexer.cond_token()?);
+            return self.lex();
         }
         Ok(self.peeked.remove(0))
     }
@@ -383,7 +458,7 @@ impl CondParser<'_, '_> {
     /// The token `n` places ahead, without taking it.
     fn peek(&mut self, n: usize) -> ParseResult<&CondToken> {
         while self.peeked.len() <= n {
-            let token = self.parser.lexer.cond_token()?;
+            let token = self.lex()?;
             self.peeked.push(token);
         }
         Ok(&self.peeked[n])
@@ -417,6 +492,9 @@ impl CondParser<'_, '_> {
 
     /// `not := '!' not | primary`
     fn not(&mut self) -> ParseResult<CondExpr> {
+        if crate::sys::stack_exhausted() {
+            return Err(self.parser.err("`[[` expression too deeply nested"));
+        }
         if *self.peek(0)? == CondToken::Not {
             self.next()?;
             return Ok(CondExpr::Not(Box::new(self.not()?)));
@@ -458,7 +536,10 @@ impl CondParser<'_, '_> {
                     if !self.peeked.is_empty() {
                         return Err(self.parser.err("unexpected regular expression in `[[`"));
                     }
-                    self.parser.lexer.cond_regex()?
+                    match &mut self.alias {
+                        Some(lexer) => lexer.cond_regex()?,
+                        None => self.parser.lexer.cond_regex()?,
+                    }
                 } else {
                     match self.next()? {
                         CondToken::Word(rhs) => rhs,

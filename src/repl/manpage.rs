@@ -113,7 +113,7 @@ fn describe(prefix: &str, path: &str, found: &mut std::collections::BTreeMap<Str
 
 /// The text of the SYNOPSIS section, with mdoc's optional parts in
 /// brackets as man pages write them.
-fn synopsis(text: &str) -> String {
+pub fn synopsis(text: &str) -> String {
     let mut out = String::new();
     let mut inside = false;
     for line in text.lines() {
@@ -481,7 +481,7 @@ fn special(name: &str) -> &'static str {
 
 /// The options a tag names: `-l, --long` gives `-l` and `--long`, and
 /// `--color[=WHEN]` gives `--color`.
-fn option_words(tag: &str) -> Vec<String> {
+pub fn option_words(tag: &str) -> Vec<String> {
     let mut words = Vec::new();
     for part in tag.split([',', '|']) {
         let Some(token) = part.split_whitespace().next() else {
@@ -517,104 +517,4 @@ fn first_sentence(text: &str) -> String {
     }
     let cut: String = sentence.chars().take(59).collect();
     format!("{}…", cut.trim_end())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn words(text: &str) -> Vec<(Vec<String>, String)> {
-        parse(text).into_iter().map(|o| (o.words, o.what)).collect()
-    }
-
-    fn w(list: &[&str], what: &str) -> (Vec<String>, String) {
-        (
-            list.iter().map(|&s| s.to_owned()).collect(),
-            what.to_owned(),
-        )
-    }
-
-    #[test]
-    fn tp_tags() {
-        let page = ".TP\n\\fB\\-l\\fR, \\fB\\-\\-long\\fR\nDisplay detailed information.\n\
-                    .TP\n\\fB\\-T\\fR, \\fB\\-\\-tabsize\\fR \\fI<COLS>\\fR\nAssume tab stops.\n";
-        assert_eq!(
-            words(page),
-            [
-                w(&["-l", "--long"], "Display detailed information"),
-                w(&["-T", "--tabsize"], "Assume tab stops")
-            ]
-        );
-    }
-
-    #[test]
-    fn pp_tags_from_asciidoc() {
-        let page = ".PP\n\\fB\\-a\\fR, \\fB\\-\\-all\\fR\n.RS 4\nStage files. More text.\n.RE\n\
-                    .PP\nSome prose\n";
-        assert_eq!(words(page), [w(&["-a", "--all"], "Stage files")]);
-    }
-
-    #[test]
-    fn mdoc_items() {
-        let page = ".It Fl B Ar bind_interface\nBind to the address of\n.Ar bind_interface\n\
-                    on the host.\n.It Fl 4\nForces IPv4.\n";
-        assert_eq!(
-            words(page),
-            [
-                w(&["-B"], "Bind to the address of bind_interface on the host"),
-                w(&["-4"], "Forces IPv4")
-            ]
-        );
-    }
-
-    #[test]
-    fn tags_before_an_indent() {
-        let page = ".SS OPTIONS\n\\fB\\-s\\fP, \\fB\\-\\-case\\-sensitive\\fP\n.RS 4\n\
-                    Search case sensitively.\n.RE\n.TP\n.BR \\-R \", \" \\-\\^\\-deref\nFollow links.\n";
-        assert_eq!(
-            parse(page)
-                .into_iter()
-                .map(|o| (o.tag, o.what))
-                .collect::<Vec<_>>(),
-            [
-                (
-                    "-s, --case-sensitive".to_owned(),
-                    "Search case sensitively".to_owned()
-                ),
-                ("-R, --deref".to_owned(), "Follow links".to_owned())
-            ]
-        );
-    }
-
-    #[test]
-    fn ip_tags() {
-        let page = ".IP \"\\-a, \\-\\-append\"\nAppend to the file.\n.IP DICT\nDictionaries.\n";
-        assert_eq!(words(page), [w(&["-a", "--append"], "Append to the file")]);
-    }
-
-    #[test]
-    fn operands() {
-        assert!(!takes_operands(
-            "clear [ -x ] [ -T terminal-type ] clear -V",
-            "clear"
-        ));
-        assert!(takes_operands("ls [OPTION]... [FILE]...", "ls"));
-        assert!(!takes_operands("pwd [OPTIONS]", "pwd"));
-        assert!(takes_operands("cd [OPTIONS] [DIR]", "cd"));
-        assert!(takes_operands(
-            "git commit [-a | --interactive] [-m <msg>] [--] [<pathspec>...]",
-            "git-commit"
-        ));
-        let mdoc = ".Sh SYNOPSIS\n.Nm ssh\n.Op Fl 46A\n.Op Fl B Ar bind_interface\n.Ar destination\n.Sh DESCRIPTION\nx\n";
-        assert!(takes_operands(&synopsis(mdoc), "ssh"));
-        let none = ".Sh SYNOPSIS\n.Nm true\n.Op Fl v\n.Sh DESCRIPTION\n";
-        assert!(!takes_operands(&synopsis(none), "true"));
-    }
-
-    #[test]
-    fn values_are_not_part_of_the_word() {
-        assert_eq!(option_words("--color[=WHEN]"), ["--color"]);
-        assert_eq!(option_words("--format=FORMAT, -f"), ["--format", "-f"]);
-        assert_eq!(option_words("- (a dash)"), Vec::<String>::new());
-    }
 }

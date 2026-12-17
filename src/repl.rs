@@ -27,7 +27,7 @@ pub mod git;
 mod helper;
 pub mod highlight;
 pub mod histexpand;
-mod manpage;
+pub(crate) mod manpage;
 mod notify;
 mod pager;
 
@@ -52,6 +52,9 @@ pub fn run_interactive(mut shell: Shell, cli: &Cli) -> Result<()> {
     // How long the last command ran, for the prompt.
     let mut took = None;
     loop {
+        if crate::signal::hung_up() {
+            break;
+        }
         announce_jobs(&mut shell);
         rl.set_edit_mode(edit_mode(&shell));
         let prompt = build_prompt(&mut shell, &settings.prompt, took.take());
@@ -119,27 +122,42 @@ pub fn run_interactive(mut shell: Shell, cli: &Cli) -> Result<()> {
                 }
                 let _ = std::io::stdout().flush();
             }
-            Err(ReadlineError::Interrupted) => {}
-            Err(ReadlineError::Eof) => break,
+            Err(ReadlineError::Interrupted) if !crate::signal::hung_up() => {}
+            Err(ReadlineError::Interrupted | ReadlineError::Eof) => break,
+            Err(_) if crate::signal::hung_up() => break,
             Err(e) => {
                 emit(format!("readline: {e}"));
                 break;
             }
         }
     }
+    end_session(shell, &mut rl, history_path.as_deref(), cli, exit_code)
+}
 
-    let save = |rl: &mut LineEditor, p: &std::path::Path| {
-        if shell.shopt.histappend {
+/// Saves the history and exits: with `exit_code`, 129 after a hangup (which
+/// goes on to the jobs), or the last status.
+fn end_session(
+    mut shell: Shell,
+    rl: &mut LineEditor,
+    history_path: Option<&std::path::Path>,
+    cli: &Cli,
+    exit_code: Option<i32>,
+) -> ! {
+    let exit_code = if crate::signal::hung_up() {
+        hang_up_jobs(&shell);
+        Some(128 + rustix::process::Signal::HUP.as_raw())
+    } else {
+        exit_code
+    };
+    if let Some(p) = history_path.filter(|_| !cli.private) {
+        let saved = if shell.shopt.histappend {
             rl.append_history(p)
         } else {
             rl.save_history(p)
+        };
+        if let Err(e) = saved {
+            emit(format!("history: could not save to {}: {e}", p.display()));
         }
-    };
-    if !cli.private
-        && let Some(ref p) = history_path
-        && let Err(e) = save(&mut rl, p)
-    {
-        emit(format!("history: could not save to {}: {e}", p.display()));
     }
     let code = exit_code.unwrap_or(shell.last_status.0);
     shell.exit(code)
@@ -205,9 +223,24 @@ fn edit_mode(shell: &Shell) -> EditMode {
     }
 }
 
+/// Passes a hangup on to every job, waking stopped ones to receive it, as
+/// bash does: a background job is not in the terminal's foreground group,
+/// which is all the kernel signals.
+fn hang_up_jobs(shell: &Shell) {
+    use rustix::process::{Signal, kill_process_group};
+    let live = shell
+        .jobs
+        .iter()
+        .filter(|j| !matches!(j.state, crate::jobs::JobState::Done(_)));
+    for job in live {
+        let _ = kill_process_group(job.pgid, Signal::HUP);
+        let _ = kill_process_group(job.pgid, Signal::CONT);
+    }
+}
+
 /// Reports the jobs that stopped or finished, before a prompt.
 fn announce_jobs(shell: &mut Shell) {
-    shell.jobs.reap_nonblocking();
+    shell.reap_exited();
     if shell.monitor {
         for line in shell.jobs.take_stopped() {
             eprintln!("{line}");

@@ -3,9 +3,13 @@
 //! `git status`.
 
 use std::fmt::Write as _;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Read as _;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 use crate::env::Env;
 
@@ -54,7 +58,7 @@ impl Info {
 #[must_use]
 pub fn info(dir: &Path, status: bool, env: &Env) -> Option<Info> {
     let git_dir = git_dir(dir)?;
-    let head = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let head = read_small(&git_dir.join("HEAD"))?;
     let head = head.trim();
     let branch = head.strip_prefix("ref: ").map_or_else(
         || head.get(..7).unwrap_or(head).to_owned(),
@@ -71,18 +75,43 @@ pub fn info(dir: &Path, status: bool, env: &Env) -> Option<Info> {
 }
 
 /// The `.git` directory of the repository `dir` is in. In a linked work
-/// tree or a submodule, `.git` is a file naming it.
+/// tree or a submodule, `.git` is a file naming it. As git does, a `.git`
+/// someone else owns is not used: another user could plant one in `/tmp`.
 fn git_dir(dir: &Path) -> Option<PathBuf> {
+    let uid = rustix::process::getuid().as_raw();
     for d in dir.ancestors() {
         let dot = d.join(".git");
-        if dot.is_dir() {
+        let Ok(meta) = std::fs::metadata(&dot) else {
+            continue;
+        };
+        if meta.uid() != uid {
+            return None;
+        }
+        if meta.is_dir() {
             return Some(dot);
         }
-        if let Ok(text) = std::fs::read_to_string(&dot) {
-            return text.strip_prefix("gitdir:").map(|path| d.join(path.trim()));
-        }
+        return read_small(&dot)?
+            .strip_prefix("gitdir:")
+            .map(|path| d.join(path.trim()));
     }
     None
+}
+
+/// The text of `path` if it is a regular file of at most a few KiB: a
+/// FIFO would block the prompt, and a device could be endless.
+fn read_small(path: &Path) -> Option<String> {
+    // Non-blocking, or opening a FIFO would wait for a writer.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(rustix::fs::OFlags::NONBLOCK.bits().cast_signed())
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(4096).read_to_string(&mut text).ok()?;
+    Some(text)
 }
 
 fn find_git(env: &Env) -> Option<PathBuf> {
@@ -96,11 +125,20 @@ fn find_git(env: &Env) -> Option<PathBuf> {
         })
 }
 
+/// How long the prompt waits for `git status`; past it, only the branch
+/// is shown.
+const STATUS_TIMEOUT: Duration = Duration::from_millis(500);
+
 /// Fills in the state of the work tree from `git status`, run with the
-/// shell's exported variables.
+/// shell's exported variables. The fsmonitor (a command the repository's
+/// config names) and the untracked cache are turned off.
 fn read_status(git: &Path, dir: &Path, env: &Env, info: &mut Info) {
-    let output = Command::new(git)
+    let child = Command::new(git)
         .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
             "--no-optional-locks",
             "status",
             "--porcelain=v2",
@@ -110,16 +148,45 @@ fn read_status(git: &Path, dir: &Path, env: &Env, info: &mut Info) {
         .env_clear()
         .envs(env.exported())
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output();
-    let Ok(output) = output else { return };
-    if output.status.success() {
-        parse_status(&String::from_utf8_lossy(&output.stdout), info);
+        .spawn();
+    let Ok(mut child) = child else { return };
+    let text = child
+        .stdout
+        .take()
+        .and_then(|out| read_until(out, Instant::now() + STATUS_TIMEOUT));
+    if text.is_none() {
+        let _ = child.kill();
+    }
+    let succeeded = child.wait().is_ok_and(|s| s.success());
+    if let (true, Some(text)) = (succeeded, text) {
+        parse_status(&String::from_utf8_lossy(&text), info);
+    }
+}
+
+/// All of `out`, if it reaches its end before `deadline`.
+fn read_until(mut out: std::process::ChildStdout, deadline: Instant) -> Option<Vec<u8>> {
+    let mut text = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        let left = deadline.checked_duration_since(Instant::now())?;
+        let left = Timespec::try_from(left).ok()?;
+        let mut fds = [PollFd::new(&out, PollFlags::IN)];
+        if poll(&mut fds, Some(&left)).ok()? == 0 {
+            return None;
+        }
+        match out.read(&mut buf) {
+            Ok(0) => return Some(text),
+            Ok(n) => text.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
     }
 }
 
 /// Reads `git status --porcelain=v2 --branch` output into `info`.
-fn parse_status(text: &str, info: &mut Info) {
+pub(crate) fn parse_status(text: &str, info: &mut Info) {
     for line in text.lines() {
         if let Some(counts) = line.strip_prefix("# branch.ab ") {
             for count in counts.split_whitespace() {
@@ -138,25 +205,5 @@ fn parse_status(text: &str, info: &mut Info) {
         } else if line.starts_with("? ") {
             info.untracked = true;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn status_marks() {
-        let mut info = Info {
-            branch: "main".to_owned(),
-            ..Info::default()
-        };
-        parse_status(
-            "# branch.oid abc\n# branch.head main\n# branch.ab +2 -1\n\
-             1 .M N... 100644 100644 100644 a b file\n\
-             1 A. N... 000000 100644 100644 a b new\n? junk\n",
-            &mut info,
-        );
-        assert_eq!(info.render(), "main *+?↑2↓1");
     }
 }

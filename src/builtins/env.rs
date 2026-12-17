@@ -113,7 +113,7 @@ impl Help for Set {
             .collect();
         HelpPage::manual(
             "Set shell options and the positional parameters",
-            "set [-abCefHmnuvx] [-o OPTION] [--] [ARG...]",
+            "set [-aBbCEefHhmnTuvx] [-o OPTION] [--] [ARG...]",
             &options,
             &[
                 Example {
@@ -175,8 +175,9 @@ fn print_all_vars(shell: &mut Shell) -> Result<ExitStatus> {
 }
 
 /// Applies the leading `-`/`+` options in `args` to `shell`, returning the
-/// rest and whether a `--` ended them. An option it does not implement is
-/// an error (exit 2), not ignored.
+/// rest and whether a `--` ended them. Each `o` in a group takes the next
+/// word as an option name (`set -euo pipefail`). An option it does not
+/// implement is an error (exit 2), not ignored.
 fn apply_set_flags<'a>(shell: &mut Shell, args: &'a [&'a str]) -> Result<(&'a [&'a str], bool)> {
     let mut i = 0;
     let mut saw_double_dash = false;
@@ -202,31 +203,29 @@ fn apply_set_flags<'a>(shell: &mut Shell, args: &'a [&'a str]) -> Result<(&'a [&
             Some(b'+') => false,
             _ => break,
         };
-        let rest = &arg[1..];
-        if rest == "o" {
-            i += 1;
-            let Some(&name) = args.get(i) else {
-                print_set_o_status(shell, enable)?;
-                return Ok((&[], false));
-            };
-            let option = OPTIONS
-                .iter()
-                .find(|o| o.name == name)
-                .ok_or_else(|| anyhow::anyhow!("set: {name}: invalid option name"))?;
-            match option.letter {
-                Some(letter) => set_option(shell, letter, enable),
-                None => set_named_option(shell, name, enable),
+        for c in arg[1..].chars() {
+            if c == 'o' {
+                i += 1;
+                let Some(&name) = args.get(i) else {
+                    print_set_o_status(shell, enable)?;
+                    return Ok((&[], false));
+                };
+                let option = OPTIONS
+                    .iter()
+                    .find(|o| o.name == name)
+                    .ok_or_else(|| anyhow::anyhow!("set: {name}: invalid option name"))?;
+                match option.letter {
+                    Some(letter) => set_option(shell, letter, enable)?,
+                    None => set_named_option(shell, name, enable),
+                }
+                continue;
             }
-            i += 1;
-            continue;
-        }
-        for c in rest.chars() {
             if !OPTIONS.iter().any(|o| o.letter == Some(c)) {
                 anyhow::bail!(
-                    "set: {arg}: invalid option\nset: usage: set [-abCefHmnuvx] [-o option] [--] [arg ...]"
+                    "set: {arg}: invalid option\nset: usage: set [-aBbCEefHhmnTuvx] [-o option] [--] [arg ...]"
                 );
             }
-            set_option(shell, c, enable);
+            set_option(shell, c, enable)?;
         }
         i += 1;
     }
@@ -254,9 +253,29 @@ const OPTIONS: &[ShellOption] = &[
         what: "Emacs keys at the prompt (the opposite of `vi`)",
     },
     ShellOption {
+        letter: Some('B'),
+        name: "braceexpand",
+        what: "Expand `{a,b}` braces (always on)",
+    },
+    ShellOption {
         letter: Some('e'),
         name: "errexit",
         what: "Exit when a command fails",
+    },
+    ShellOption {
+        letter: Some('E'),
+        name: "errtrace",
+        what: "Functions inherit the `ERR` trap",
+    },
+    ShellOption {
+        letter: Some('T'),
+        name: "functrace",
+        what: "Functions inherit the `DEBUG` and `RETURN` traps",
+    },
+    ShellOption {
+        letter: Some('h'),
+        name: "hashall",
+        what: "Remember where commands are found (always on)",
     },
     ShellOption {
         letter: Some('H'),
@@ -299,6 +318,11 @@ const OPTIONS: &[ShellOption] = &[
         what: "A pipeline fails when any of its commands fails",
     },
     ShellOption {
+        letter: None,
+        name: "posix",
+        what: "Accepted for bash scripts, which set it; changes nothing",
+    },
+    ShellOption {
         letter: Some('v'),
         name: "verbose",
         what: "Print each command as it is read",
@@ -315,27 +339,34 @@ const OPTIONS: &[ShellOption] = &[
     },
 ];
 
-fn set_option(shell: &mut Shell, letter: char, enable: bool) {
+fn set_option(shell: &mut Shell, letter: char, enable: bool) -> Result<()> {
     match letter {
+        'B' | 'h' if !enable => {
+            anyhow::bail!("set: +{letter}: this option cannot be turned off");
+        }
         'a' => shell.env.allexport = enable,
         'b' => shell.notify = enable,
         'H' => shell.histexpand = enable,
         'C' => shell.noclobber = enable,
         'e' => shell.errexit = enable,
+        'E' => shell.errtrace = enable,
         'f' => shell.noglob = enable,
         'm' => shell.set_monitor(enable),
         'n' => shell.noexec = enable,
         'u' => shell.nounset = enable,
         'v' => shell.verbose = enable,
+        'T' => shell.functrace = enable,
         'x' => shell.xtrace = enable,
         _ => {}
     }
+    Ok(())
 }
 
 /// Sets an option that has only a long name.
 fn set_named_option(shell: &mut Shell, name: &str, enable: bool) {
     match name {
         "pipefail" => shell.pipefail = enable,
+        "posix" => shell.posix = enable,
         "vi" => shell.vi = Some(enable),
         "emacs" => shell.vi = Some(!enable),
         _ => {}
@@ -349,7 +380,7 @@ pub fn restore_options(shell: &mut Shell, flags: &str) {
     for letter in OPTIONS.iter().filter_map(|o| o.letter) {
         let enable = flags.contains(letter);
         if current.contains(letter) != enable {
-            set_option(shell, letter, enable);
+            let _ = set_option(shell, letter, enable);
         }
     }
 }
@@ -367,6 +398,7 @@ fn option_enabled(shell: &Shell, option: &ShellOption) -> bool {
         (Some(letter), _) => shell.option_flags().contains(letter),
         (None, "vi") => shell.vi == Some(true),
         (None, "emacs") => shell.vi != Some(true),
+        (None, "posix") => shell.posix,
         (None, _) => shell.pipefail,
     }
 }

@@ -1,4 +1,4 @@
-use crate::sys::{Fork, close_raw, dup2_raw, fork, raw_pipe, read_raw};
+use crate::sys::{Fork, close_raw, dup2_raw, fork, raw_pipe, read_raw, restore_child_signals};
 use anyhow::{Result, anyhow};
 use rustix::io::Errno;
 use rustix::process::{WaitOptions, waitpid};
@@ -12,7 +12,6 @@ use crate::expand::{
 use crate::jobs::ExitStatus;
 use crate::lexer::{QUOTE_END, QUOTE_START};
 use crate::parser::{parse, parse_word};
-use crate::signal::restore_child_signals;
 
 use super::param::{Conditional, Expansion};
 use super::{Shell, is_assignment_word, is_break, is_continue, is_return};
@@ -22,17 +21,7 @@ impl Shell {
     ///
     /// Returns an error if an expansion fails (a `set -u` unset variable, say).
     pub fn expand_word(&mut self, word: &Word) -> Result<Vec<String>> {
-        if let Word::Quoted(inner) = word {
-            return Ok(vec![self.expand_word_to_string_inner(inner, true)?]);
-        }
-        let raw = self.expand_word_to_string(word)?;
-        if !self.noglob && has_glob_syntax(&raw) {
-            let matches = glob_expand(&raw, self.glob_options());
-            if !matches.is_empty() {
-                return Ok(matches);
-            }
-        }
-        Ok(vec![raw])
+        self.expand_fields(std::slice::from_ref(word), "")
     }
 
     /// The `shopt` options that change pathname expansion.
@@ -54,7 +43,11 @@ impl Shell {
     /// Returns an error if expanding any word fails.
     pub fn expand_words(&mut self, words: &[Word]) -> Result<Vec<String>> {
         let ifs = self.env.get("IFS").unwrap_or_else(|| " \t\n".to_owned());
-        let mut fields = Fields::new(&ifs, words.len());
+        self.expand_fields(words, &ifs)
+    }
+
+    fn expand_fields(&mut self, words: &[Word], ifs: &str) -> Result<Vec<String>> {
+        let mut fields = Fields::new(ifs, words.len());
         fields.globbing = Globbing {
             noglob: self.noglob,
             options: self.glob_options(),
@@ -343,6 +336,7 @@ impl Shell {
 
     fn expand_cmd_sub(&mut self, cmd: &Command) -> Result<String> {
         let (read_fd, write_fd) = raw_pipe()?;
+        self.reap_exited();
         // SAFETY: fork.
         match unsafe { fork()? } {
             Fork::Child => {
@@ -402,6 +396,7 @@ impl Shell {
         } else {
             (read_fd, write_fd, 1)
         };
+        self.reap_exited();
         // SAFETY: fork.
         match unsafe { fork()? } {
             Fork::Child => {

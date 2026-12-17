@@ -1,6 +1,6 @@
 //! clap parsing for [`super::Builtin`]s, cut down to builtin shape: no
-//! `--version` or `argv[0]`, one-line errors on the builtin's name, and
-//! `-h`/`--help` showing its `help` page.
+//! `--version` or `argv[0]`, one-line errors on the builtin's name, and a
+//! leading `--help` showing its `help` page.
 use anyhow::Result;
 use clap::{Command, Parser, error::ErrorKind};
 
@@ -68,11 +68,21 @@ pub(super) fn command_for<T: Parser>() -> Command {
     T::command()
         .no_binary_name(true)
         .disable_version_flag(true)
+        .disable_help_flag(true)
         .styles(super::help::STYLES)
+}
+
+/// Whether `args` ask for the help page: `--help` first, as in bash. Not
+/// later, where it is an operand (`getopts h opt --help`), and not `-h`.
+fn asks_for_help(args: &[&str]) -> bool {
+    args.first() == Some(&"--help")
 }
 
 /// Parses `args` as `T`, naming `T` in errors.
 pub fn parse_args<T: Parser>(args: &[&str]) -> Result<ParsedArgs<T>> {
+    if asks_for_help(args) {
+        return Ok(ParsedArgs::Help);
+    }
     let cmd = command_for::<T>();
     let name = cmd.get_name().to_owned();
     match cmd.try_get_matches_from(args) {

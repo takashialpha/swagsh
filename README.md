@@ -244,8 +244,10 @@ failure = "bold red"    # and after one that failed
 
 [prompt.git]
 enabled = true       # the branch, inside a repository
-status = true        # and its state: * changed, + staged, ? untracked,
-                     # ↑ ahead, ↓ behind; this runs `git status` each prompt
+status = false       # and its state: * changed, + staged, ? untracked,
+                     # ↑ ahead, ↓ behind. Runs `git status` at each prompt,
+                     # which can run commands a repository's own config
+                     # names: turn on only if you trust the repos you enter
 color = "magenta"
 
 [prompt.duration]
@@ -357,11 +359,13 @@ when touching those modules.
 ### One module owns the unsafe
 
 The syscall surface is deliberately confined, and `just boundaries` enforces it
-because Rust has no way to express it as a lint: **`src/sys.rs` is the only
-place allowed to name `libc::` or convert a raw file descriptor.** It holds
-what rustix does not expose publicly (`fork`, `execve`, `sigaction`,
+because Rust has no way to express it as a lint: **all unsafe code lives in
+`src/sys.rs`.** It is the only place that names `libc::`, converts a raw file
+descriptor, defines an `unsafe fn` or calls an unchecked std function. It
+holds what rustix does not expose publicly (`fork`, `execve`, `sigaction`,
 `sigprocmask`, and a few C library services) and the safe descriptor
-wrappers everything else uses.
+wrappers everything else uses. Elsewhere, `unsafe` appears only around calls
+to its `fork`, `execve` and `sigaction`, whose contracts the caller must keep.
 
 Everything else goes through rustix's stable public API.
 

@@ -47,7 +47,7 @@ pub struct JobsBuiltin {
 
 impl Builtin for JobsBuiltin {
     fn run(self, shell: &mut Shell) -> Result<ExitStatus> {
-        shell.jobs.reap_nonblocking();
+        shell.reap_exited();
         let color = crate::paint::stdout(shell);
         let lines: Vec<String> = shell
             .jobs

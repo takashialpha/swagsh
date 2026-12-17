@@ -11,7 +11,7 @@
 
 use core::ffi::c_int;
 use std::ffi::CStr;
-use std::os::fd::{FromRawFd, IntoRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
 use std::sync::{Mutex, MutexGuard, Once, PoisonError};
 
 use anyhow::Result;
@@ -35,7 +35,7 @@ pub enum Fork {
 /// # Safety
 ///
 /// The child may run only async-signal-safe code until it execs or exits;
-/// every call site starts with [`crate::signal::restore_child_signals`].
+/// every call site starts with [`restore_child_signals`].
 pub unsafe fn fork() -> Result<Fork, Errno> {
     give_back_read_ahead();
     // SAFETY: `fork` takes no arguments, and the caller upholds the child-side
@@ -164,6 +164,42 @@ pub fn signal_description(signum: c_int) -> String {
     unsafe { CStr::from_ptr(ptr) }
         .to_string_lossy()
         .into_owned()
+}
+
+/// Restores default signal dispositions and unblocks all signals in a forked
+/// child.
+///
+/// The job-control signals and `INT` are reset only when `interactive`, as
+/// only then were they changed: each is a syscall per fork.
+///
+/// # Safety
+/// Call only in the child right after `fork`, before any async-signal-unsafe
+/// code.
+#[inline]
+pub unsafe fn restore_child_signals(interactive: bool) {
+    let conditional: &[Signal] = if interactive {
+        &[
+            Signal::TTOU,
+            Signal::TTIN,
+            Signal::TSTP,
+            Signal::INT,
+            Signal::TERM,
+            Signal::HUP,
+        ]
+    } else {
+        &[]
+    };
+    for sig in conditional
+        .iter()
+        .copied()
+        .chain([Signal::QUIT, Signal::PIPE])
+    {
+        // SAFETY: see this function's own `# Safety` doc: called only just
+        // after `fork`, in the child, before any async-signal-unsafe code.
+        let _ = unsafe { sigaction(sig, SigHandler::Default) };
+    }
+    // SAFETY: see this function's own `# Safety` doc.
+    let _ = unsafe { unblock_all_signals() };
 }
 
 /// Unblocks every signal.
@@ -483,10 +519,37 @@ pub fn close_if_open(fd: RawFd) {
     }
 }
 
+/// Points standard input at `/dev/null`, so that the line editor, blocked
+/// reading the terminal, reads end of file. Only system calls, no
+/// allocation: for a signal handler.
+pub fn stdin_to_dev_null() {
+    if let Ok(null) = fs::open(
+        c"/dev/null",
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        // SAFETY: fd 0 is the shell's own; `ManuallyDrop` keeps it open here.
+        let mut stdin = std::mem::ManuallyDrop::new(unsafe { OwnedFd::from_raw_fd(0) });
+        let _ = dup2(&null, &mut stdin);
+    }
+}
+
 /// Creates a new pipe, returning the raw `(read, write)` file descriptors.
 pub fn raw_pipe() -> rustix::io::Result<(RawFd, RawFd)> {
     let (r, w) = pipe()?;
-    Ok((r.into_raw_fd(), w.into_raw_fd()))
+    Ok((above_standard(r)?, above_standard(w)?))
+}
+
+/// `fd`, moved past 0, 1 and 2 if it is one of them. With standard input
+/// closed, `pipe` hands out 0, and the `dup2(end, 0); close(end)` that puts
+/// a pipe end in place would then close it.
+fn above_standard(fd: OwnedFd) -> rustix::io::Result<RawFd> {
+    if fd.as_raw_fd() > 2 {
+        return Ok(fd.into_raw_fd());
+    }
+    let moved = fcntl_dupfd_cloexec(&fd, 3)?;
+    rustix::io::fcntl_setfd(&moved, rustix::io::FdFlags::empty())?;
+    Ok(moved.into_raw_fd())
 }
 
 /// Reads from `fd` into `buf`.
@@ -712,4 +775,63 @@ pub fn restore_fds(saved: Vec<(RawFd, Option<RawFd>)>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Sets a variable in the process environment, which programs the shell
+/// runs inherit. A value is cut at a NUL, which the environment cannot hold;
+/// a name it cannot hold is left out.
+pub fn set_process_var(name: &str, value: &str) {
+    if !env_name_ok(name) {
+        return;
+    }
+    let value = value.split('\0').next().unwrap_or_default();
+    // SAFETY: the shell is single-threaded, so nothing reads the
+    // environment concurrently; the name and value were checked above, as
+    // `set_var` panics on what it cannot store.
+    unsafe { std::env::set_var(name, value) }
+}
+
+/// Removes a variable from the process environment.
+pub fn remove_process_var(name: &str) {
+    if env_name_ok(name) {
+        // SAFETY: as for `set_process_var`.
+        unsafe { std::env::remove_var(name) }
+    }
+}
+
+fn env_name_ok(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['=', '\0'])
+}
+
+/// Whether this thread's stack has grown past what recursion driven by
+/// input may use: functions calling themselves, `$(` inside `$(`, long
+/// `**` chains. Past it, they fail with an error rather than overflow the
+/// stack. The first call marks where the stack starts.
+pub fn stack_exhausted() -> bool {
+    thread_local! {
+        /// Where the stack started, and how far from there it may grow.
+        static BOUNDS: std::cell::Cell<Option<(usize, usize)>> = const { std::cell::Cell::new(None) };
+    }
+    let probe = std::hint::black_box(0u8);
+    let here = std::ptr::from_ref(&probe).addr();
+    let (start, budget) = BOUNDS.get().unwrap_or_else(|| {
+        let bounds = (here, stack_budget());
+        BOUNDS.set(Some(bounds));
+        bounds
+    });
+    start.saturating_sub(here) > budget
+}
+
+/// Half the stack: the main thread's is as large as `RLIMIT_STACK` lets it
+/// grow (taken as 8 MiB when unlimited), another thread's is Rust's 2 MiB.
+fn stack_budget() -> usize {
+    const DEFAULT: usize = 8 << 20;
+    let size = if std::thread::current().name() == Some("main") {
+        rustix::process::getrlimit(rustix::process::Resource::Stack)
+            .current
+            .map_or(DEFAULT, |n| usize::try_from(n).unwrap_or(DEFAULT))
+    } else {
+        2 << 20
+    };
+    size / 2
 }

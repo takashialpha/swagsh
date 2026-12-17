@@ -406,6 +406,11 @@ fn declare_one(shell: &mut Shell, flags: &Flags, operand: &str, scope: Scope) ->
                 ExpandedValue::Array(_) => bail!("{name}: reference variable cannot be an array"),
             };
             shell.env.set_nameref(&name, &target);
+            // A reference that leads back to itself stays a plain variable.
+            if !target.is_empty() && shell.env.nameref_target(&name).is_none() {
+                emit(format!("{name}: circular name reference"));
+                shell.env.declare(&name, Attrs::default(), Attrs::NAMEREF)?;
+            }
         }
         Some(assign) => shell.apply_assign(assign)?,
         None => {}

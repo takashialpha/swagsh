@@ -1,4 +1,4 @@
-use rustix::process::{Pid, WaitOptions, WaitStatus, wait};
+use rustix::process::{Pid, WaitStatus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExitStatus(pub i32);
@@ -263,21 +263,6 @@ impl JobTable {
 
     pub fn iter(&self) -> impl Iterator<Item = &Job> {
         self.jobs.iter()
-    }
-
-    pub fn reap_nonblocking(&mut self) {
-        while let Ok(Some((pid, status))) = wait(WaitOptions::NOHANG | WaitOptions::UNTRACED) {
-            if let Some(code) = status.exit_status() {
-                self.mark_pid_done(pid, ExitStatus(code));
-            } else if let Some(sig) = status.terminating_signal() {
-                self.mark_pid_done(pid, ExitStatus(128 + sig));
-                if let Some(job) = self.jobs.iter_mut().find(|j| j.pids.last() == Some(&pid)) {
-                    job.signal = Some(sig);
-                }
-            } else if status.stopped() {
-                self.mark_pid_stopped(pid);
-            }
-        }
     }
 
     /// Records that `pid` exited. Its job is done once every process in it

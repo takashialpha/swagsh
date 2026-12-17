@@ -100,7 +100,11 @@ pub fn is_return(e: &Error) -> bool {
 }
 
 /// Turns a `return` unwinding out of a function into its exit status.
-fn catch_return(result: Result<ExitStatus>) -> Result<ExitStatus> {
+///
+/// # Errors
+///
+/// Passes on any other error in `result`.
+pub fn catch_return(result: Result<ExitStatus>) -> Result<ExitStatus> {
     match result {
         Err(e) if is_return(&e) => match e.downcast::<ReturnSignal>() {
             Ok(sig) => Ok(ExitStatus(sig.0)),
@@ -164,6 +168,13 @@ pub struct Shell {
     /// `set -o pipefail`: a pipeline's status is that of its last command
     /// to fail, rather than of its last command.
     pub pipefail: bool,
+    /// `set -E`: functions inherit the `ERR` trap.
+    pub errtrace: bool,
+    /// `set -T`: functions inherit the `DEBUG` and `RETURN` traps.
+    pub functrace: bool,
+    /// `set -o posix`: recorded for `set -o` and `$SHELLOPTS`-style checks;
+    /// it changes nothing.
+    pub posix: bool,
     /// `set -H`: history expansion (`!!`) at the prompt. On by default in an
     /// interactive shell.
     pub histexpand: bool,
@@ -206,6 +217,8 @@ pub struct Shell {
     /// The files being read, the script first and then whatever it
     /// sourced, innermost last.
     pub sources: Vec<Rc<str>>,
+    /// How many `source`s are running, for `return` to end the innermost.
+    pub sourcing: usize,
     /// Running a script file, rather than `-c` or at a prompt; `FUNCNAME`
     /// then ends in `main`.
     pub script: bool,
@@ -358,6 +371,11 @@ impl Shell {
                 let _ = sigaction(Signal::TTIN, SigHandler::Ignore);
                 let _ = sigaction(Signal::TSTP, SigHandler::Ignore);
                 let _ = sigaction(Signal::INT, sig_interrupt_action());
+                // As in bash: `kill` with no signal, or `^\`, does not end
+                // an interactive shell.
+                let _ = sigaction(Signal::TERM, SigHandler::Ignore);
+                let _ = sigaction(Signal::QUIT, SigHandler::Ignore);
+                let _ = sigaction(Signal::HUP, crate::signal::hangup_action());
             }
         }
         Self {
@@ -366,7 +384,9 @@ impl Shell {
             pgid,
             last_status: ExitStatus::SUCCESS,
             interactive,
-            arg0: std::env::args().next().unwrap_or_default(),
+            arg0: std::env::args_os()
+                .next()
+                .map_or_else(String::new, |a| a.to_string_lossy().into_owned()),
             stdin_input: false,
             started_at: crate::sys::epoch_seconds(),
             sane_termios,
@@ -389,6 +409,9 @@ impl Shell {
             vi: None,
             editor: None,
             pipefail: false,
+            errtrace: false,
+            functrace: false,
+            posix: false,
             monitor: interactive,
             history: Vec::new(),
             history_changed: false,
@@ -400,6 +423,7 @@ impl Shell {
             pipestatus: Vec::new(),
             frames: Vec::new(),
             sources: Vec::new(),
+            sourcing: 0,
             script: false,
             command_string: None,
             subshell: 0,
@@ -605,14 +629,18 @@ impl Shell {
         [
             ('a', self.env.allexport),
             ('b', self.notify),
+            ('B', true),
             ('C', self.noclobber),
             ('e', self.errexit),
+            ('E', self.errtrace),
             ('f', self.noglob),
+            ('h', true),
             ('H', self.histexpand),
             ('i', self.interactive),
             ('m', self.monitor),
             ('n', self.noexec),
             ('s', self.stdin_input),
+            ('T', self.functrace),
             ('u', self.nounset),
             ('v', self.verbose),
             ('x', self.xtrace),
@@ -697,6 +725,7 @@ impl Shell {
     /// Returns a [`SyntaxError`] for the first malformed command, or what
     /// running a command returns.
     pub fn run_source(&mut self, src: &str, context: &str) -> Result<ExitStatus> {
+        check_stack()?;
         let mut parser = Parser::new(src);
         let mut status = ExitStatus::SUCCESS;
         let mut echoed = 0;
@@ -1008,6 +1037,7 @@ impl Shell {
         args: &[String],
         assignments: &[String],
     ) -> Result<ExitStatus> {
+        check_stack()?;
         let saved_vars = self.apply_temp_assignments(assignments);
 
         let old_args = self.env.replace_positional_args(args.to_vec());
@@ -1024,6 +1054,7 @@ impl Shell {
             line: sc.line,
             options: None,
         });
+        let inherited = self.hide_traps_from_function();
         let result = self.with_redirects(&sc.redirects, false, |shell| shell.run_command(body));
         if let Some(Frame {
             options: Some((flags, pipefail)),
@@ -1034,12 +1065,35 @@ impl Shell {
             self.pipefail = pipefail;
         }
         self.run_trap(TRAP_RETURN);
+        for (key, action) in inherited {
+            self.traps.entry(key).or_insert(action);
+        }
         self.env.pop_scope();
         self.loop_depth = outer_loop_depth;
         self.env.set_positional_args(old_args);
         self.env.restore_vars(saved_vars);
 
         catch_return(result)
+    }
+
+    /// Takes away the traps a function does not inherit, as bash does:
+    /// `DEBUG` and `RETURN` without `set -T`, `ERR` without `set -E`. They
+    /// come back when it returns, unless it set its own.
+    fn hide_traps_from_function(&mut self) -> Vec<(i32, String)> {
+        if self.traps.is_empty() {
+            return Vec::new();
+        }
+        let mut hidden = Vec::new();
+        for (key, inherit) in [
+            (TRAP_DEBUG, self.functrace),
+            (TRAP_RETURN, self.functrace),
+            (TRAP_ERR, self.errtrace),
+        ] {
+            if !inherit && let Some(action) = self.traps.remove(&key) {
+                hidden.push((key, action));
+            }
+        }
+        hidden
     }
 
     /// Sets each `VAR=val` word, returning the old values for
@@ -1140,4 +1194,14 @@ pub fn is_special_builtin(name: &str) -> bool {
             | "trap"
             | "unset"
     )
+}
+
+/// Fails when the stack is nearly used up. Only functions, `eval` and
+/// `source` recurse without a bound at run time: the parser bounds how
+/// deeply a script nests.
+fn check_stack() -> Result<()> {
+    if crate::sys::stack_exhausted() {
+        anyhow::bail!("too deeply nested (a function or `eval` calling itself?)");
+    }
+    Ok(())
 }

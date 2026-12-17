@@ -4,7 +4,7 @@ use rustix::fd::RawFd;
 
 use rustix::process::Signal;
 
-use crate::sys::{SigHandler, sigaction, unblock_all_signals};
+use crate::sys::{SigHandler, sigaction};
 
 /// Set by [`handle_sigint`], taken by [`take_interrupted`].
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -21,6 +21,27 @@ extern "C" fn handle_sigint(_signum: core::ffi::c_int) {
 #[must_use]
 pub const fn sig_interrupt_action() -> SigHandler {
     SigHandler::Handler(handle_sigint)
+}
+
+/// Set by [`handle_sighup`]: the terminal hung up.
+static HUNG_UP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_sighup(_signum: core::ffi::c_int) {
+    HUNG_UP.store(true, Ordering::SeqCst);
+    // The line editor retries a read a signal interrupts; this one ends it.
+    crate::sys::stdin_to_dev_null();
+}
+
+/// The interactive shell's `SIGHUP` handler: the shell saves its history,
+/// passes the hangup on to its jobs and exits, rather than dying at once.
+#[must_use]
+pub const fn hangup_action() -> SigHandler {
+    SigHandler::Handler(handle_sighup)
+}
+
+/// Whether a `SIGHUP` has arrived.
+pub fn hung_up() -> bool {
+    HUNG_UP.load(Ordering::SeqCst)
 }
 
 /// The trapped signals that have arrived since [`take_pending_traps`] last
@@ -93,35 +114,6 @@ pub fn notify_sigchld(fd: Option<RawFd>) {
 /// Reports and clears whether `SIGINT` has arrived since the last call.
 pub fn take_interrupted() -> bool {
     INTERRUPTED.swap(false, Ordering::SeqCst)
-}
-
-/// Restores default signal dispositions and unblocks all signals in a forked
-/// child.
-///
-/// The job-control signals and `INT` are reset only when `interactive`, as
-/// only then were they changed: each is a syscall per fork.
-///
-/// # Safety
-/// Call only in the child right after `fork`, before any async-signal-unsafe
-/// code.
-#[inline]
-pub unsafe fn restore_child_signals(interactive: bool) {
-    let conditional: &[Signal] = if interactive {
-        &[Signal::TTOU, Signal::TTIN, Signal::TSTP, Signal::INT]
-    } else {
-        &[]
-    };
-    for sig in conditional
-        .iter()
-        .copied()
-        .chain([Signal::QUIT, Signal::PIPE])
-    {
-        // SAFETY: see this function's own `# Safety` doc: called only just
-        // after `fork`, in the child, before any async-signal-unsafe code.
-        let _ = unsafe { sigaction(sig, SigHandler::Default) };
-    }
-    // SAFETY: see this function's own `# Safety` doc.
-    let _ = unsafe { unblock_all_signals() };
 }
 
 /// Puts `SIGPIPE` back to terminating the process, as for every other program.

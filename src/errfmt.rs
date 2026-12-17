@@ -3,13 +3,6 @@
 
 /// The bare `strerror(3)` message of an OS error; other errors pass through
 /// unchanged.
-///
-/// ```
-/// use swagsh::errfmt::strerror;
-///
-/// let e = std::io::Error::from_raw_os_error(2);
-/// assert_eq!(strerror(e), "No such file or directory");
-/// ```
 pub fn strerror(err: impl std::fmt::Display) -> String {
     let msg = err.to_string();
     match msg.find(" (os error ") {

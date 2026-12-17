@@ -288,9 +288,10 @@ impl Scanner<'_> {
                 b'`' => {
                     plain = false;
                     let close = self.s[i + 1..end].iter().position(|&c| c == b'`');
-                    let next = close.map_or(end, |n| i + 1 + n + 1);
+                    let inner_end = close.map_or(end, |n| i + 1 + n);
+                    let next = close.map_or(end, |_| inner_end + 1);
                     self.span(i, i + 1, Kind::Operator);
-                    self.run(i + 1, next.saturating_sub(1).max(i + 1));
+                    self.run(i + 1, inner_end);
                     if close.is_some() {
                         self.span(next - 1, next, Kind::Operator);
                     } else {

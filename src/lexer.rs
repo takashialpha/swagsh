@@ -170,6 +170,7 @@ impl fmt::Display for LexError {
 impl std::error::Error for LexError {}
 
 pub struct Lexer<'src> {
+    text: &'src str,
     src: &'src [u8],
     pos: usize,
     line: usize,
@@ -184,6 +185,11 @@ pub struct Lexer<'src> {
     /// after the parser looked ahead past the newline) still gets its body.
     bodies_due: bool,
     heredoc_bodies: Vec<String>,
+    /// Where here-doc bodies were read: the offset just past the newline
+    /// before them, the offset and line just past them. After a
+    /// [`Lexer::rewind`] the newline is lexed again with nothing pending,
+    /// and the body must be skipped rather than read as commands.
+    read_bodies: Vec<(usize, usize, usize)>,
     /// A here-doc body running into the end of input is reported through
     /// [`Lexer::heredoc_ran_out`] instead of with a warning.
     hold_unterminated: bool,
@@ -194,6 +200,7 @@ impl<'src> Lexer<'src> {
     #[must_use]
     pub const fn new(src: &'src str) -> Self {
         Self {
+            text: src,
             src: src.as_bytes(),
             pos: 0,
             line: 1,
@@ -201,6 +208,7 @@ impl<'src> Lexer<'src> {
             pending_heredocs: Vec::new(),
             bodies_due: false,
             heredoc_bodies: Vec::new(),
+            read_bodies: Vec::new(),
             hold_unterminated: false,
             heredoc_ran_out: false,
         }
@@ -240,9 +248,20 @@ impl<'src> Lexer<'src> {
     }
 
     fn read_due_heredocs(&mut self) {
-        if std::mem::take(&mut self.bodies_due) {
-            self.read_pending_heredocs();
+        if !std::mem::take(&mut self.bodies_due) {
+            return;
         }
+        if self.pending_heredocs.is_empty() {
+            if let Some(&(_, end, line)) = self.read_bodies.iter().find(|r| r.0 == self.pos) {
+                self.pos = end;
+                self.line = line;
+                self.col = 1;
+            }
+            return;
+        }
+        let start = self.pos;
+        self.read_pending_heredocs();
+        self.read_bodies.push((start, self.pos, self.line));
     }
 
     fn read_pending_heredocs(&mut self) {
@@ -319,9 +338,8 @@ impl<'src> Lexer<'src> {
         while matches!(self.peek(), Some(UTF8_CONT_START..=UTF8_CONT_END)) {
             self.advance();
         }
-        // SAFETY: `src` came from a `&str`, and this slice runs from a lead byte
-        // through its continuation bytes: one whole character.
-        buf.push_str(unsafe { std::str::from_utf8_unchecked(&self.src[start..self.pos]) });
+        // From a lead byte through its continuation bytes: one character.
+        buf.push_str(&self.text[start..self.pos]);
     }
 
     fn skip_whitespace(&mut self) {
@@ -398,6 +416,9 @@ impl<'src> Lexer<'src> {
                         buf.push('\\');
                     }
                 },
+                // A backtick body ends only at its closing backtick, so its
+                // quotes do not end the string (`"`echo "a b"`"`).
+                Some(b'`') => self.lex_backtick(buf)?,
                 // `$(...)` and `${...}` can hold quotes of their own (`"$(echo "x")"`),
                 // so they are lexed as at top level, not as string text.
                 Some(b'$') => match self.peek() {
@@ -440,10 +461,8 @@ impl<'src> Lexer<'src> {
             self.advance();
         }
         buf.push_str("$(");
-        // SAFETY: `self.src` is from a valid `&str`, and the slice starts
-        // just past an ASCII `(` and ends just past an ASCII `)`, so on
-        // character boundaries.
-        let text = unsafe { std::str::from_utf8_unchecked(&self.src[start..self.pos]) };
+        // Just past an ASCII `(` to just past an ASCII `)`.
+        let text = &self.text[start..self.pos];
         push_source(buf, text, marked);
         Ok(())
     }
@@ -465,9 +484,8 @@ impl<'src> Lexer<'src> {
             self.advance();
         }
         buf.push_str("${");
-        // SAFETY: as in `lex_cmd_sub`, the slice runs from just past an
-        // ASCII `{` to just past an ASCII `}`.
-        let text = unsafe { std::str::from_utf8_unchecked(&self.src[start..self.pos]) };
+        // Just past an ASCII `{` to just past an ASCII `}`.
+        let text = &self.text[start..self.pos];
         push_source(buf, text, marked);
         Ok(())
     }
@@ -1490,6 +1508,9 @@ fn plain_text(s: &[u8], i: usize, word_start: bool, cases: &mut CaseTracker) -> 
 /// the `)` ending a `case` pattern does not close it.
 #[must_use]
 pub fn cmd_sub_len(s: &[u8]) -> Option<usize> {
+    if crate::sys::stack_exhausted() {
+        return None;
+    }
     let mut i = 0;
     let mut depth = 0usize;
     let mut cases = CaseTracker {

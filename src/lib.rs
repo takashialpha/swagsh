@@ -21,3 +21,12 @@ pub mod signal;
 pub mod stdin_script;
 pub(crate) mod sys;
 pub mod unparse;
+
+/// Marks where the main thread's stack starts, for the recursion limit.
+/// Call first thing in `main`.
+pub fn mark_stack_start() {
+    let _ = sys::stack_exhausted();
+}
+
+#[cfg(test)]
+mod tests;

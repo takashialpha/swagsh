@@ -11,8 +11,9 @@ use swagsh::expand::shell_quote_always;
 use swagsh::{parser, repl, signal, stdin_script};
 
 fn main() -> Result<()> {
+    swagsh::mark_stack_start();
     signal::reset_sigpipe();
-    let mut process_args = std::env::args();
+    let mut process_args = std::env::args_os().map(|a| a.to_string_lossy().into_owned());
     let argv0 = process_args.next().unwrap_or_default();
     let (cli_args, set_options) = split_set_options(process_args);
     let cli = Cli::parse_from(std::iter::once(argv0.clone()).chain(cli_args));
@@ -60,8 +61,9 @@ fn main() -> Result<()> {
         shell.arg0 = dollar_zero.unwrap_or(shell.arg0);
         shell.script = true;
         shell.sources.push(path.to_string_lossy().into());
-        let src = match std::fs::read_to_string(path) {
-            Ok(src) => src,
+        let src = match std::fs::read(path) {
+            Ok(bytes) => String::from_utf8(bytes)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
             Err(e) => {
                 let status = if e.kind() == std::io::ErrorKind::NotFound {
                     127

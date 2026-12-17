@@ -152,7 +152,11 @@ pub struct ReturnBuiltin {
 
 impl Builtin for ReturnBuiltin {
     fn run(self, shell: &mut Shell) -> Result<ExitStatus> {
-        let code = self.code.unwrap_or(shell.last_status.0);
+        if !shell.env.in_function() && shell.sourcing == 0 {
+            emit("return: can only `return' from a function or sourced script".to_owned());
+            return Ok(ExitStatus(2));
+        }
+        let code = self.code.map_or(shell.last_status.0, |c| c.rem_euclid(256));
         Err(Error::new(ReturnSignal(code)))
     }
 

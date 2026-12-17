@@ -65,7 +65,7 @@ fn wait_one(shell: &mut Shell, id: usize) -> Outcome {
 /// `wait -n`: blocks until any job in `targets` terminates.
 fn wait_next(shell: &mut Shell, targets: &[usize], pid_var: Option<&str>) -> ExitStatus {
     loop {
-        shell.jobs.reap_nonblocking();
+        shell.reap_exited();
         let mut any = false;
         let mut done = None;
         for job in shell.jobs.iter().filter(|j| targets.contains(&j.id)) {
@@ -119,7 +119,7 @@ pub struct WaitBuiltin {
 impl Builtin for WaitBuiltin {
     fn run(self, shell: &mut Shell) -> Result<ExitStatus> {
         let _ = self.force;
-        shell.jobs.reap_nonblocking();
+        shell.reap_exited();
 
         let mut targets: Vec<usize> = Vec::new();
         // The status of the last operand when its job was already reported.
@@ -130,18 +130,22 @@ impl Builtin for WaitBuiltin {
             for spec in &self.ids {
                 if let Some(id) = find_job_by_pid_or_spec(shell, spec) {
                     targets.push(id);
-                } else if let Some(status) = spec
-                    .parse()
-                    .ok()
-                    .and_then(Pid::from_raw)
-                    .and_then(|pid| shell.jobs.take_forgotten(pid))
-                {
-                    if Some(spec) == self.ids.last() {
-                        last_forgotten = Some(status);
-                    }
-                } else {
+                    continue;
+                }
+                // A reported job's, or a child that is no job (`<(...)`).
+                let pid = spec.parse().ok().and_then(Pid::from_raw);
+                let status = pid.and_then(|pid| {
+                    shell
+                        .jobs
+                        .take_forgotten(pid)
+                        .or_else(|| shell.wait_for_pid(pid).ok())
+                });
+                let Some(status) = status else {
                     emit(format!("wait: pid {spec} is not a child of this shell"));
                     return Ok(ExitStatus(127));
+                };
+                if Some(spec) == self.ids.last() {
+                    last_forgotten = Some(status);
                 }
             }
         }

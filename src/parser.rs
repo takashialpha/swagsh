@@ -242,10 +242,31 @@ impl<'src> Parser<'src> {
             })
             .collect();
         let added = replacement.len();
-        self.tokens.splice(pos..=pos, replacement);
+        self.replace_tokens(pos..pos + 1, replacement);
+        // Here-docs in the value take their bodies from the input after the
+        // next newline, in token order with any already waiting there.
+        let first = self.unfilled_heredocs.iter().filter(|&&i| i < pos).count();
+        for (at, (offset, (delim, strip_tabs))) in (first..).zip(lexed.pending) {
+            self.unfilled_heredocs.insert(at, pos + offset);
+            self.lexer.insert_pending_heredoc(at, delim, strip_tabs);
+        }
+        self.alias_spans.push((name, pos, pos + added));
+        if value.ends_with([' ', '\t']) {
+            self.alias_next = Some(pos + added);
+        }
+        self.fill();
+        Ok(true)
+    }
+
+    /// Replaces the tokens in `range` with `tokens`, moving the indices
+    /// that point past them.
+    fn replace_tokens(&mut self, range: std::ops::Range<usize>, tokens: Vec<Spanned>) {
+        let (removed, added) = (range.len(), tokens.len());
+        let end = range.end;
+        self.tokens.splice(range, tokens);
         let shift = |i: &mut usize| {
-            if *i > pos {
-                *i = *i + added - 1;
+            if *i >= end {
+                *i = *i + added - removed;
             }
         };
         for (_, _, span_end) in &mut self.alias_spans {
@@ -257,21 +278,9 @@ impl<'src> Parser<'src> {
         if let Some((idx, _)) = &mut self.lex_error {
             shift(idx);
         }
-        // Here-docs in the value take their bodies from the input after the
-        // next newline, in token order with any already waiting there.
-        let first = self.unfilled_heredocs.iter().filter(|&&i| i < pos).count();
-        for (at, (offset, (delim, strip_tabs))) in (first..).zip(lexed.pending) {
-            self.unfilled_heredocs.insert(at, pos + offset);
-            self.lexer.insert_pending_heredoc(at, delim, strip_tabs);
-        }
-        self.alias_spans.push((name, pos, pos + added));
-        if value.ends_with([' ', '\t']) {
-            self.alias_next = Some(pos + added);
-        } else if let Some(next) = &mut self.alias_next {
+        if let Some(next) = &mut self.alias_next {
             shift(next);
         }
-        self.fill();
-        Ok(true)
     }
 
     #[inline]
@@ -1080,7 +1089,7 @@ fn decompose_word(raw: &str, nest: Nest<'_>, in_dquotes: bool) -> ParseResult<Ve
 
             '`' => {
                 flush_lit!();
-                parts.push(read_backtick(&mut chars, nest)?);
+                parts.push(read_backtick(&mut chars, nest, in_dquotes)?);
             }
 
             '\\' if in_dquotes => match chars.peek().map(|&(_, c)| c) {
@@ -1157,6 +1166,18 @@ fn read_double_quoted(
             '$' if chars.peek().map(|&(_, c)| c) == Some('{') => {
                 inner.push_str(&collect_balanced(raw, chars, true)?);
             }
+            // So is a backtick body, which ends only at its backtick.
+            '`' => {
+                inner.push('`');
+                while let Some((_, c)) = chars.next() {
+                    inner.push(c);
+                    match c {
+                        '`' => break,
+                        '\\' => inner.extend(chars.next().map(|(_, c)| c)),
+                        _ => {}
+                    }
+                }
+            }
             _ => inner.push(c),
         }
     }
@@ -1174,16 +1195,18 @@ fn read_double_quoted(
 fn read_backtick(
     chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
     nest: Nest<'_>,
+    in_dquotes: bool,
 ) -> ParseResult<Word> {
     let mut inner = String::new();
     while let Some((_, c)) = chars.next() {
         match c {
             '`' => break,
             // POSIX: inside backquotes a backslash quotes only `$`, `` ` ``
-            // and `\`, and is removed before them; an escaped backquote is
-            // how one nests.
+            // and `\` (and `"` within double quotes), and is removed before
+            // them; an escaped backquote is how one nests.
             '\\' => match chars.next() {
                 Some((_, quoted @ ('$' | '`' | '\\'))) => inner.push(quoted),
+                Some((_, '"')) if in_dquotes => inner.push('"'),
                 Some((_, other)) => {
                     inner.push('\\');
                     inner.push(other);

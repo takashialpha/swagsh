@@ -95,7 +95,8 @@ pub fn builtin_exec_unreachable(_: &mut Shell, _: &[&str]) -> Result<ExitStatus>
 #[derive(Parser)]
 #[command(
     name = "source",
-    about = "Execute commands from a file in the current shell"
+    about = "Execute commands from a file in the current shell",
+    trailing_var_arg = true
 )]
 pub struct SourceBuiltin {
     /// Search PATH (colon-separated) for FILENAME instead of $PATH
@@ -104,6 +105,7 @@ pub struct SourceBuiltin {
     /// The file to read commands from
     filename: String,
     /// Positional parameters for the file, while it runs
+    #[arg(allow_hyphen_values = true)]
     arguments: Vec<String>,
 }
 
@@ -141,15 +143,22 @@ impl Builtin for SourceBuiltin {
 
     fn run(self, shell: &mut Shell) -> Result<ExitStatus> {
         let resolved = resolve_source_path(&self.filename, self.path.as_deref(), shell);
-        let src = std::fs::read_to_string(&resolved)
+        let src = std::fs::read(&resolved)
+            .map(|bytes| {
+                String::from_utf8(bytes)
+                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+            })
             .map_err(|e| anyhow::anyhow!("source: {resolved}: {}", strerror(e)))?;
 
         // Arguments replace `$@` for this run only; with none, the caller's stay.
         let old_args = (!self.arguments.is_empty())
             .then(|| shell.env.replace_positional_args(self.arguments.clone()));
         shell.sources.push(std::rc::Rc::from(resolved.as_str()));
+        shell.sourcing += 1;
         let result = shell.run_source(&src, &format!("source: {resolved}: "));
+        shell.sourcing -= 1;
         shell.sources.pop();
+        let result = crate::eval::catch_return(result);
         shell.run_trap(crate::eval::TRAP_RETURN);
         if let Some(old) = old_args {
             shell.env.set_positional_args(old);

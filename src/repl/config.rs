@@ -175,6 +175,8 @@ pub struct Git {
     /// Show the branch, read from `.git` without running git.
     pub enabled: bool,
     /// Also show its state, from `git status`, which runs at each prompt.
+    /// Off by default: a repository's own config can make `git status` run
+    /// commands (`core.fsmonitor`, clean filters).
     pub status: bool,
     pub color: String,
 }
@@ -183,7 +185,7 @@ impl Default for Git {
     fn default() -> Self {
         Self {
             enabled: true,
-            status: true,
+            status: false,
             color: "magenta".to_owned(),
         }
     }
@@ -291,8 +293,10 @@ failure = "bold red"    # and after one that failed
 
 [prompt.git]
 enabled = true       # the branch, inside a repository
-status = true        # and its state: * changed, + staged, ? untracked,
-                     # ↑ ahead, ↓ behind; this runs `git status` each prompt
+status = false       # and its state: * changed, + staged, ? untracked,
+                     # ↑ ahead, ↓ behind. Runs `git status` at each prompt,
+                     # which can run commands a repository's own config
+                     # names: turn on only if you trust the repos you enter
 color = "magenta"
 
 [prompt.duration]

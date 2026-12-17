@@ -12,10 +12,10 @@ use crate::ast::{Command, Pipeline, Redirect, RedirectKind, SimpleCmd, TimeForma
 use crate::builtins::limits::minutes_seconds;
 use crate::errfmt::{emit, strerror};
 use crate::jobs::{ExitStatus, JobState, Waited, decode_wait_status};
-use crate::signal::{first_pending_trap, restore_child_signals};
+use crate::signal::first_pending_trap;
 use crate::sys::{
     Fork, close_if_open, close_raw, cpu_times, dup2_raw, execve, fork, open_read, open_read_write,
-    open_write, open_write_noclobber, raw_pipe, set_cloexec, write_raw,
+    open_write, open_write_noclobber, raw_pipe, restore_child_signals, set_cloexec, write_raw,
 };
 
 use super::{Resolved, Shell, catch_return, is_break, is_continue, is_return};
@@ -291,6 +291,7 @@ impl Shell {
         unused_pipe_end: Option<RawFd>,
         pgid: Option<Pid>,
     ) -> Result<Pid> {
+        self.reap_exited();
         // SAFETY: fork rules: async-signal-safe code only in child until exec.
         match unsafe { fork()? } {
             Fork::Child => {
@@ -326,12 +327,8 @@ impl Shell {
             Command::Simple(sc) => self.exec_simple_in_child(sc),
             other => match self.run_command(other) {
                 Ok(s) => s.0,
-                Err(e) => {
-                    if !is_break(&e) && !is_continue(&e) && !is_return(&e) {
-                        emit(e);
-                    }
-                    1
-                }
+                Err(e) if is_break(&e) || is_continue(&e) || is_return(&e) => 1,
+                Err(e) => child_error_status(&e),
             },
         }
     }
@@ -365,20 +362,14 @@ impl Shell {
                 let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
                 match f(self, &arg_refs) {
                     Ok(s) => s.0,
-                    Err(e) => {
-                        emit(e);
-                        1
-                    }
+                    Err(e) => child_error_status(&e),
                 }
             }
             Resolved::Function(_, body, args) => {
                 self.env.set_positional_args(args);
                 match catch_return(self.run_command(&body)) {
                     Ok(s) => s.0,
-                    Err(e) => {
-                        emit(e);
-                        1
-                    }
+                    Err(e) => child_error_status(&e),
                 }
             }
             Resolved::External(words) => match Self::do_exec(&words, None) {
@@ -404,6 +395,7 @@ impl Shell {
         assignments: &[String],
     ) -> Result<ExitStatus> {
         let resolved = words.first().and_then(|name| self.find_command(name));
+        self.reap_exited();
         // SAFETY: fork; async-signal-safe code only in child.
         match unsafe { fork()? } {
             Fork::Child => {
@@ -574,6 +566,7 @@ impl Shell {
                 .jobs
                 .iter()
                 .any(|j| j.state == JobState::Running && !j.pids.contains(&pid));
+        let mut hangup_passed_on = false;
         loop {
             match self.wait_once(if any { None } else { Some(pid) })? {
                 Some(w) if waited_pid(w).is_some_and(|p| p != pid) => self.background_event(w),
@@ -581,15 +574,40 @@ impl Shell {
                 Some(Waited::Stopped(_)) => return Ok(ExitStatus(130)),
                 Some(Waited::Trapped(_)) | None => {}
             }
+            // The shell is going: so is what it waits for, as in bash.
+            if self.interactive && !hangup_passed_on && crate::signal::hung_up() {
+                let _ = rustix::process::kill_process(pid, rustix::process::Signal::HUP);
+                hangup_passed_on = true;
+            }
         }
     }
 
-    /// A child other than the one being waited for changed state: announce
-    /// it if it is a background job's, or keep it for whoever waits for it.
-    fn background_event(&mut self, waited: Waited) {
-        let Some(pid) = waited_pid(waited) else {
-            return;
-        };
+    /// Collects, without waiting, every child that has exited or stopped,
+    /// so finished background jobs, process substitutions and here-document
+    /// writers do not stay zombies until a `wait`. Called before each fork,
+    /// and wherever job states are read.
+    pub fn reap_exited(&mut self) {
+        while let Ok(Some((pid, status))) = wait(WaitOptions::NOHANG | WaitOptions::UNTRACED) {
+            let waited = if let Some(exit) = decode_wait_status(status) {
+                if let Some(sig) = status.terminating_signal()
+                    && let Some(job) = self.jobs.by_last_pid_mut(pid)
+                {
+                    job.signal = Some(sig);
+                }
+                Waited::Exited(pid, exit)
+            } else if status.stopped() {
+                Waited::Stopped(pid)
+            } else {
+                continue;
+            };
+            self.record_child(waited);
+        }
+    }
+
+    /// Files a state change of a child nobody is waiting for yet: under its
+    /// job, or else kept for whoever waits for its pid. The job's id.
+    fn record_child(&mut self, waited: Waited) -> Option<usize> {
+        let pid = waited_pid(waited)?;
         let Some(id) = self
             .jobs
             .iter()
@@ -602,13 +620,22 @@ impl Shell {
                 self.reaped.remove(0);
             }
             self.reaped.push(waited);
-            return;
+            return None;
         };
         match waited {
             Waited::Exited(_, status) => self.jobs.mark_pid_done(pid, status),
             Waited::Stopped(_) => self.jobs.mark_pid_stopped(pid),
             Waited::Trapped(_) => {}
         }
+        Some(id)
+    }
+
+    /// A child other than the one being waited for changed state: announce
+    /// it if it is a background job's, or keep it for whoever waits for it.
+    fn background_event(&mut self, waited: Waited) {
+        let Some(id) = self.record_child(waited) else {
+            return;
+        };
         let Some(job) = self.jobs.iter().find(|j| j.id == id) else {
             return;
         };
@@ -775,12 +802,13 @@ impl Shell {
     }
 
     fn word_to_path(&mut self, word: &Word) -> Result<PathBuf> {
-        let s = self
-            .expand_word(word)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow!("empty redirect target"))?;
-        Ok(PathBuf::from(s))
+        match <[String; 1]>::try_from(self.expand_words(std::slice::from_ref(word))?) {
+            Ok([path]) => Ok(PathBuf::from(path)),
+            Err(_) => Err(anyhow!(
+                "{}: ambiguous redirect",
+                crate::unparse::word(word)
+            )),
+        }
     }
 }
 
@@ -1004,4 +1032,14 @@ const fn waited_pid(waited: Waited) -> Option<Pid> {
         Waited::Exited(pid, _) | Waited::Stopped(pid) => Some(pid),
         Waited::Trapped(_) => None,
     }
+}
+
+/// The status a forked stage exits with after `e`: a builtin's own (a usage
+/// error is 2), already reported, or 1 after reporting it.
+fn child_error_status(e: &anyhow::Error) -> i32 {
+    if let Some(failed) = e.downcast_ref::<crate::builtins::BuiltinFailed>() {
+        return failed.0.0;
+    }
+    emit(e);
+    1
 }

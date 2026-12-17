@@ -13,20 +13,6 @@ pub use array::{Array, Key, double_quote, quote_for_input};
 /// Alias names and their values.
 pub type AliasMap = HashMap<String, String>;
 
-/// Sets a process environment variable. Single-threaded shell: no concurrent
-/// env mutation, so this is always safe to call.
-fn set_process_var(name: &str, value: &str) {
-    // SAFETY: single-threaded shell: no concurrent env mutation.
-    unsafe { std::env::set_var(name, value) }
-}
-
-/// Removes a process environment variable. Single-threaded shell: no
-/// concurrent env mutation, so this is always safe to call.
-fn remove_process_var(name: &str) {
-    // SAFETY: single-threaded shell: no concurrent env mutation.
-    unsafe { std::env::remove_var(name) }
-}
-
 #[derive(Debug, Clone)]
 pub struct Env {
     vars: HashMap<String, String>,
@@ -155,7 +141,17 @@ impl std::error::Error for ReadonlyError {}
 impl Env {
     #[must_use]
     pub fn from_process() -> Self {
-        let raw: Vec<(String, String)> = std::env::vars().collect();
+        // Lossy: a variable that is not UTF-8 shows here with U+FFFD, while
+        // the process environment programs inherit keeps its bytes until
+        // the shell assigns it.
+        let raw: Vec<(String, String)> = std::env::vars_os()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.to_string_lossy().into_owned(),
+                )
+            })
+            .collect();
         let cap = raw.len() + 8;
         let mut vars = HashMap::with_capacity_and_hasher(cap, rustc_hash::FxBuildHasher);
         let mut exported = HashSet::with_capacity_and_hasher(cap, rustc_hash::FxBuildHasher);
@@ -264,7 +260,7 @@ impl Env {
             self.exported.insert(name.to_owned());
         }
         if self.exported.contains(name) {
-            set_process_var(name, &value);
+            crate::sys::set_process_var(name, &value);
         }
         if let Some(slot) = self.vars.get_mut(name) {
             *slot = value;
@@ -531,7 +527,7 @@ impl Env {
                     return Err(AssignError::Conversion(name.to_owned()));
                 }
                 array.set(Key::Index(0), scalar);
-                remove_process_var(name);
+                crate::sys::remove_process_var(name);
             }
             self.arrays.insert(name.to_owned(), array);
         }
@@ -555,7 +551,7 @@ impl Env {
             return Err(AssignError::Readonly(name.to_owned()));
         }
         if self.vars.remove(name).is_some() {
-            remove_process_var(name);
+            crate::sys::remove_process_var(name);
         }
         self.arrays.insert(name.to_owned(), array);
         Ok(())
@@ -615,7 +611,9 @@ impl Env {
     #[inline(never)]
     fn follow_nameref(&self, name: &str) -> Option<String> {
         let mut current = None::<String>;
-        // A loop of references ends, as in bash, after a bounded number.
+        // A chain that does not end within a few hops is circular, and is
+        // treated as no reference at all: callers follow the target again,
+        // which would never end.
         for _ in 0..16 {
             let at = current.as_deref().unwrap_or(name);
             let is_ref = self
@@ -624,10 +622,10 @@ impl Env {
                 .is_some_and(|a| a.contains(Attrs::NAMEREF));
             match self.vars.get(at).filter(|t| is_ref && !t.is_empty()) {
                 Some(target) => current = Some(target.clone()),
-                None => break,
+                None => return current,
             }
         }
-        current
+        None
     }
 
     /// Makes `name` a reference to `target`.
@@ -755,7 +753,7 @@ impl Env {
                 Some(Value::Scalar(value)) => {
                     if saved.exported {
                         self.exported.insert(saved.name.clone());
-                        set_process_var(&saved.name, &value);
+                        crate::sys::set_process_var(&saved.name, &value);
                     }
                     self.vars.insert(saved.name.clone(), value);
                     self.var_changed(&saved.name);
@@ -823,7 +821,7 @@ impl Env {
         if name == "PATH" {
             self.command_hash.clear();
         }
-        set_process_var(&name, &value);
+        crate::sys::set_process_var(&name, &value);
         self.exported.insert(name.clone());
         self.vars.insert(name, value);
     }
@@ -835,14 +833,14 @@ impl Env {
             return;
         }
         let value = self.vars.entry(name.to_owned()).or_default().clone();
-        set_process_var(name, &value);
+        crate::sys::set_process_var(name, &value);
     }
 
     /// `export -n name`: keeps the shell variable but drops its export
     /// attribute, so children no longer inherit it.
     pub fn unexport(&mut self, name: &str) {
         self.exported.remove(name);
-        remove_process_var(name);
+        crate::sys::remove_process_var(name);
     }
 
     /// Removes a variable (and its export/environment-variable state) only,
@@ -861,7 +859,7 @@ impl Env {
         self.arrays.remove(name);
         self.attrs.remove(name);
         self.exported.remove(name);
-        remove_process_var(name);
+        crate::sys::remove_process_var(name);
         self.var_changed(name);
     }
 

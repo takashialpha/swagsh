@@ -1,4 +1,4 @@
-use crate::sys::{Fork, fork};
+use crate::sys::{Fork, fork, restore_child_signals};
 use std::fmt::Write as _;
 
 use anyhow::Result;
@@ -10,7 +10,6 @@ use crate::ast::{
 use crate::errfmt::emit;
 use crate::expand::glob_match_case;
 use crate::jobs::ExitStatus;
-use crate::signal::restore_child_signals;
 
 use super::{LoopSignal, Shell, is_break, is_continue, is_return, loop_signal_level};
 
@@ -348,6 +347,7 @@ impl Shell {
 
     pub(super) fn run_group(&mut self, gc: &GroupCmd) -> Result<ExitStatus> {
         if gc.subshell {
+            self.reap_exited();
             // SAFETY: fork.
             match unsafe { fork()? } {
                 Fork::Child => {

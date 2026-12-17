@@ -44,15 +44,16 @@ test:
 deps:
     cargo shear
 
-# keep libc and raw fd conversions inside src/sys.rs
+# keep unsafe code (libc, raw fds, unchecked std calls) inside src/sys.rs
 boundaries:
     #!/bin/sh
     set -eu
-    # Comment lines are skipped.
-    stray=$(grep -rn 'libc::\|borrow_raw\|from_raw_fd' src --include='*.rs' \
-        | grep -v ': *//' | grep -v '^src/sys\.rs:' || true)
+    # Outside it, `unsafe` may only call its unsafe functions. Comment lines
+    # are skipped.
+    stray=$(grep -rnE 'libc::|borrow_raw|from_raw_fd|unsafe fn|_unchecked|env::(set|remove)_var' \
+        src --include='*.rs' | grep -v ': *//' | grep -v '^src/sys\.rs:' || true)
     if [ -n "$stray" ]; then
-        echo "error: libc or a raw fd conversion outside src/sys.rs:" >&2
+        echo "error: unsafe code outside src/sys.rs:" >&2
         echo "$stray" | sed 's/^/  /' >&2
         exit 1
     fi
