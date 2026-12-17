@@ -10,11 +10,10 @@ use crate::builtins::flow::ExitRequest;
 use crate::builtins::{self, BuiltinFailed, BuiltinFn};
 use crate::env::Env;
 use crate::errfmt::emit;
-use crate::fd::{restore_fds, save_fds, write_raw};
 use crate::jobs::{ExitStatus, JobTable};
 use crate::parser::{ParseError, Parser};
 use crate::signal::{sig_interrupt_action, take_interrupted, take_pending_traps};
-use crate::sys::{SigHandler, sigaction, sigaction_raw};
+use crate::sys::{SigHandler, restore_fds, save_fds, sigaction, sigaction_raw, write_raw};
 
 pub use assign::{ExpandedAssign, ExpandedValue};
 
@@ -749,7 +748,7 @@ impl Shell {
         let result = self.run_command_inner(cmd);
         if self.proc_subs.len() > proc_subs {
             for fd in self.proc_subs.drain(proc_subs..) {
-                crate::fd::close_raw(fd);
+                crate::sys::close_raw(fd);
             }
         }
         result

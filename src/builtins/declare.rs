@@ -398,7 +398,7 @@ fn declare_one(shell: &mut Shell, flags: &Flags, operand: &str, scope: Scope) ->
     if flags.has_attributes() || assign.is_none() {
         shell.env.declare(&name, flags.add, flags.remove)?;
     }
-    match &assign {
+    match assign {
         // `declare -n ref=name` points the reference, wherever it pointed.
         Some(assign) if flags.add.contains(Attrs::NAMEREF) => {
             let target = match &assign.value {
@@ -639,12 +639,17 @@ impl Builtin for MapfileBuiltin {
                 break;
             }
             if found && !self.trim {
-                line.push(delim);
+                // A lone non-ASCII byte is invalid UTF-8.
+                line.push(if delim.is_ascii() {
+                    char::from(delim)
+                } else {
+                    char::REPLACEMENT_CHARACTER
+                });
             }
             if skip > 0 {
                 skip -= 1;
             } else {
-                items.push(String::from_utf8_lossy(&line).into_owned());
+                items.push(line);
             }
             if !found {
                 break;
@@ -666,7 +671,7 @@ impl Builtin for MapfileBuiltin {
             value: ExpandedValue::Array(items),
         };
         shell
-            .apply_assign(&assign)
+            .apply_assign(assign)
             .map_err(|e| anyhow!("mapfile: {e}"))?;
         Ok(ExitStatus::SUCCESS)
     }

@@ -90,6 +90,17 @@ impl Array {
         }
     }
 
+    /// Sets elements `start`, `start + 1`, ... of an indexed array to
+    /// `values`, in one pass rather than one insertion each.
+    pub fn set_run(&mut self, start: usize, values: impl IntoIterator<Item = String>) {
+        let run = (start..).zip(values);
+        match self {
+            Self::Indexed(m) if m.is_empty() => *m = run.collect(),
+            Self::Indexed(m) => m.append(&mut run.collect()),
+            Self::Assoc(m) => m.extend(run.map(|(i, v)| (i.to_string(), v))),
+        }
+    }
+
     pub fn remove(&mut self, key: &Key) {
         match (self, key) {
             (Self::Indexed(m), Key::Index(i)) => {

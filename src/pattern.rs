@@ -3,9 +3,12 @@
 //!
 //! Matching works out, for each part of a pattern, every text position it
 //! can end at from a given start, rather than backtracking: `!(...)` needs
-//! the full set anyway, and the work stays polynomial in the lengths.
+//! the full set anyway. Each group's set is computed once per start, which
+//! keeps nested groups polynomial in the lengths.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
 
 thread_local! {
     static ENABLED: Cell<bool> = const { Cell::new(true) };
@@ -71,6 +74,7 @@ pub fn ext_match(pattern: &str, text: &str, nocase: bool) -> Option<bool> {
         p: &p,
         t: &t,
         nocase,
+        groups: RefCell::default(),
     };
     Some(m.ends(&nodes, 0)[t.len()])
 }
@@ -157,10 +161,14 @@ fn bracket_end(p: &[char], i: usize) -> Option<usize> {
     None
 }
 
+/// The ends of a group node (by address) from a start position.
+type GroupEnds = HashMap<(usize, usize), Rc<[bool]>>;
+
 struct Matcher<'a> {
     p: &'a [char],
     t: &'a [char],
     nocase: bool,
+    groups: RefCell<GroupEnds>,
 }
 
 impl Matcher<'_> {
@@ -205,7 +213,18 @@ impl Matcher<'_> {
                     out[pos + 1] = true;
                 }
             }
-            Node::Group(op, alts) => self.group(*op, alts, pos, out),
+            Node::Group(op, alts) => {
+                let key = (std::ptr::from_ref(node).addr(), pos);
+                let known = self.groups.borrow().get(&key).cloned();
+                let ends = known.unwrap_or_else(|| {
+                    let mut ends = vec![false; len + 1];
+                    self.group(*op, alts, pos, &mut ends);
+                    let ends: Rc<[bool]> = ends.into();
+                    self.groups.borrow_mut().insert(key, Rc::clone(&ends));
+                    ends
+                });
+                merge(out, &ends);
+            }
         }
     }
 

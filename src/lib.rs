@@ -10,7 +10,6 @@ pub mod env;
 pub mod errfmt;
 pub mod eval;
 pub mod expand;
-pub(crate) mod fd;
 pub(crate) mod jobs;
 pub(crate) mod lexer;
 pub mod paint;

@@ -72,7 +72,7 @@ extern "C" fn handle_sigchld(_signum: core::ffi::c_int) {
     if fd >= 0 {
         // A write to a non-blocking pipe is async-signal-safe; a full pipe
         // already says there is something to look at.
-        let _ = crate::fd::write_raw(fd, b"c");
+        let _ = crate::sys::write_raw(fd, b"c");
     }
 }
 

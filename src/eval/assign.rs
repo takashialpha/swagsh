@@ -197,8 +197,9 @@ impl Shell {
             return Ok(None);
         }
         let expanded = self.expand_assign(assign)?;
-        self.apply_assign(&expanded)?;
-        Ok(self.xtrace.then(|| expanded.display()))
+        let shown = self.xtrace.then(|| expanded.display());
+        self.apply_assign(expanded)?;
+        Ok(shown)
     }
 
     /// Performs an expanded assignment.
@@ -207,17 +208,16 @@ impl Shell {
     ///
     /// Returns an error if a subscript is not valid or the variable refuses
     /// the value.
-    pub fn apply_assign(&mut self, assign: &ExpandedAssign) -> Result<()> {
+    pub fn apply_assign(&mut self, assign: ExpandedAssign) -> Result<()> {
         let name = assign.name.as_str();
-        match (&assign.index, &assign.value) {
+        match (assign.index, assign.value) {
             (None, ExpandedValue::Scalar(value)) if assign.append => {
-                self.env.append(name, value)?;
+                self.env.append(name, &value)?;
             }
             (None, ExpandedValue::Scalar(value)) => self.env.assign(name, value.as_str())?,
             (Some(index), ExpandedValue::Scalar(value)) => {
-                let key = self.key_for(name, index)?;
-                self.env
-                    .assign_element(name, key, value.clone(), assign.append)?;
+                let key = self.key_for(name, &index)?;
+                self.env.assign_element(name, key, value, assign.append)?;
             }
             (None, ExpandedValue::Array(items)) => self.assign_array(name, items, assign.append)?,
             (Some(_), ExpandedValue::Array(_)) => {
@@ -231,10 +231,32 @@ impl Shell {
     fn assign_array(
         &mut self,
         name: &str,
-        items: &[(Option<String>, bool, String)],
+        items: Vec<(Option<String>, bool, String)>,
         append: bool,
     ) -> Result<()> {
         let assoc = self.env.is_assoc(name);
+        if !assoc
+            && items
+                .iter()
+                .all(|(index, append, _)| index.is_none() && !append)
+        {
+            let values = items
+                .into_iter()
+                .map(|(_, _, value)| self.env.element_value(name, value, None))
+                .collect::<Result<Vec<_>, _>>()?;
+            // In place: a copy per `a+=(x)` would make such a loop quadratic.
+            if append && let Some(array) = self.env.array_mut(name)? {
+                array.set_run(array.next_index(), values);
+                return Ok(());
+            }
+            let mut array = Array::new(false);
+            if append && let Some(value) = self.env.get_ref(name) {
+                array.set(Key::Index(0), value.to_owned());
+            }
+            array.set_run(array.next_index(), values);
+            self.env.set_array(name, array)?;
+            return Ok(());
+        }
         let mut array = match self.env.array(name) {
             Some(array) if append => array.clone(),
             _ => Array::new(assoc),
@@ -259,9 +281,9 @@ impl Shell {
         let mut next = array.next_index();
         for (index, item_append, value) in items {
             let key = match index {
-                Some(index) if assoc => Key::Name(index.clone()),
+                Some(index) if assoc => Key::Name(index),
                 Some(index) => {
-                    let i = eval_arith_with(index, &mut self.env)?;
+                    let i = eval_arith_with(&index, &mut self.env)?;
                     let i = array
                         .resolve_index(i)
                         .ok_or_else(|| anyhow!("{name}[{index}]: bad array subscript"))?;
@@ -279,9 +301,7 @@ impl Shell {
                 }
             };
             let old = item_append.then(|| array.get(&key).unwrap_or_default().to_owned());
-            let value = self
-                .env
-                .element_value(name, value.clone(), old.as_deref())?;
+            let value = self.env.element_value(name, value, old.as_deref())?;
             array.set(key, value);
         }
         self.env.set_array(name, array)?;
@@ -300,7 +320,7 @@ impl Shell {
             .filter(|a| !a.append)
             .ok_or_else(|| anyhow!("`{target}': not a valid identifier"))?;
         assign.value = ExpandedValue::Scalar(value);
-        self.apply_assign(&assign)
+        self.apply_assign(assign)
     }
 
     /// Whether `target`, a variable name or an element (`name[index]`), is

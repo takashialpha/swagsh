@@ -33,6 +33,7 @@ just fuzz-build           # compile them only (what CI checks)
 | `unescape` | Escape-sequence expansion (`echo -e`/`printf`) | Hand-walks bounded digit runs, the kind of manual indexing that panics on an off-by-one |
 | `param_expand` | Glob/pattern matching and `${var...}` operators | Bundled into one target since none is individually large enough for its own corpus |
 | `unparse` | Printing a function back (`declare -f`), then parsing that | Checks a property, not just "no panic": what is printed must parse, and print the same again |
+| `glob_ops` | `${x#pat}`, `${x%pat}`, `${x/pat/rep}` against a brute-force reference | Checks results, not just "no panic": the one-pass matcher must agree with `glob_match` on every substring |
 | `brace` | Brace expansion (`{a,b}`, `{1..9..2}`) | Splits ranges and nested lists by hand, and has size limits that must hold |
 | `histexpand` | History expansion at the prompt (`!!`, `!$`, `:s/a/b/`) | Hand-written parser indexing into the words of a fuzzed history |
 

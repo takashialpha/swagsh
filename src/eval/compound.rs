@@ -232,7 +232,6 @@ impl Shell {
                 status = ExitStatus::FAILURE;
                 break Ok(());
             }
-            let line = String::from_utf8_lossy(&line).into_owned();
             show_menu = line.trim().is_empty();
             if show_menu {
                 continue;

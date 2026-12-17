@@ -179,9 +179,10 @@ impl Env {
             "EUID".into(),
             rustix::process::geteuid().as_raw().to_string(),
         );
-        // Keep the inherited `$PWD`, which may go through symlinks; fall back to
-        // the kernel's cwd only without one.
-        if vars.contains_key("PWD") {
+        // Keep the inherited `$PWD`, which may go through symlinks, when it
+        // still names the current directory (POSIX); a parent that changed
+        // directory without updating it leaves a stale one.
+        if vars.get("PWD").is_some_and(|pwd| names_cwd(pwd)) {
             exported.insert("PWD".into());
         } else if let Ok(cwd) = std::env::current_dir() {
             let s = cwd.to_string_lossy().into_owned();
@@ -424,6 +425,21 @@ impl Env {
             return self.array(base_name(&target));
         }
         self.arrays.get(name)
+    }
+
+    /// The array `name` names, to change in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AssignError::Readonly`] if `name` is readonly.
+    pub fn array_mut(&mut self, name: &str) -> Result<Option<&mut Array>, AssignError> {
+        if let Some(target) = self.nameref_target(name) {
+            return self.array_mut(base_name(&target));
+        }
+        if self.readonly.contains(name) {
+            return Err(AssignError::Readonly(name.to_owned()));
+        }
+        Ok(self.arrays.get_mut(name))
     }
 
     /// Whether `name` is, or is declared as, an associative array, whose
@@ -970,4 +986,17 @@ fn split_subscript(target: &str) -> Option<(&str, &str)> {
 /// The variable a reference's target names, without any subscript.
 fn base_name(target: &str) -> &str {
     target.split_once('[').map_or(target, |(name, _)| name)
+}
+
+/// Whether `pwd` is an absolute path, without `.` or `..` components, to
+/// the current directory.
+fn names_cwd(pwd: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let path = std::path::Path::new(pwd);
+    let plain = path.is_absolute() && !pwd.split('/').any(|part| part == "." || part == "..");
+    plain
+        && match (std::fs::metadata(path), std::fs::metadata(".")) {
+            (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
+            _ => false,
+        }
 }

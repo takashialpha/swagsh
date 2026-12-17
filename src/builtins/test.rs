@@ -8,8 +8,8 @@ use rustix::fd::RawFd;
 use rustix::fs::Access;
 
 use crate::eval::Shell;
-use crate::fd::fd_is_tty;
 use crate::jobs::ExitStatus;
+use crate::sys::fd_is_tty;
 
 use super::help::{Example, HandParsed, Help, HelpPage};
 

@@ -104,21 +104,27 @@ read-loop` just those.
 
 | Workload | vs bash | vs dash |
 |:---|:---:|:---:|
-| Building a string (`s="$s$i,"`) | **~32x faster** | **~1.8x faster** |
-| `while read` over a file | **~5.2x faster** | ~1.4x slower |
-| Recursive function calls | **~4.5x faster** | ~1.1x slower |
+| Building a string (`s="$s$i,"`) | **~33x faster** | **~1.8x faster** |
+| `while read` over a file | **~6x faster** | ~1.3x slower |
+| Recursive function calls | **~4.6x faster** | ~1.1x slower |
+| `[[ ]]` and `[ ]` conditions | **~3.2x faster** | (dash lacks `[[ ]]`) |
 | Parameter expansion (`${x##*/}`, `${x/a/b}`, ...) | **~3.1x faster** | (dash lacks `${x/a/b}`) |
-| Arithmetic and `[ ]` loops | **~2.6x faster** | **~1.3x faster** |
-| `eval` and many distinct variables | **~2.6x faster** | **~3.8x faster** |
-| `case` pattern matching | **~2.7x faster** | **~1.2x faster** |
-| Function calls with a redirect | **~1.7x faster** | about even |
+| Arrays (`a+=(x)`, `${#a[@]}`, iterating) | **~2.7x faster** | (dash lacks arrays) |
+| `case` pattern matching | **~2.7x faster** | **~1.3x faster** |
+| `eval` and many distinct variables | **~2.6x faster** | **~3.7x faster** |
+| Arithmetic and `[ ]` loops | **~2.5x faster** | **~1.3x faster** |
+| `printf -v` formatting | **~1.9x faster** | (dash lacks `-v`) |
+| Function calls with a redirect | **~1.8x faster** | about even |
 | Command substitution (`$(...)`) | **~1.4x faster** | ~1.2x slower |
-| Startup (`-c :`) | **~1.25x faster** | ~1.2x slower |
-| Pipelines (`echo \| cat`) | about even | about even |
+| Startup (`exit 0`) | **~1.3x faster** | ~1.4x slower |
+| Pipelines, running external commands | about even | about even |
+| `mapfile` of 50,000 lines | about even | (dash lacks `mapfile`) |
 | Parsing a 40,000-function script | ~1.1x slower | **~1.5x faster** |
+| Pathname expansion (`*/*.txt`, 2,000 files) | ~1.2x slower | ~1.4x slower |
 
-Where dash stays ahead, the cost is mostly `fork` and the kernel rather
-than interpretation.
+Where dash stays ahead, the cost is mostly `fork` (a larger process to
+copy) and, for globs, sorting in the locale's collation. `just
+bench-scaling` checks that common idioms stay linear as they grow.
 
 ---
 
@@ -329,10 +335,11 @@ local run and a green pipeline cannot mean two different things. `just` on its
 own lists what there is; `just check` is the whole gate:
 
 ```sh
-just check        # fmt + lint + test + boundaries + deps + fuzz-build
-just bench        # time swagsh against bash and dash (needs hyperfine)
-just fuzz parse   # fuzz one target (needs nightly and cargo-fuzz)
-just clean        # target/, and the corpus/artifacts cargo does not own
+just check          # fmt + lint + test + boundaries + deps + fuzz-build
+just bench          # time swagsh against bash and dash (needs hyperfine)
+just bench-scaling  # fail if a common idiom grows faster than linearly
+just fuzz parse     # fuzz one target (needs nightly and cargo-fuzz)
+just clean          # target/, and the corpus/artifacts cargo does not own
 ```
 
 ### Interactive features stay interactive
@@ -347,16 +354,14 @@ terminal with `$NO_COLOR` unset, so what a script pipes or captures stays
 plain text. Nothing enforces this at the type level, so keep it in mind
 when touching those modules.
 
-### Two modules own the unsafe
+### One module owns the unsafe
 
 The syscall surface is deliberately confined, and `just boundaries` enforces it
-because Rust has no way to express it as a lint:
-
-- **`src/sys.rs` is the only place allowed to name `libc::`.** It holds what
-  rustix does not expose publicly (`fork`, `execve`, `sigaction`,
-  `sigprocmask`, and a few C library services).
-- **`src/fd.rs` owns every raw-descriptor conversion.** No `borrow_raw` or
-  `from_raw_fd` outside it. Callers take its safe wrappers instead.
+because Rust has no way to express it as a lint: **`src/sys.rs` is the only
+place allowed to name `libc::` or convert a raw file descriptor.** It holds
+what rustix does not expose publicly (`fork`, `execve`, `sigaction`,
+`sigprocmask`, and a few C library services) and the safe descriptor
+wrappers everything else uses.
 
 Everything else goes through rustix's stable public API.
 

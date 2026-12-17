@@ -24,6 +24,10 @@ check: fmt lint test boundaries deps fuzz-build
 bench *names: build
     sh bench/run.sh {{ names }}
 
+# check that common idioms scale linearly (catches accidental quadratics)
+bench-scaling: build
+    sh bench/scaling.sh
+
 # check formatting
 fmt:
     cargo fmt --all -- --check
@@ -40,25 +44,15 @@ test:
 deps:
     cargo shear
 
-# enforce the module boundaries the code relies on
+# keep libc and raw fd conversions inside src/sys.rs
 boundaries:
     #!/bin/sh
     set -eu
-    # `libc` is allowed in src/sys.rs only (see its module doc). Comment
-    # lines are skipped.
-    stray=$(grep -rn 'libc::' src --include='*.rs' | grep -v ': *//' \
-        | grep -v '^src/sys\.rs:' || true)
+    # Comment lines are skipped.
+    stray=$(grep -rn 'libc::\|borrow_raw\|from_raw_fd' src --include='*.rs' \
+        | grep -v ': *//' | grep -v '^src/sys\.rs:' || true)
     if [ -n "$stray" ]; then
-        echo "error: libc:: outside src/sys.rs:" >&2
-        echo "$stray" | sed 's/^/  /' >&2
-        exit 1
-    fi
-    # Raw fd conversions belong in src/fd.rs; everything else uses its
-    # wrappers.
-    stray=$(grep -rn 'borrow_raw\|from_raw_fd' src --include='*.rs' | grep -v ': *//' \
-        | grep -vE '^src/(fd|sys)\.rs:' || true)
-    if [ -n "$stray" ]; then
-        echo "error: raw fd conversion outside src/fd.rs:" >&2
+        echo "error: libc or a raw fd conversion outside src/sys.rs:" >&2
         echo "$stray" | sed 's/^/  /' >&2
         exit 1
     fi

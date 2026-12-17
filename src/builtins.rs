@@ -298,7 +298,7 @@ pub static BUILTINS: &[(&str, BuiltinFn, HelpFn)] = &[
 
 /// Reads one line from descriptor `fd`, as `read -r` does, without the
 /// newline; and whether the line ended in one rather than at end of input.
-pub fn read_line(fd: i32) -> std::io::Result<(Vec<u8>, bool)> {
+pub fn read_line(fd: i32) -> std::io::Result<(String, bool)> {
     read::read_until_delim(fd, b'\n', true)
 }
 

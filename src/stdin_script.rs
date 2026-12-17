@@ -27,7 +27,7 @@ impl LineReader {
 
     /// The next line, with its newline, or `None` at the end of input.
     fn line(&self) -> Option<Vec<u8>> {
-        crate::fd::give_back_read_ahead();
+        crate::sys::give_back_read_ahead();
         let mut line = Vec::new();
         let mut buf = [0u8; 128];
         let block = if self.seekable { 128 } else { 1 };

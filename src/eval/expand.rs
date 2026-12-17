@@ -1,4 +1,4 @@
-use crate::sys::{Fork, fork};
+use crate::sys::{Fork, close_raw, dup2_raw, fork, raw_pipe, read_raw};
 use anyhow::{Result, anyhow};
 use rustix::io::Errno;
 use rustix::process::{WaitOptions, waitpid};
@@ -9,7 +9,6 @@ use crate::expand::{
     GlobOptions, ParamOp, escape_glob, eval_arith_with, expand_tilde, glob_expand, has_glob_syntax,
     parse_param_op,
 };
-use crate::fd::{close_raw, dup2_raw, raw_pipe, read_raw};
 use crate::jobs::ExitStatus;
 use crate::lexer::{QUOTE_END, QUOTE_START};
 use crate::parser::{parse, parse_word};

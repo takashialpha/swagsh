@@ -6,8 +6,8 @@ use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr
 
 use crate::errfmt::strerror;
 use crate::eval::{ExpandedAssign, ExpandedValue, Shell};
-use crate::fd::{read_buffered, read_raw};
 use crate::jobs::ExitStatus;
+use crate::sys::{read_buffered, read_raw};
 use rustix::fd::RawFd;
 
 use super::Builtin;
@@ -45,23 +45,28 @@ impl Drop for EchoGuard {
 /// reader needs: a file a block at a time with the rest kept for later (see
 /// [`read_buffered`]), anything else a byte at a time. Unless `raw`, a
 /// backslash before `delim` escapes it, and both are dropped. Also returns
-/// whether `delim` was seen, rather than the end of input.
-pub(super) fn read_until_delim(
-    fd: RawFd,
-    delim: u8,
-    raw: bool,
-) -> std::io::Result<(Vec<u8>, bool)> {
+/// whether `delim` was seen, rather than the end of input. Invalid UTF-8
+/// becomes U+FFFD.
+pub(super) fn read_until_delim(fd: RawFd, delim: u8, raw: bool) -> std::io::Result<(String, bool)> {
+    let (bytes, found) = read_bytes_until(fd, delim, raw)?;
+    let line = String::from_utf8(bytes)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    Ok((line, found))
+}
+
+fn read_bytes_until(fd: RawFd, delim: u8, raw: bool) -> std::io::Result<(Vec<u8>, bool)> {
     let mut out = Vec::new();
     let mut take = |block: &[u8]| {
-        for (i, &b) in block.iter().enumerate() {
-            if b != delim {
-                out.push(b);
-            } else if !raw && out.last() == Some(&b'\\') {
-                out.pop();
-            } else {
-                return Some(i + 1);
+        let mut start = 0;
+        while let Some(p) = block[start..].iter().position(|&b| b == delim) {
+            out.extend_from_slice(&block[start..start + p]);
+            start += p + 1;
+            if raw || out.last() != Some(&b'\\') {
+                return Some(start);
             }
+            out.pop();
         }
+        out.extend_from_slice(&block[start..]);
         None
     };
     if let Some(found) = read_buffered(fd, &mut take) {
@@ -212,7 +217,7 @@ impl Builtin for ReadBuiltin {
         }
 
         let echo_guard = self.silent.then(EchoGuard::disable);
-        let (raw_bytes, hit_delim) =
+        let (line, hit_delim) =
             read_until_delim(0, delim, self.raw).map_err(|e| anyhow!("read: {}", strerror(e)))?;
         if echo_guard.is_some_and(|g| g.is_active()) {
             shell.outln("")?;
@@ -220,7 +225,6 @@ impl Builtin for ReadBuiltin {
             // Without `-s`, the terminal echoed the user's newline.
             shell.note_stdout("\n");
         }
-        let line = String::from_utf8_lossy(&raw_bytes).into_owned();
 
         let ifs = shell.env.get("IFS").unwrap_or_else(|| " \t\n".to_owned());
         if let Some(array) = self.array {
@@ -235,7 +239,7 @@ impl Builtin for ReadBuiltin {
                 value: ExpandedValue::Array(items),
             };
             shell
-                .apply_assign(&assign)
+                .apply_assign(assign)
                 .map_err(|e| anyhow!("read: {e}"))?;
             return Ok(if hit_delim {
                 ExitStatus::SUCCESS

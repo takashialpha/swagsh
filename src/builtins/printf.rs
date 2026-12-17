@@ -438,9 +438,13 @@ pub struct PrintfBuiltin {
 
 impl Builtin for PrintfBuiltin {
     fn quick(args: &[&str]) -> Option<Self> {
-        (!args.is_empty() && operand_first(args)).then(|| Self {
-            var: None,
-            format_and_args: owned(args),
+        let (var, rest) = match args {
+            ["-v", var, rest @ ..] if !var.starts_with('-') => (Some((*var).to_owned()), rest),
+            _ => (None, args),
+        };
+        (!rest.is_empty() && operand_first(rest)).then(|| Self {
+            var,
+            format_and_args: owned(rest),
         })
     }
 

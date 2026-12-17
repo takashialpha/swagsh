@@ -108,6 +108,13 @@ impl Shell {
     ) -> Result<Expansion> {
         Ok(match op {
             ParamOp::Plain(var) => self.value_checked(&var)?,
+            // Counted without copying the elements: scripts often check the
+            // length of an array they are growing.
+            ParamOp::Length(Param {
+                name,
+                index: Some("@" | "*"),
+                indirect: false,
+            }) if let Some(array) = self.env.array(name) => Expansion::One(array.len().to_string()),
             ParamOp::Length(var) => {
                 let n = match self.value_checked(&var)? {
                     Expansion::One(s) => s.chars().count(),

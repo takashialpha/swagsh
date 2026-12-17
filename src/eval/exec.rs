@@ -11,13 +11,12 @@ use rustix::termios::tcsetpgrp;
 use crate::ast::{Command, Pipeline, Redirect, RedirectKind, SimpleCmd, TimeFormat, Word};
 use crate::builtins::limits::minutes_seconds;
 use crate::errfmt::{emit, strerror};
-use crate::fd::{
-    close_if_open, close_raw, dup2_raw, open_read, open_read_write, open_write,
-    open_write_noclobber, raw_pipe, set_cloexec, write_raw,
-};
 use crate::jobs::{ExitStatus, JobState, Waited, decode_wait_status};
 use crate::signal::{first_pending_trap, restore_child_signals};
-use crate::sys::{Fork, cpu_times, execve, fork};
+use crate::sys::{
+    Fork, close_if_open, close_raw, cpu_times, dup2_raw, execve, fork, open_read, open_read_write,
+    open_write, open_write_noclobber, raw_pipe, set_cloexec, write_raw,
+};
 
 use super::{Resolved, Shell, catch_return, is_break, is_continue, is_return};
 
@@ -141,7 +140,7 @@ impl Shell {
                 let fd: RawFd = target
                     .parse()
                     .map_err(|_| anyhow!("invalid fd: {target}"))?;
-                let new = crate::fd::dup_at_least(fd, 10)
+                let new = crate::sys::dup_at_least(fd, 10)
                     .map_err(|e| anyhow!("{target}: {}", strerror(e)))?;
                 self.assign_target(var, new.to_string())?;
                 return Ok(());
@@ -154,7 +153,7 @@ impl Shell {
             RedirectKind::ReadWrite => self.open_target(&r.target, open_read_write)?,
             _ => bail!("{var}: this redirection cannot pick its own descriptor"),
         };
-        let new = crate::fd::dup_at_least(opened, 10);
+        let new = crate::sys::dup_at_least(opened, 10);
         close_raw(opened);
         let new = new.map_err(|e| anyhow!("{var}: {}", strerror(e)))?;
         self.assign_target(var, new.to_string())?;
@@ -259,13 +258,13 @@ impl Shell {
     fn run_pipeline_lastpipe(&mut self, pipeline: &Pipeline) -> Result<ExitStatus> {
         let n = pipeline.commands.len();
         let (_, pids, read) = self.spawn_stages(pipeline, n - 1)?;
-        let saved = crate::fd::save_fds(&[0])?;
+        let saved = crate::sys::save_fds(&[0])?;
         if let Some(read) = read {
             let _ = dup2_raw(read, 0);
             close_raw(read);
         }
         let result = self.run_command(&pipeline.commands[n - 1]);
-        crate::fd::restore_fds(saved)?;
+        crate::sys::restore_fds(saved)?;
         let mut statuses = Vec::with_capacity(n);
         for child in &pids {
             statuses.push(self.wait_for_pid(*child)?.0);
