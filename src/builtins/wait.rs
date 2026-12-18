@@ -119,6 +119,12 @@ pub struct WaitBuiltin {
 impl Builtin for WaitBuiltin {
     fn run(self, shell: &mut Shell) -> Result<ExitStatus> {
         let _ = self.force;
+        if let Some(var) = self.pid_var.as_deref()
+            && shell.env.is_readonly(var)
+        {
+            emit(format!("wait: {var}: cannot unset: readonly variable"));
+            return Ok(ExitStatus::FAILURE);
+        }
         shell.reap_exited();
 
         let mut targets: Vec<usize> = Vec::new();

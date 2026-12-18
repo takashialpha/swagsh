@@ -46,10 +46,13 @@ pub fn expand(line: &str, history: &[String]) -> Result<Option<Expanded>, String
     let mut i = 0;
     let mut changed = false;
     let mut in_single = false;
+    let mut in_double = false;
     while i < chars.len() {
         let c = chars[i];
-        if c == '\'' {
+        if c == '\'' && !in_double {
             in_single = !in_single;
+        } else if c == '"' && !in_single {
+            in_double = !in_double;
         } else if c == '\\' && !in_single && i + 1 < chars.len() {
             out.push(c);
             out.push(chars[i + 1]);
@@ -58,6 +61,8 @@ pub fn expand(line: &str, history: &[String]) -> Result<Option<Expanded>, String
         } else if c == '!'
             && !in_single
             && !is_parameter(&chars[..i])
+            && !is_bracket_negation(&chars[..i], &chars[i + 1..])
+            && (!in_double || chars.get(i + 1) != Some(&'"'))
             && starts_reference(chars.get(i + 1).copied())
         {
             let (text, next) = state.reference(&chars, i + 1)?;
@@ -79,6 +84,12 @@ pub fn expand(line: &str, history: &[String]) -> Result<Option<Expanded>, String
 /// which bash leaves alone too.
 const fn is_parameter(before: &[char]) -> bool {
     matches!(before, [.., '$'] | [.., '$', '{'])
+}
+
+/// Whether a `!` between `before` and `after` negates a bracket
+/// expression, `[!a]*`.
+fn is_bracket_negation(before: &[char], after: &[char]) -> bool {
+    before.last() == Some(&'[') && after.contains(&']')
 }
 
 /// What may follow a `!` for it to begin a reference: not a blank, the end,

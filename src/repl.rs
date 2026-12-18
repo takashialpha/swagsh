@@ -196,7 +196,7 @@ fn line_editor(shell: &Shell, settings: &config::Config) -> Result<LineEditor> {
         .completion_show_all_if_ambiguous(true)
         .edit_mode(edit_mode(shell))
         .build();
-    let mut rl = LineEditor::with_config(editor_config)?;
+    let mut rl = on_stderr(|| LineEditor::with_config(editor_config))?;
     let helper = helper::ShellHelper::new(settings);
     rl.bind_sequence(
         KeyEvent(KeyCode::Tab, Modifiers::NONE),
@@ -251,6 +251,47 @@ fn announce_jobs(shell: &mut Shell) {
     }
 }
 
+/// A prompt as the line editor takes it: what it measures and what it shows.
+///
+/// The first leaves out what `\[`...`\]` (`\x01`...`\x02`) enclose, the
+/// second only the markers. Unmarked, a title-setting `\e]0;...\a` would
+/// count as columns and misplace the cursor.
+#[must_use]
+pub fn split_prompt(prompt: &str) -> (String, String) {
+    let mut measured = String::with_capacity(prompt.len());
+    let mut shown = String::with_capacity(prompt.len());
+    let mut hidden = false;
+    for c in prompt.chars() {
+        match c {
+            '\x01' => hidden = true,
+            '\x02' => hidden = false,
+            c => {
+                shown.push(c);
+                if !hidden {
+                    measured.push(c);
+                }
+            }
+        }
+    }
+    (measured, shown)
+}
+
+/// Runs `f` with standard output on standard error. The line editor
+/// writes the prompt and what is typed to standard output, which is the
+/// commands' (`exec >file` must not catch the prompt); bash uses standard
+/// error, as here.
+fn on_stderr<T>(f: impl FnOnce() -> T) -> T {
+    use std::io::Write as _;
+    let _ = std::io::stdout().flush();
+    let saved = crate::sys::save_fds(&[1]).ok();
+    let _ = crate::sys::dup2_raw(2, 1);
+    let result = f();
+    if let Some(saved) = saved {
+        let _ = crate::sys::restore_fds(saved);
+    }
+    result
+}
+
 /// Shows `prompt` and reads a line, carrying out what a key asked for on
 /// the way (see [`helper::Request`]). At the first prompt (`first`), jobs
 /// are announced meanwhile under `set -b`.
@@ -265,6 +306,7 @@ fn read_line(
         helper.refresh(shell);
         helper.set_context("");
     }
+    let prompt = split_prompt(prompt);
     let mut initial: Option<(String, usize)> = None;
     loop {
         let watcher = if first {
@@ -272,10 +314,10 @@ fn read_line(
         } else {
             None
         };
-        let input = match &initial {
-            Some((line, pos)) => rl.readline_with_initial(prompt, line.split_at(*pos)),
-            None => rl.readline(prompt),
-        };
+        let input = on_stderr(|| match &initial {
+            Some((line, pos)) => rl.readline_with_initial(&prompt, line.split_at(*pos)),
+            None => rl.readline(&prompt),
+        });
         if let Some(watcher) = watcher {
             let announced = watcher.finish();
             for id in announced.done {

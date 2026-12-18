@@ -52,7 +52,24 @@ impl Builtin for GetoptsBuiltin {
     }
 
     fn run(self, shell: &mut Shell) -> Result<ExitStatus> {
+        let status = self.step(shell);
+        shell.getopts_state.optind_writes = shell.env.optind_writes();
+        Ok(status)
+    }
+}
+
+impl GetoptsBuiltin {
+    /// One call's work; `run` then notes that `OPTIND` is as it left it.
+    fn step(self, shell: &mut Shell) -> ExitStatus {
         let name = self.name.as_str();
+        if !crate::expand::is_name(name) {
+            emit(format!("getopts: `{name}': not a valid identifier"));
+            return ExitStatus::FAILURE;
+        }
+        if shell.env.is_readonly(name) {
+            emit(format!("{name}: readonly variable"));
+            return ExitStatus(2);
+        }
         let silent = self.optstring.starts_with(':');
         let spec = self.optstring.trim_start_matches(':');
         let report_errors = shell.env.get("OPTERR").as_deref() != Some("0");
@@ -69,47 +86,46 @@ impl Builtin for GetoptsBuiltin {
             .and_then(|s| s.parse::<i64>().ok())
             .unwrap_or(1)
             .max(1);
-        if shell.getopts_state.optind != optind {
+        if shell.getopts_state.optind != optind
+            || shell.getopts_state.optind_writes != shell.env.optind_writes()
+        {
             shell.getopts_state.offset = 0;
         }
         let idx = usize::try_from(optind - 1).unwrap_or(0);
         let pos = shell.getopts_state.offset;
 
         let Some(word) = arglist.get(idx) else {
-            return Ok(end_of_options(shell, name, optind));
+            return end_of_options(shell, name, optind);
         };
 
         if pos == 0 {
             if word == "--" {
-                return Ok(end_of_options(shell, name, optind + 1));
+                return end_of_options(shell, name, optind + 1);
             }
             if !word.starts_with('-') || word == "-" {
-                return Ok(end_of_options(shell, name, optind));
+                return end_of_options(shell, name, optind);
             }
         }
 
         let chars: Vec<char> = word.chars().skip(1).collect();
         let Some(&opt) = chars.get(pos) else {
-            return Ok(end_of_options(shell, name, optind));
+            return end_of_options(shell, name, optind);
         };
         let is_last_char = pos + 1 >= chars.len();
         let next_optind_same_word = if is_last_char { optind + 1 } else { optind };
 
-        let Some(spec_idx) = spec.find(opt) else {
+        let Some(spec_idx) = spec.find(opt).filter(|_| opt != ':') else {
             shell.env.set("OPTIND", next_optind_same_word.to_string());
             shell.getopts_state.optind = next_optind_same_word;
             shell.getopts_state.offset = if is_last_char { 0 } else { pos + 1 };
-            if silent {
-                shell.env.set(name, "?");
-                shell.env.set("OPTARG", opt.to_string());
-            } else {
-                if report_errors {
-                    emit(format!("illegal option -- {opt}"));
-                }
-                shell.env.set(name, "?");
-                shell.env.unset_var("OPTARG");
-            }
-            return Ok(ExitStatus::SUCCESS);
+            let message = format!("illegal option -- {opt}");
+            return bad_option(
+                shell,
+                name,
+                opt,
+                silent.then_some('?'),
+                report_errors.then_some(message),
+            );
         };
 
         let takes_arg = spec.as_bytes().get(spec_idx + 1) == Some(&b':');
@@ -119,7 +135,7 @@ impl Builtin for GetoptsBuiltin {
             shell.getopts_state.offset = if is_last_char { 0 } else { pos + 1 };
             shell.env.set(name, opt.to_string());
             shell.env.unset_var("OPTARG");
-            return Ok(ExitStatus::SUCCESS);
+            return ExitStatus::SUCCESS;
         }
 
         if !is_last_char {
@@ -130,7 +146,7 @@ impl Builtin for GetoptsBuiltin {
             shell.getopts_state.optind = optind + 1;
             shell.getopts_state.offset = 0;
             shell.env.set(name, opt.to_string());
-            return Ok(ExitStatus::SUCCESS);
+            return ExitStatus::SUCCESS;
         }
 
         if let Some(argval) = arglist.get(idx + 1) {
@@ -140,23 +156,43 @@ impl Builtin for GetoptsBuiltin {
             shell.getopts_state.optind = optind + 2;
             shell.getopts_state.offset = 0;
             shell.env.set(name, opt.to_string());
-            return Ok(ExitStatus::SUCCESS);
+            return ExitStatus::SUCCESS;
         }
 
         // Required argument missing.
         shell.env.set("OPTIND", (optind + 1).to_string());
         shell.getopts_state.optind = optind + 1;
         shell.getopts_state.offset = 0;
-        if silent {
-            shell.env.set(name, ":");
-            shell.env.set("OPTARG", opt.to_string());
-        } else {
-            if report_errors {
-                emit(format!("option requires an argument -- {opt}"));
-            }
-            shell.env.set(name, "?");
-            shell.env.unset_var("OPTARG");
-        }
-        Ok(ExitStatus::SUCCESS)
+        let message = format!("option requires an argument -- {opt}");
+        bad_option(
+            shell,
+            name,
+            opt,
+            silent.then_some(':'),
+            report_errors.then_some(message),
+        )
     }
+}
+
+/// An option `getopts` cannot take. Silently (`:` leading the option
+/// string), `name` is `silent_value` and `OPTARG` the option; otherwise
+/// `name` is `?`, after `message` unless `OPTERR=0`.
+fn bad_option(
+    shell: &mut Shell,
+    name: &str,
+    opt: char,
+    silent_value: Option<char>,
+    message: Option<String>,
+) -> ExitStatus {
+    if let Some(value) = silent_value {
+        shell.env.set(name, value.to_string());
+        shell.env.set("OPTARG", opt.to_string());
+    } else {
+        if let Some(message) = message {
+            emit(message);
+        }
+        shell.env.set(name, "?");
+        shell.env.unset_var("OPTARG");
+    }
+    ExitStatus::SUCCESS
 }

@@ -6,9 +6,10 @@ use anyhow::{Result, anyhow};
 use crate::env::{Array, Key, double_quote, quote_for_input};
 use crate::errfmt::emit;
 use crate::expand::{
-    CaseChange, Param, ParamOp, ansi_c_unescape, change_case, eval_arith_with, find_unnested,
-    is_name, parse_param_op, replace_matches, slice_range, strip_prefix, strip_suffix, substring,
+    CaseChange, Param, ParamOp, ansi_c_unescape, change_case, eval_arith_with, is_name,
+    parse_param_op, replace_matches, slice_range, strip_prefix, strip_suffix, substring,
 };
+use crate::lexer::{QUOTE_END, QUOTE_START};
 use crate::parser::parse_word;
 
 use super::Shell;
@@ -273,15 +274,74 @@ impl Shell {
     }
 
     /// The replacement of `${var/pat/rep}`, split where it has an unquoted
-    /// `&`, which stands for the matched text as in bash 5.2 and later.
+    /// `&`, which stands for the matched text as in bash 5.2 and later
+    /// (`shopt patsub_replacement`). As in bash, `\&` and a quoted `&` are
+    /// plain, single quotes quote even inside double quotes, and an `&` an
+    /// unquoted expansion yields is the match too.
     fn replacement_pieces(&mut self, raw: &str, in_quotes: bool) -> Result<Vec<String>> {
-        let mut pieces = Vec::new();
-        let mut rest = raw;
-        while let Some(i) = find_unnested(rest, |c| c == '&') {
-            pieces.push(self.expand_param_word(&rest[..i], in_quotes)?);
-            rest = &rest[i + 1..];
+        if !self.shopt.patsub_replacement || !raw.contains(['&', '$', '`', '\'']) {
+            return Ok(vec![self.expand_param_word(raw, in_quotes)?]);
         }
-        pieces.push(self.expand_param_word(rest, in_quotes)?);
+        let mut pieces = Vec::new();
+        let mut done = String::new();
+        let mut pending = String::new();
+        let mut dquote = false;
+        let mut i = 0;
+        while let Some(c) = raw[i..].chars().next() {
+            let next = i + c.len_utf8();
+            match c {
+                '\\' if raw[next..].starts_with('&') => {
+                    pending.extend([QUOTE_START, '&', QUOTE_END]);
+                    i = next + 1;
+                }
+                '\\' => {
+                    let end = raw[next..]
+                        .chars()
+                        .next()
+                        .map_or(next, |n| next + n.len_utf8());
+                    pending.push_str(&raw[i..end]);
+                    i = end;
+                }
+                QUOTE_START | '\'' => {
+                    let close = if c == '\'' { '\'' } else { QUOTE_END };
+                    let end = raw[next..].find(close).map_or(raw.len(), |n| next + n);
+                    pending.push(QUOTE_START);
+                    pending.push_str(&raw[next..end]);
+                    pending.push(QUOTE_END);
+                    i = (end + close.len_utf8()).min(raw.len());
+                }
+                '"' => {
+                    dquote = !dquote;
+                    pending.push(c);
+                    i = next;
+                }
+                '&' if !dquote => {
+                    done.push_str(
+                        &self.expand_param_word(&std::mem::take(&mut pending), in_quotes)?,
+                    );
+                    pieces.push(std::mem::take(&mut done));
+                    i = next;
+                }
+                '$' | '`' if !dquote && let Some(end) = expansion_end(raw, i) => {
+                    done.push_str(
+                        &self.expand_param_word(&std::mem::take(&mut pending), in_quotes)?,
+                    );
+                    let value = self.expand_param_word(&raw[i..end], in_quotes)?;
+                    let mut parts = value.split('&');
+                    done.push_str(parts.next().unwrap_or_default());
+                    for part in parts {
+                        pieces.push(std::mem::replace(&mut done, part.to_owned()));
+                    }
+                    i = end;
+                }
+                _ => {
+                    pending.push(c);
+                    i = next;
+                }
+            }
+        }
+        done.push_str(&self.expand_param_word(&pending, in_quotes)?);
+        pieces.push(done);
         Ok(pieces)
     }
 
@@ -554,7 +614,15 @@ impl Shell {
                     .cloned()
                     .unwrap_or_default()
             }
-            "@" | "*" => self.env.positional_args().join(" "),
+            "@" => self.env.positional_args().join(" "),
+            "*" => {
+                let ifs = self.env.get_ref("IFS");
+                let sep = ifs.map_or(" ", |ifs| {
+                    ifs.get(..ifs.chars().next().map_or(0, char::len_utf8))
+                        .unwrap_or("")
+                });
+                self.env.positional_args().join(sep)
+            }
             "#" => self.env.positional_args().len().to_string(),
             name => self
                 .env
@@ -672,5 +740,34 @@ impl Shell {
         }
         emit(format!("{name}: unbound variable"));
         self.exit(if self.errexit { 1 } else { 127 });
+    }
+}
+
+/// The end of the expansion starting at `s[i]` (`$name`, `$1`, `$?`,
+/// `${...}`, `$(...)` or a backquoted command), if one starts there.
+fn expansion_end(s: &str, i: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes[i] == b'`' {
+        let mut j = i + 1;
+        while j < bytes.len() {
+            match bytes[j] {
+                b'\\' => j += 2,
+                b'`' => return Some(j + 1),
+                _ => j += 1,
+            }
+        }
+        return None;
+    }
+    match bytes.get(i + 1)? {
+        b'(' | b'{' => crate::lexer::quoted_end(bytes, i),
+        b'@' | b'*' | b'#' | b'?' | b'$' | b'!' | b'-' | b'0'..=b'9' => Some(i + 2),
+        b if b.is_ascii_alphabetic() || *b == b'_' => {
+            let len = bytes[i + 1..]
+                .iter()
+                .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+                .count();
+            Some(i + 1 + len)
+        }
+        _ => None,
     }
 }

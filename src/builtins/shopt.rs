@@ -41,6 +41,10 @@ const OPTIONS: &[(&str, &str)] = &[
         "A pattern that matches no file expands to nothing",
     ),
     (
+        "patsub_replacement",
+        "`&` in the replacement of ${x/pat/rep} is the match",
+    ),
+    (
         "sourcepath",
         "`.` and `source` look on $PATH for a name without `/`",
     ),
@@ -61,6 +65,7 @@ fn option<'a>(shell: &'a mut Shell, name: &str) -> Option<&'a mut bool> {
         "nocaseglob" => &mut o.nocaseglob,
         "nocasematch" => &mut o.nocasematch,
         "nullglob" => &mut o.nullglob,
+        "patsub_replacement" => &mut o.patsub_replacement,
         "sourcepath" => &mut o.sourcepath,
         "xpg_echo" => &mut o.xpg_echo,
         "expand_aliases" => &mut shell.env.expand_aliases,
@@ -85,6 +90,7 @@ fn value(shell: &Shell, name: &str) -> Option<bool> {
         "nocaseglob" => o.nocaseglob,
         "nocasematch" => o.nocasematch,
         "nullglob" => o.nullglob,
+        "patsub_replacement" => o.patsub_replacement,
         "sourcepath" => o.sourcepath,
         "xpg_echo" => o.xpg_echo,
         _ => return None,

@@ -3,7 +3,7 @@ use clap::Parser;
 
 use crate::errfmt::emit;
 use crate::eval::Shell;
-use crate::expand::{unescape, unescape_format};
+use crate::expand::{bytes_to_text, unescape_argument, unescape_format};
 use crate::jobs::ExitStatus;
 
 use super::Builtin;
@@ -37,7 +37,7 @@ impl Spec {
 
 /// A piece of a parsed format.
 enum Piece {
-    Text(String),
+    Text(Vec<u8>),
     Conv(Spec),
     /// A conversion character `printf` does not know.
     Invalid(char),
@@ -61,7 +61,7 @@ fn parse_format(fmt: &str) -> Vec<Piece> {
         let piece = parse_spec(&mut chars);
         rest = &after[after.len() - chars.map(char::len_utf8).sum::<usize>()..];
         let Some(piece) = piece else {
-            pieces.push(Piece::Text("%".to_owned()));
+            pieces.push(Piece::Text(b"%".to_vec()));
             return pieces;
         };
         pieces.push(piece);
@@ -338,7 +338,7 @@ fn shell_escape(s: &str) -> String {
 
 /// Output of the format, run over the arguments it consumes.
 struct Output {
-    text: String,
+    text: Vec<u8>,
     /// A `\c` in a `%b` argument stopped all output.
     stopped: bool,
 }
@@ -378,10 +378,18 @@ impl Output {
             '%' => "%".to_owned(),
             's' => truncate(args.next_str().to_owned()),
             'c' => args.next_str().chars().next().unwrap_or('\0').to_string(),
+            // Bytes, not text: `%b` makes any byte, and counts in bytes.
             'b' => {
-                let (text, stopped) = unescape(args.next_str());
+                let (mut bytes, stopped) = unescape_argument(args.next_str());
                 self.stopped = stopped;
-                truncate(text)
+                if let Some(p) = precision {
+                    bytes.truncate(p);
+                }
+                let fill = vec![b' '; width.saturating_sub(bytes.len())];
+                let (first, second) = if left { (bytes, fill) } else { (fill, bytes) };
+                self.text.extend_from_slice(&first);
+                self.text.extend_from_slice(&second);
+                return;
             }
             'q' => truncate(shell_escape(args.next_str())),
             'T' => {
@@ -409,7 +417,8 @@ impl Output {
                     precision,
                     left,
                 };
-                self.text.push_str(&format_int(spec, value, &layout));
+                self.text
+                    .extend_from_slice(format_int(spec, value, &layout).as_bytes());
                 return;
             }
             _ => {
@@ -419,11 +428,13 @@ impl Output {
                     precision,
                     left,
                 };
-                self.text.push_str(&format_float(spec, value, &layout));
+                self.text
+                    .extend_from_slice(format_float(spec, value, &layout).as_bytes());
                 return;
             }
         };
-        self.text.push_str(&pad(&text, width, left));
+        self.text
+            .extend_from_slice(pad(&text, width, left).as_bytes());
     }
 }
 
@@ -474,14 +485,14 @@ impl Builtin for PrintfBuiltin {
             failed: false,
         };
         let mut out = Output {
-            text: String::new(),
+            text: Vec::new(),
             stopped: false,
         };
         let mut invalid = None;
         'cycles: loop {
             for piece in &pieces {
                 match piece {
-                    Piece::Text(text) => out.text.push_str(text),
+                    Piece::Text(text) => out.text.extend_from_slice(text),
                     Piece::Conv(spec) => out.convert(shell, spec, &mut args),
                     Piece::Invalid(c) => {
                         invalid = Some(*c);
@@ -498,10 +509,10 @@ impl Builtin for PrintfBuiltin {
         }
         if let Some(name) = self.var {
             shell
-                .assign_target(&name, out.text)
+                .assign_target(&name, bytes_to_text(out.text))
                 .map_err(|e| anyhow::anyhow!("printf: {e}"))?;
         } else {
-            shell.out(&out.text)?;
+            shell.out_bytes(&out.text)?;
         }
         if let Some(c) = invalid {
             emit(format!("printf: `{c}': invalid format character"));

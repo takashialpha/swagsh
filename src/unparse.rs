@@ -86,7 +86,9 @@ impl Printer {
     fn inline(&mut self, list: &[AndOrList]) {
         for (i, aol) in list.iter().enumerate() {
             if i > 0 {
-                self.out.push_str("; ");
+                // `&` already ends the one before: `a &; b` does not parse.
+                self.out
+                    .push_str(if list[i - 1].is_async { " " } else { "; " });
             }
             self.and_or(aol);
         }
@@ -277,16 +279,22 @@ impl Printer {
     fn redirects(&mut self, redirects: &[Redirect]) {
         for r in redirects {
             let target = word(&r.target);
+            // `{name}>`: the descriptor is picked when it runs.
+            let fd_prefix = |default| {
+                r.fd_var
+                    .as_ref()
+                    .map_or_else(|| fd_prefix(r.fd, default), |name| format!("{{{name}}}"))
+            };
             let op = match &r.kind {
-                RedirectKind::Out => format!("{}>", fd_prefix(r.fd, 1)),
-                RedirectKind::Clobber => format!("{}>|", fd_prefix(r.fd, 1)),
-                RedirectKind::Append => format!("{}>>", fd_prefix(r.fd, 1)),
-                RedirectKind::In => format!("{}<", fd_prefix(r.fd, 0)),
-                RedirectKind::ReadWrite => format!("{}<>", fd_prefix(r.fd, 0)),
-                RedirectKind::Dup if r.fd == 0 => "<&".to_owned(),
-                RedirectKind::Dup => format!("{}>&", fd_prefix(r.fd, 1)),
+                RedirectKind::Out => format!("{}>", fd_prefix(1)),
+                RedirectKind::Clobber => format!("{}>|", fd_prefix(1)),
+                RedirectKind::Append => format!("{}>>", fd_prefix(1)),
+                RedirectKind::In => format!("{}<", fd_prefix(0)),
+                RedirectKind::ReadWrite => format!("{}<>", fd_prefix(0)),
+                RedirectKind::Dup if r.fd == 0 => format!("{}<&", fd_prefix(0)),
+                RedirectKind::Dup => format!("{}>&", fd_prefix(1)),
                 RedirectKind::Both => "&>".to_owned(),
-                RedirectKind::HereString => format!("{}<<<", fd_prefix(r.fd, 0)),
+                RedirectKind::HereString => format!("{}<<<", fd_prefix(0)),
                 RedirectKind::HereDoc { raw_body, quoted } => {
                     let delim = heredoc_delimiter(raw_body);
                     let shown = if *quoted {
@@ -294,7 +302,7 @@ impl Printer {
                     } else {
                         delim.clone()
                     };
-                    let _ = write!(self.out, " {}<<{shown}", fd_prefix(r.fd, 0));
+                    let _ = write!(self.out, " {}<<{shown}", fd_prefix(0));
                     self.pending.push((raw_body.clone(), delim));
                     continue;
                 }
@@ -312,7 +320,7 @@ impl Printer {
 }
 
 /// The words that are reserved at the start of a command.
-const RESERVED: [&str; 22] = [
+pub const RESERVED: [&str; 22] = [
     "!", "[[", "]]", "{", "}", "case", "coproc", "do", "done", "elif", "else", "esac", "fi", "for",
     "function", "if", "in", "select", "then", "time", "until", "while",
 ];
@@ -443,6 +451,10 @@ enum Extra {
     /// Every literal `[`, `]` and `}`, beside the `{` always quoted (see
     /// [`subscript`]).
     Brackets,
+    /// Nothing that the lexer reads back the same bare: the pattern or
+    /// regex of `[[ ]]`, where quoting would make `(`, `|`, `*` or `{2}`
+    /// match themselves.
+    Pattern,
 }
 
 /// Prints a word, putting its neighbouring single-quoted parts in one pair
@@ -468,6 +480,13 @@ impl WordPrinter {
     }
 
     fn word(&mut self, w: &Word) {
+        if matches!(self.extra, Extra::Pattern)
+            && let Word::Literal(s) = w
+            && bare_in_pattern(s)
+        {
+            self.bare(s);
+            return;
+        }
         if let Some(text) = single_quoted(w, self.at_start()) {
             self.quoted.get_or_insert_default().push_str(&text);
             return;
@@ -503,7 +522,7 @@ impl WordPrinter {
     /// Prints literal text bare, apart from what [`Extra`] quotes of it.
     fn literal(&mut self, piece: &str) {
         match self.extra {
-            Extra::Nothing => self.bare(piece),
+            Extra::Nothing | Extra::Pattern => self.bare(piece),
             Extra::Name => {
                 let Some(end) = piece.find(|c: char| !c.is_ascii_alphanumeric() && c != '_') else {
                     return self.quoted.get_or_insert_default().push_str(piece);
@@ -663,19 +682,35 @@ fn in_double_quotes(w: &Word) -> String {
     }
 }
 
+/// Whether pattern text `s` reads back the same unquoted inside `[[ ]]`.
+fn bare_in_pattern(s: &str) -> bool {
+    !s.is_empty()
+        && !s.contains(|c: char| " \t\r\n;&'\"\\`\x01\x02\x03".contains(c))
+        && !s.match_indices('$').any(|(i, _)| {
+            s[i + 1..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || "_{(@*#?$!-".contains(c))
+        })
+}
+
 /// A `[[ ... ]]` expression as source text.
 fn cond(expr: &CondExpr) -> String {
     match expr {
         CondExpr::Word(w) => word(w),
         CondExpr::Unary(op, w) => format!("{op} {}", word(w)),
+        CondExpr::Binary(a, op, b) if matches!(op.as_str(), "==" | "=" | "!=" | "=~") => {
+            format!("{} {op} {}", word(a), WordPrinter::print(b, Extra::Pattern))
+        }
         CondExpr::Binary(a, op, b) => format!("{} {op} {}", word(a), word(b)),
-        CondExpr::Not(inner) => format!("! {}", cond(inner)),
+        CondExpr::Not(inner) => format!("! {}", cond_operand(inner)),
         CondExpr::And(a, b) => format!("{} && {}", cond_operand(a), cond_operand(b)),
         CondExpr::Or(a, b) => format!("{} || {}", cond_operand(a), cond_operand(b)),
     }
 }
 
-/// An operand of `&&` or `||`, parenthesized when it is itself one.
+/// An operand of `!`, `&&` or `||`, parenthesized when it is itself one
+/// of the last two.
 fn cond_operand(expr: &CondExpr) -> String {
     match expr {
         CondExpr::And(..) | CondExpr::Or(..) => format!("( {} )", cond(expr)),

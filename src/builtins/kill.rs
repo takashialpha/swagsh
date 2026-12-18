@@ -152,6 +152,30 @@ fn builtin_kill_list(shell: &mut Shell, args: &[&str]) -> Result<ExitStatus> {
     Ok(ExitStatus::SUCCESS)
 }
 
+/// Sends `sig` to one `kill` target: a pid, `-PGID`, or `%N`.
+fn signal_target(shell: &Shell, target: &str, sig: i32) -> Result<()> {
+    if let Some(id_str) = target.strip_prefix('%') {
+        let id: usize = id_str
+            .parse()
+            .map_err(|_| anyhow!("kill: invalid job: {target}"))?;
+        let job = find_job(shell, id).ok_or_else(|| anyhow!("kill: no such job: {id}"))?;
+        // Without job control the job has no process group of its own, so
+        // signal each of its processes instead.
+        let result = if shell.monitor {
+            kill(-job.pgid.as_raw_nonzero().get(), sig)
+        } else {
+            job.pids
+                .iter()
+                .try_for_each(|&pid| kill(pid.as_raw_nonzero().get(), sig))
+        };
+        return result.map_err(|e| anyhow!("kill: ({target}) - {}", crate::errfmt::strerror(e)));
+    }
+    let pid: i32 = target
+        .parse()
+        .map_err(|_| anyhow!("kill: invalid pid: {target}"))?;
+    kill(pid, sig).map_err(|e| anyhow!("kill: ({target}) - {}", crate::errfmt::strerror(e)))
+}
+
 const KILL_USAGE: &str =
     "kill: usage: kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]";
 
@@ -179,9 +203,34 @@ pub struct KillBuiltin {
     /// The pids or jobs (%N) to signal
     #[arg(allow_hyphen_values = true)]
     targets: Vec<String>,
+    /// The targets followed `--`: `-PGID` is a process group, not a signal.
+    #[arg(skip)]
+    after_dashes: bool,
 }
 
 impl Builtin for KillBuiltin {
+    // Here for `--`, which clap would drop, leaving `-PGID` to read as a
+    // signal.
+    fn quick(args: &[&str]) -> Option<Self> {
+        let dashes = args.iter().position(|&a| a == "--")?;
+        let signal_spec = match &args[..dashes] {
+            [] => None,
+            ["-s" | "-n", sig] => Some((*sig).to_owned()),
+            [sig] if sig.len() > 1 && sig.starts_with('-') && !matches!(*sig, "-l" | "-L") => {
+                Some(sig[1..].to_owned())
+            }
+            _ => return None,
+        };
+        Some(Self {
+            signal_spec,
+            signal_num: None,
+            list: false,
+            list_alt: false,
+            targets: args[dashes + 1..].iter().map(|&a| a.to_owned()).collect(),
+            after_dashes: true,
+        })
+    }
+
     fn run(self, shell: &mut Shell) -> Result<ExitStatus> {
         if self.list || self.list_alt {
             let specs: Vec<&str> = self.targets.iter().map(String::as_str).collect();
@@ -190,7 +239,8 @@ impl Builtin for KillBuiltin {
 
         let (sig, targets) = if let Some(spec) = self.signal_spec.or(self.signal_num) {
             (parse_signal(&spec)?, self.targets)
-        } else if let Some(first) = self.targets.first()
+        } else if !self.after_dashes
+            && let Some(first) = self.targets.first()
             && first.starts_with('-')
             && first.len() > 1
         {
@@ -204,30 +254,19 @@ impl Builtin for KillBuiltin {
             return Ok(ExitStatus(2));
         }
 
+        // A target that fails is reported, and the rest are still
+        // signalled; as in bash, one success is enough.
+        let mut any_sent = false;
         for target in &targets {
-            if let Some(id_str) = target.strip_prefix('%') {
-                let id: usize = id_str
-                    .parse()
-                    .map_err(|_| anyhow!("kill: invalid job: {target}"))?;
-                let job = find_job(shell, id).ok_or_else(|| anyhow!("kill: no such job: {id}"))?;
-                // Without job control the job has no process group of its
-                // own, so signal each of its processes instead.
-                let result = if shell.monitor {
-                    kill(-job.pgid.as_raw_nonzero().get(), sig)
-                } else {
-                    job.pids
-                        .iter()
-                        .try_for_each(|&pid| kill(pid.as_raw_nonzero().get(), sig))
-                };
-                result.map_err(|e| anyhow!("kill: ({target}) - {}", crate::errfmt::strerror(e)))?;
-            } else {
-                let pid: i32 = target
-                    .parse()
-                    .map_err(|_| anyhow!("kill: invalid pid: {target}"))?;
-                kill(pid, sig)
-                    .map_err(|e| anyhow!("kill: ({target}) - {}", crate::errfmt::strerror(e)))?;
+            match signal_target(shell, target, sig) {
+                Ok(()) => any_sent = true,
+                Err(e) => emit(e),
             }
         }
-        Ok(ExitStatus::SUCCESS)
+        Ok(if any_sent {
+            ExitStatus::SUCCESS
+        } else {
+            ExitStatus::FAILURE
+        })
     }
 }

@@ -3,10 +3,11 @@
 
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use rustix::fd::RawFd;
 use rustix::fs::Access;
 
+use crate::errfmt::emit;
 use crate::eval::Shell;
 use crate::jobs::ExitStatus;
 use crate::sys::fd_is_tty;
@@ -90,7 +91,7 @@ impl HandParsed for Test {
     const HELP_FLAG: bool = false;
 
     fn run(shell: &mut Shell, args: &[&str]) -> Result<ExitStatus> {
-        Ok(eval_test(shell, args))
+        Ok(eval_test(shell, "test", args))
     }
 }
 
@@ -107,69 +108,199 @@ impl HandParsed for Bracket {
 
     fn run(shell: &mut Shell, args: &[&str]) -> Result<ExitStatus> {
         if args.last() != Some(&"]") {
-            bail!("[: missing closing ]");
+            emit("[: missing `]'");
+            return Ok(ExitStatus(2));
         }
-        Ok(eval_test(shell, &args[..args.len() - 1]))
+        Ok(eval_test(shell, "[", &args[..args.len() - 1]))
     }
 }
 
-fn eval_test(shell: &mut Shell, args: &[&str]) -> ExitStatus {
-    if parse_or(shell, args).is_some_and(|(v, _)| v) {
-        ExitStatus::SUCCESS
-    } else {
-        ExitStatus::FAILURE
-    }
-}
-
-fn parse_or<'a>(shell: &mut Shell, args: &'a [&'a str]) -> Option<(bool, &'a [&'a str])> {
-    let (mut val, mut rest) = parse_and(shell, args)?;
-    while rest.first() == Some(&"-o") {
-        let (rhs, r2) = parse_and(shell, &rest[1..])?;
-        val = val || rhs;
-        rest = r2;
-    }
-    Some((val, rest))
-}
-
-fn parse_and<'a>(shell: &mut Shell, args: &'a [&'a str]) -> Option<(bool, &'a [&'a str])> {
-    let (mut val, mut rest) = parse_not(shell, args)?;
-    while rest.first() == Some(&"-a") {
-        let (rhs, r2) = parse_not(shell, &rest[1..])?;
-        val = val && rhs;
-        rest = r2;
-    }
-    Some((val, rest))
-}
-
-fn parse_not<'a>(shell: &mut Shell, args: &'a [&'a str]) -> Option<(bool, &'a [&'a str])> {
-    if args.first() == Some(&"!") {
-        let (val, rest) = parse_not(shell, &args[1..])?;
-        return Some((!val, rest));
-    }
-    if args.first() == Some(&"(") {
-        let close = args.iter().rposition(|&a| a == ")")?;
-        let (val, _) = parse_or(shell, &args[1..close])?;
-        return Some((val, &args[close + 1..]));
-    }
-    Some(parse_primary(shell, args))
-}
-
-fn parse_primary<'a>(shell: &mut Shell, args: &'a [&'a str]) -> (bool, &'a [&'a str]) {
-    match args {
-        [] => (false, &[]),
-        [op, operand, rest @ ..] if let Some(val) = unary_test(shell, op, operand) => (val, rest),
-        [a, "=" | "==", b, rest @ ..] => (a == b, rest),
-        [a, "!=", b, rest @ ..] => (a != b, rest),
-        [a, "<", b, rest @ ..] => (a < b, rest),
-        [a, ">", b, rest @ ..] => (a > b, rest),
-        [a, op, b, rest @ ..] if let Some(val) = file_compare(a, op, b) => (val, rest),
-        [a, op, b, rest @ ..] if let Some(cmp) = integer_operator(op) => {
-            let ai: i64 = a.trim().parse().unwrap_or(0);
-            let bi: i64 = b.trim().parse().unwrap_or(0);
-            (cmp(ai, bi), rest)
+/// Evaluates `args` as bash does: by the POSIX rules for up to four
+/// arguments, as an expression past that. A syntax error, or a number that
+/// is not one, is status 2.
+fn eval_test(shell: &mut Shell, name: &str, args: &[&str]) -> ExitStatus {
+    let mut test = TestParser {
+        shell,
+        args,
+        pos: 0,
+    };
+    match test.posix() {
+        Ok(true) => ExitStatus::SUCCESS,
+        Ok(false) => ExitStatus::FAILURE,
+        Err(msg) => {
+            emit(format!("{name}: {msg}"));
+            ExitStatus(2)
         }
-        [s, rest @ ..] => (!s.is_empty(), rest),
     }
+}
+
+struct TestParser<'s, 'a> {
+    shell: &'s mut Shell,
+    args: &'a [&'a str],
+    pos: usize,
+}
+
+type Tested = Result<bool, String>;
+
+impl<'a> TestParser<'_, 'a> {
+    fn arg(&self, i: usize) -> &'a str {
+        self.args.get(self.pos + i).copied().unwrap_or("")
+    }
+
+    const fn left(&self) -> usize {
+        self.args.len() - self.pos
+    }
+
+    fn posix(&mut self) -> Tested {
+        let value = match self.left() {
+            0 => false,
+            1 => self.one(),
+            2 => self.two()?,
+            3 => self.three()?,
+            4 if self.arg(0) == "!" => {
+                self.pos += 1;
+                !self.three()?
+            }
+            4 if self.arg(0) == "(" && self.arg(3) == ")" => {
+                self.pos += 1;
+                let value = self.two()?;
+                self.pos += 1;
+                value
+            }
+            _ => self.or()?,
+        };
+        if self.pos < self.args.len() {
+            return Err("too many arguments".to_owned());
+        }
+        Ok(value)
+    }
+
+    fn one(&mut self) -> bool {
+        let value = !self.arg(0).is_empty();
+        self.pos += 1;
+        value
+    }
+
+    fn two(&mut self) -> Tested {
+        let (first, second) = (self.arg(0), self.arg(1));
+        self.pos += 2;
+        if first == "!" {
+            return Ok(second.is_empty());
+        }
+        unary_test(self.shell, first, second)
+            .ok_or_else(|| format!("{first}: unary operator expected"))
+    }
+
+    fn three(&mut self) -> Tested {
+        let (a, op, b) = (self.arg(0), self.arg(1), self.arg(2));
+        if is_binary(op) {
+            self.pos += 3;
+            return binary(a, op, b);
+        }
+        match (a, op, b) {
+            (_, "-a", _) => {
+                self.pos += 3;
+                Ok(!a.is_empty() && !b.is_empty())
+            }
+            (_, "-o", _) => {
+                self.pos += 3;
+                Ok(!a.is_empty() || !b.is_empty())
+            }
+            ("!", ..) => {
+                self.pos += 1;
+                Ok(!self.two()?)
+            }
+            ("(", _, ")") => {
+                self.pos += 3;
+                Ok(!op.is_empty())
+            }
+            _ => Err(format!("{op}: binary operator expected")),
+        }
+    }
+
+    fn or(&mut self) -> Tested {
+        let mut value = self.and()?;
+        while self.arg(0) == "-o" && self.left() > 0 {
+            self.pos += 1;
+            value = self.and()? || value;
+        }
+        Ok(value)
+    }
+
+    fn and(&mut self) -> Tested {
+        let mut value = self.term()?;
+        while self.arg(0) == "-a" && self.left() > 0 {
+            self.pos += 1;
+            value = self.term()? && value;
+        }
+        Ok(value)
+    }
+
+    fn term(&mut self) -> Tested {
+        if self.left() == 0 {
+            return Err("argument expected".to_owned());
+        }
+        let first = self.arg(0);
+        if first == "!" {
+            self.pos += 1;
+            return Ok(!self.term()?);
+        }
+        if first == "(" {
+            self.pos += 1;
+            let value = self.or()?;
+            return match self.args.get(self.pos) {
+                Some(&")") => {
+                    self.pos += 1;
+                    Ok(value)
+                }
+                Some(other) => Err(format!("`)' expected, found {other}")),
+                None => Err("`)' expected".to_owned()),
+            };
+        }
+        if self.left() >= 3 && is_binary(self.arg(1)) {
+            let (op, b) = (self.arg(1), self.arg(2));
+            self.pos += 3;
+            return binary(first, op, b);
+        }
+        if self.left() >= 2
+            && let Some(value) = unary_test(self.shell, first, self.arg(1))
+        {
+            self.pos += 2;
+            return Ok(value);
+        }
+        self.pos += 1;
+        Ok(!first.is_empty())
+    }
+}
+
+fn is_binary(op: &str) -> bool {
+    matches!(op, "=" | "==" | "!=" | "<" | ">" | "-nt" | "-ot" | "-ef")
+        || integer_operator(op).is_some()
+}
+
+fn binary(a: &str, op: &str, b: &str) -> Tested {
+    Ok(match op {
+        "=" | "==" => a == b,
+        "!=" => a != b,
+        "<" => a < b,
+        ">" => a > b,
+        _ if let Some(cmp) = integer_operator(op) => cmp(test_integer(a)?, test_integer(b)?),
+        _ => file_compare(a, op, b).unwrap_or(false),
+    })
+}
+
+/// `s` as `test` reads a number: decimal, with an optional sign and blanks
+/// around it, and in range.
+fn test_integer(s: &str) -> Result<i64, String> {
+    let t = s.trim_matches([' ', '\t', '\n']);
+    let digits = t.strip_prefix(['+', '-']).unwrap_or(t);
+    if !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = t.parse()
+    {
+        return Ok(n);
+    }
+    Err(format!("{s}: integer expected"))
 }
 
 /// The comparison `-eq`, `-ne`, `-lt`, `-le`, `-gt` or `-ge` stands for.

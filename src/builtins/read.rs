@@ -7,8 +7,9 @@ use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr
 use crate::errfmt::strerror;
 use crate::eval::{ExpandedAssign, ExpandedValue, Shell};
 use crate::jobs::ExitStatus;
-use crate::sys::{read_buffered, read_raw};
+use crate::sys::{fd_is_open, read_buffered, read_raw, wait_readable};
 use rustix::fd::RawFd;
+use std::time::{Duration, Instant};
 
 use super::Builtin;
 
@@ -42,45 +43,128 @@ impl Drop for EchoGuard {
 }
 
 /// Reads `fd` up to `delim`, never past it, which would take input a later
-/// reader needs: a file a block at a time with the rest kept for later (see
-/// [`read_buffered`]), anything else a byte at a time. Unless `raw`, a
-/// backslash before `delim` escapes it, and both are dropped. Also returns
-/// whether `delim` was seen, rather than the end of input. Invalid UTF-8
-/// becomes U+FFFD.
+/// reader needs. Unless `raw`, a backslash before `delim` escapes it, and
+/// both are dropped. Also returns whether `delim` was seen, rather than the
+/// end of input. Invalid UTF-8 becomes U+FFFD.
 pub(super) fn read_until_delim(fd: RawFd, delim: u8, raw: bool) -> std::io::Result<(String, bool)> {
-    let (bytes, found) = read_bytes_until(fd, delim, raw)?;
-    let line = String::from_utf8(bytes)
-        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-    Ok((line, found))
+    let mut reader = LineReader::new(Some(delim), raw, None);
+    let end = reader.read(fd, None)?;
+    Ok((reader.text(), end == End::Done))
 }
 
-fn read_bytes_until(fd: RawFd, delim: u8, raw: bool) -> std::io::Result<(Vec<u8>, bool)> {
-    let mut out = Vec::new();
-    let mut take = |block: &[u8]| {
-        let mut start = 0;
-        while let Some(p) = block[start..].iter().position(|&b| b == delim) {
-            out.extend_from_slice(&block[start..start + p]);
-            start += p + 1;
-            if raw || out.last() != Some(&b'\\') {
-                return Some(start);
+/// Why reading stopped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum End {
+    /// The delimiter, or the count of characters asked for.
+    Done,
+    Eof,
+    TimedOut,
+}
+
+/// What `read` has taken so far, and when it stops: at `delim`, after
+/// `max_chars` characters, or at the end of input.
+struct LineReader {
+    delim: Option<u8>,
+    raw: bool,
+    max_chars: Option<usize>,
+    out: Vec<u8>,
+    chars: usize,
+    /// Continuation bytes the character being read still needs.
+    pending: usize,
+}
+
+impl LineReader {
+    const fn new(delim: Option<u8>, raw: bool, max_chars: Option<usize>) -> Self {
+        Self {
+            delim,
+            raw,
+            max_chars,
+            out: Vec::new(),
+            chars: 0,
+            pending: 0,
+        }
+    }
+
+    /// Takes bytes from `block`: how many it used, once it is done.
+    fn take(&mut self, block: &[u8]) -> Option<usize> {
+        for (i, &b) in block.iter().enumerate() {
+            if Some(b) == self.delim {
+                // Escaped by an odd run of backslashes: `a\` is no escape.
+                let run = self.out.iter().rev().take_while(|&&c| c == b'\\').count();
+                if self.raw || run % 2 == 0 {
+                    return Some(i + 1);
+                }
+                self.out.pop();
+                continue;
             }
-            out.pop();
+            self.out.push(b);
+            if self.pending > 0 {
+                self.pending -= 1;
+            } else {
+                self.pending = match b {
+                    0xf0.. => 3,
+                    0xe0.. => 2,
+                    0xc0.. => 1,
+                    _ => 0,
+                };
+            }
+            if self.pending == 0 {
+                self.chars += 1;
+                if self.max_chars.is_some_and(|n| self.chars >= n) {
+                    return Some(i + 1);
+                }
+            }
         }
-        out.extend_from_slice(&block[start..]);
         None
-    };
-    if let Some(found) = read_buffered(fd, &mut take) {
-        return Ok((out, found?));
     }
-    let mut byte = [0u8];
-    loop {
-        match read_raw(fd, &mut byte) {
-            Ok(0) => return Ok((out, false)),
-            Ok(_) if take(&byte).is_some() => return Ok((out, true)),
-            Ok(_) | Err(rustix::io::Errno::INTR) => {}
-            Err(e) => return Err(e.into()),
+
+    /// Reads `fd` until done, never past it, which would take input a later
+    /// reader needs: a file a block at a time with the rest kept for later
+    /// (see [`read_buffered`]), anything else a byte at a time, each within
+    /// `deadline`.
+    fn read(&mut self, fd: RawFd, deadline: Option<Instant>) -> std::io::Result<End> {
+        if self.max_chars == Some(0) {
+            return Ok(End::Done);
+        }
+        if let Some(found) = read_buffered(fd, |block| self.take(block)) {
+            return Ok(if found? { End::Done } else { End::Eof });
+        }
+        let mut byte = [0u8];
+        loop {
+            if let Some(deadline) = deadline {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if !wait_readable(fd, Some(left)) {
+                    return Ok(End::TimedOut);
+                }
+            }
+            match read_raw(fd, &mut byte) {
+                Ok(0) => return Ok(End::Eof),
+                Ok(_) if self.take(&byte).is_some() => return Ok(End::Done),
+                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+                Err(e) => return Err(e.into()),
+            }
         }
     }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.out.clone())
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    }
+}
+
+/// `line` with each backslash dropped and the character after it kept, as
+/// `read` without `-r` leaves it when it does not split.
+fn unescape(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            out.extend(chars.next());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Splits `line` into exactly `n_vars` fields on `ifs`, as `read` does:
@@ -171,6 +255,19 @@ pub struct ReadBuiltin {
     /// Assign the words read to the indexed array ARRAY, one per element
     #[arg(short = 'a', value_name = "ARRAY")]
     array: Option<String>,
+    /// Stop after NCHARS characters, or at the delimiter if sooner
+    #[arg(short = 'n', value_name = "NCHARS")]
+    nchars: Option<String>,
+    /// Read exactly NCHARS characters, delimiters included, unsplit
+    #[arg(short = 'N', value_name = "NCHARS")]
+    exact_chars: Option<String>,
+    /// Give up after TIMEOUT seconds (status above 128); with 0, only
+    /// report whether input is waiting
+    #[arg(short = 't', value_name = "TIMEOUT")]
+    timeout: Option<String>,
+    /// Read from file descriptor FD instead of standard input
+    #[arg(short = 'u', value_name = "FD")]
+    fd: Option<String>,
     /// The variables to assign the fields to; REPLY when none
     names: Vec<String>,
 }
@@ -184,6 +281,10 @@ impl Builtin for ReadBuiltin {
             silent: false,
             delim: None,
             array: None,
+            nchars: None,
+            exact_chars: None,
+            timeout: None,
+            fd: None,
             names: Vec::new(),
         };
         for &arg in args {
@@ -205,11 +306,48 @@ impl Builtin for ReadBuiltin {
     }
 
     fn run(self, shell: &mut Shell) -> Result<ExitStatus> {
+        // `-d ''` is NUL, as in bash.
         let delim = self
             .delim
             .as_deref()
-            .and_then(|d| d.bytes().next())
-            .unwrap_or(b'\n');
+            .map_or(b'\n', |d| d.bytes().next().unwrap_or(0));
+        let count = |n: &Option<String>| {
+            n.as_deref()
+                .map(|n| {
+                    n.parse::<usize>()
+                        .map_err(|_| anyhow!("read: {n}: invalid number"))
+                })
+                .transpose()
+        };
+        let (max_chars, exact) = match (count(&self.nchars)?, count(&self.exact_chars)?) {
+            (_, Some(n)) => (Some(n), true),
+            (n, None) => (n, false),
+        };
+        let fd = match self.fd.as_deref() {
+            None => 0,
+            Some(fd) => match fd.parse::<RawFd>() {
+                Ok(n) if n >= 0 && fd_is_open(n) => n,
+                _ => anyhow::bail!("read: {fd}: invalid file descriptor specification"),
+            },
+        };
+        let timeout = self
+            .timeout
+            .as_deref()
+            .map(|t| {
+                t.parse::<f64>()
+                    .ok()
+                    .filter(|t| t.is_finite() && *t >= 0.0)
+                    .map(Duration::from_secs_f64)
+                    .ok_or_else(|| anyhow!("read: {t}: invalid timeout specification"))
+            })
+            .transpose()?;
+        if timeout == Some(Duration::ZERO) {
+            return Ok(if wait_readable(fd, Some(Duration::ZERO)) {
+                ExitStatus::SUCCESS
+            } else {
+                ExitStatus::FAILURE
+            });
+        }
 
         if let Some(prompt) = &self.prompt {
             eprint!("{prompt}");
@@ -217,14 +355,22 @@ impl Builtin for ReadBuiltin {
         }
 
         let echo_guard = self.silent.then(EchoGuard::disable);
-        let (line, hit_delim) =
-            read_until_delim(0, delim, self.raw).map_err(|e| anyhow!("read: {}", strerror(e)))?;
+        let mut reader = LineReader::new((!exact).then_some(delim), self.raw, max_chars);
+        let end = reader
+            .read(fd, timeout.map(|t| Instant::now() + t))
+            .map_err(|e| anyhow!("read: {}", strerror(e)))?;
+        let line = reader.text();
         if echo_guard.is_some_and(|g| g.is_active()) {
             shell.outln("")?;
-        } else if hit_delim && delim == b'\n' {
+        } else if fd == 0 && end == End::Done && delim == b'\n' && line.len() == reader.out.len() {
             // Without `-s`, the terminal echoed the user's newline.
             shell.note_stdout("\n");
         }
+        let status = match end {
+            End::Done => ExitStatus::SUCCESS,
+            End::Eof => ExitStatus::FAILURE,
+            End::TimedOut => ExitStatus(128 + rustix::process::Signal::ALARM.as_raw()),
+        };
 
         let ifs = shell.env.get("IFS").unwrap_or_else(|| " \t\n".to_owned());
         if let Some(array) = self.array {
@@ -241,28 +387,31 @@ impl Builtin for ReadBuiltin {
             shell
                 .apply_assign(assign)
                 .map_err(|e| anyhow!("read: {e}"))?;
-            return Ok(if hit_delim {
-                ExitStatus::SUCCESS
-            } else {
-                ExitStatus::FAILURE
-            });
+            return Ok(status);
         }
-        let names: Vec<&str> = if self.names.is_empty() {
-            vec!["REPLY"]
-        } else {
-            self.names.iter().map(String::as_str).collect()
+        // With no names, or with `-N`, the line is kept whole: no splitting,
+        // and its blanks stay.
+        let whole = |line: &str| {
+            if self.raw {
+                line.to_owned()
+            } else {
+                unescape(line)
+            }
         };
-        let fields = split_fields(&line, &ifs, Some(names.len()), self.raw);
-        for (name, value) in names.iter().zip(fields) {
+        let fields = match self.names.as_slice() {
+            [] => vec![("REPLY", whole(&line))],
+            [first, ..] if exact => vec![(first.as_str(), whole(&line))],
+            names => names
+                .iter()
+                .map(String::as_str)
+                .zip(split_fields(&line, &ifs, Some(names.len()), self.raw))
+                .collect(),
+        };
+        for (name, value) in fields {
             shell
                 .assign_target(name, value)
                 .map_err(|e| anyhow!("read: {e}"))?;
         }
-
-        Ok(if hit_delim {
-            ExitStatus::SUCCESS
-        } else {
-            ExitStatus::FAILURE
-        })
+        Ok(status)
     }
 }

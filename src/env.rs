@@ -17,6 +17,12 @@ pub type AliasMap = HashMap<String, String>;
 pub struct Env {
     vars: HashMap<String, String>,
     exported: HashSet<String>,
+    /// How many times `OPTIND` was assigned or unset: any assignment
+    /// restarts `getopts`, even of the value it already had.
+    optind_writes: u64,
+    /// Exported only for the command of a prefix assignment (`B=7 f`); an
+    /// `export` while it runs makes it lasting.
+    temp_exported: HashSet<String>,
     functions: HashMap<String, Rc<Command>>,
     function_sources: HashMap<String, Rc<str>>,
     /// Shared with the parser, which takes a snapshot for each command it
@@ -100,7 +106,15 @@ struct SavedVar {
     name: String,
     value: Option<Value>,
     exported: bool,
+    readonly: bool,
     attrs: Option<Attrs>,
+}
+
+/// A local set aside while `declare -g` works on the global it shadows.
+pub struct GlobalSwap {
+    frame: usize,
+    slot: usize,
+    local: SavedVar,
 }
 
 /// An assignment the variable refused.
@@ -188,6 +202,8 @@ impl Env {
         let env = Self {
             vars,
             exported,
+            temp_exported: HashSet::default(),
+            optind_writes: 0,
             functions: HashMap::default(),
             function_sources: HashMap::default(),
             aliases: Rc::default(),
@@ -275,6 +291,7 @@ impl Env {
     fn var_changed(&mut self, name: &str) {
         match name {
             "PATH" => self.command_hash.clear(),
+            "OPTIND" => self.optind_writes += 1,
             "LC_ALL" | "LC_COLLATE" | "LANG" => self.update_collation(),
             // Assigning these sets what they count from; they stay dynamic.
             "RANDOM" | "SECONDS" => {
@@ -746,48 +763,125 @@ impl Env {
         };
         for saved in frame.into_iter().rev() {
             self.unset_ref(&saved.name);
-            if let Some(attrs) = saved.attrs {
-                self.attrs.insert(saved.name.clone(), attrs);
-            }
-            match saved.value {
-                Some(Value::Scalar(value)) => {
-                    if saved.exported {
-                        self.exported.insert(saved.name.clone());
-                        crate::sys::set_process_var(&saved.name, &value);
-                    }
-                    self.vars.insert(saved.name.clone(), value);
-                    self.var_changed(&saved.name);
-                }
-                Some(Value::Array(array)) => {
-                    if saved.exported {
-                        self.exported.insert(saved.name.clone());
-                    }
-                    self.arrays.insert(saved.name, array);
-                }
-                None => {}
-            }
+            self.readonly.remove(&saved.name);
+            self.put_state(saved);
         }
     }
 
-    /// Makes `name` local to the innermost function scope, keeping its
-    /// current value until assigned. Returns false outside a function.
-    pub fn make_local(&mut self, name: &str) -> bool {
-        let Some(frame) = self.local_frames.last_mut() else {
-            return false;
-        };
-        if !frame.iter().any(|s| s.name == name) {
-            let value = self.vars.get(name).map_or_else(
-                || self.arrays.get(name).cloned().map(Value::Array),
-                |v| Some(Value::Scalar(v.clone())),
-            );
-            frame.push(SavedVar {
-                name: name.to_owned(),
-                value,
-                exported: self.exported.contains(name),
-                attrs: self.attrs.get(name).copied(),
-            });
+    /// Takes `name` out of the variables, with everything known about it.
+    fn take_state(&mut self, name: &str) -> SavedVar {
+        let value = self.vars.remove(name).map_or_else(
+            || self.arrays.remove(name).map(Value::Array),
+            |v| Some(Value::Scalar(v)),
+        );
+        SavedVar {
+            name: name.to_owned(),
+            value,
+            exported: self.exported.remove(name),
+            readonly: self.readonly.remove(name),
+            attrs: self.attrs.remove(name),
         }
-        true
+    }
+
+    /// Puts back a variable [`Env::take_state`] or a scope took out, over
+    /// one that is unset.
+    fn put_state(&mut self, saved: SavedVar) {
+        let name = saved.name;
+        if saved.readonly {
+            self.readonly.insert(name.clone());
+        }
+        if saved.exported {
+            self.exported.insert(name.clone());
+        }
+        if let Some(attrs) = saved.attrs {
+            self.attrs.insert(name.clone(), attrs);
+        }
+        match saved.value {
+            Some(Value::Scalar(value)) => {
+                if saved.exported {
+                    crate::sys::set_process_var(&name, &value);
+                }
+                self.vars.insert(name.clone(), value);
+            }
+            Some(Value::Array(array)) => {
+                self.arrays.insert(name.clone(), array);
+            }
+            None => {}
+        }
+        self.var_changed(&name);
+    }
+
+    /// `declare -g name` in a function where a local shadows `name`: puts
+    /// the global in its place until [`Env::leave_global`].
+    pub fn enter_global(&mut self, name: &str) -> Option<GlobalSwap> {
+        let (frame, slot) = self
+            .local_frames
+            .iter()
+            .enumerate()
+            .find_map(|(f, frame)| frame.iter().position(|s| s.name == name).map(|s| (f, s)))?;
+        let local = self.take_state(name);
+        let global = std::mem::replace(
+            &mut self.local_frames[frame][slot],
+            SavedVar {
+                name: name.to_owned(),
+                value: None,
+                exported: false,
+                readonly: false,
+                attrs: None,
+            },
+        );
+        if !local.exported {
+            crate::sys::remove_process_var(name);
+        }
+        self.put_state(global);
+        Some(GlobalSwap { frame, slot, local })
+    }
+
+    /// Saves the global as changed, and brings the local back.
+    pub fn leave_global(&mut self, swap: GlobalSwap) {
+        let name = swap.local.name.clone();
+        let global = self.take_state(&name);
+        self.local_frames[swap.frame][swap.slot] = global;
+        if !swap.local.exported {
+            crate::sys::remove_process_var(&name);
+        }
+        self.put_state(swap.local);
+    }
+
+    /// Makes `name` local to the innermost function scope. A new local
+    /// starts unset and without attributes, as in bash, though still
+    /// exported if the outer variable was. Returns false outside a function.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `name` is readonly.
+    pub fn make_local(&mut self, name: &str) -> Result<bool, ReadonlyError> {
+        let Some(frame) = self.local_frames.last_mut() else {
+            return Ok(false);
+        };
+        if frame.iter().any(|s| s.name == name) {
+            return Ok(true);
+        }
+        if self.readonly.contains(name) {
+            return Err(ReadonlyError(name.to_owned()));
+        }
+        let value = self.vars.remove(name).map_or_else(
+            || self.arrays.remove(name).map(Value::Array),
+            |v| Some(Value::Scalar(v)),
+        );
+        frame.push(SavedVar {
+            name: name.to_owned(),
+            value,
+            exported: self.exported.contains(name),
+            readonly: false,
+            attrs: self.attrs.remove(name),
+        });
+        Ok(true)
+    }
+
+    #[must_use]
+    pub const fn optind_writes(&self) -> u64 {
+        self.optind_writes
     }
 
     #[must_use]
@@ -827,13 +921,16 @@ impl Env {
     }
 
     pub fn mark_exported(&mut self, name: &str) {
+        self.temp_exported.remove(name);
         self.exported.insert(name.to_owned());
         // An array cannot be passed on in the environment.
         if self.arrays.contains_key(name) {
             return;
         }
-        let value = self.vars.entry(name.to_owned()).or_default().clone();
-        crate::sys::set_process_var(name, &value);
+        // An unset variable stays unset, to be passed on once assigned.
+        if let Some(value) = self.vars.get(name) {
+            crate::sys::set_process_var(name, value);
+        }
     }
 
     /// `export -n name`: keeps the shell variable but drops its export
@@ -965,6 +1062,41 @@ impl Env {
         std::mem::replace(&mut self.positional, args)
     }
 
+    /// Sets and exports `name` for the length of one command (`B=7 f`),
+    /// returning what [`Env::restore_temporary`] needs to undo it.
+    pub fn assign_temporarily(&mut self, name: &str, value: &str) -> TempVar {
+        let saved = TempVar {
+            name: name.to_owned(),
+            value: self.get(name),
+            exported: self.is_exported(name),
+        };
+        self.set(name, value);
+        if !saved.exported {
+            self.mark_exported(name);
+            if let Some(v) = self.get(name) {
+                crate::sys::set_process_var(name, &v);
+            }
+            self.temp_exported.insert(name.to_owned());
+        }
+        saved
+    }
+
+    /// Undoes [`Env::assign_temporarily`], latest first.
+    pub fn restore_temporary(&mut self, saved: Vec<TempVar>) {
+        for var in saved.into_iter().rev() {
+            if !var.exported {
+                if !self.temp_exported.remove(&var.name) {
+                    continue;
+                }
+                self.unexport(&var.name);
+            }
+            match var.value {
+                Some(v) => self.set(&var.name, v),
+                None => self.unset_var(&var.name),
+            }
+        }
+    }
+
     pub fn restore_vars(&mut self, saved: Vec<(String, Option<String>)>) {
         for (k, old) in saved {
             match old {
@@ -973,6 +1105,13 @@ impl Env {
             }
         }
     }
+}
+
+/// A variable as it was before a prefix assignment.
+pub struct TempVar {
+    name: String,
+    value: Option<String>,
+    exported: bool,
 }
 
 /// `name[index]` split into its name and subscript.

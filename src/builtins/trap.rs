@@ -157,7 +157,11 @@ fn parse_condition(condition: &str) -> Result<i32> {
             return Ok(*key);
         }
     }
-    if let Ok(n) = condition.parse::<i32>() {
+    // Only a signal's own number: the pseudo-signals' keys are negative.
+    if condition.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = condition.parse::<i32>()
+        && n <= 64
+    {
         return Ok(n);
     }
     signal_number_by_name(condition)
@@ -194,7 +198,7 @@ fn print_traps(shell: &mut Shell, conditions: Option<&[&str]>) -> Result<ExitSta
         } else if let Some((name, _)) = PSEUDO.iter().find(|(_, key)| *key == sig) {
             (*name).to_owned()
         } else {
-            signal_name_by_raw(sig).unwrap_or_else(|| sig.to_string())
+            signal_name_by_raw(sig).map_or_else(|| sig.to_string(), |name| format!("SIG{name}"))
         };
         shell.outln(&format!("trap -- {} {name}", shell_quote_always(&action)))?;
     }

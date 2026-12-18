@@ -50,8 +50,16 @@ pub enum Token {
     HereDoc {
         body: String,
         quoted: bool,
+        /// `N<<`: the descriptor the body goes to, standard input if `None`.
+        fd: Option<i32>,
+        /// `{name}<<`: the shell picks the descriptor and sets `name`.
+        fd_var: Option<Box<str>>,
     },
-    HereString(String),
+    HereString {
+        word: String,
+        fd: Option<i32>,
+        fd_var: Option<Box<str>>,
+    },
     /// `(( expression ))`, with the expression's text.
     ArithCmd(String),
     /// `name=(items)` or `name+=(items)`.
@@ -516,7 +524,7 @@ impl<'src> Lexer<'src> {
         Ok(())
     }
 
-    fn lex_heredoc(&mut self, strip_tabs: bool) -> Result<Token, LexError> {
+    fn lex_heredoc(&mut self, strip_tabs: bool, fd: Option<i32>) -> Result<Token, LexError> {
         self.skip_whitespace();
         let mut delim = String::new();
         let mut quoted = false;
@@ -532,15 +540,38 @@ impl<'src> Lexer<'src> {
                     quoted = true;
                 }
                 // POSIX: if any part of the delimiter is quoted, the body is not expanded.
+                // Taken as text, nothing expanded: inside the quotes a
+                // backslash only escapes `"`, `\\`, `$` and `` ` ``.
                 Some(b'"') => {
                     self.advance();
-                    let start = delim.len();
-                    self.lex_double_quoted(&mut delim, false)?;
-                    delim.remove(start);
-                    if delim.ends_with('"') {
-                        delim.pop();
+                    loop {
+                        match self.peek() {
+                            None => return Err(self.err("unterminated double quote")),
+                            Some(b'"') => {
+                                self.advance();
+                                break;
+                            }
+                            Some(b'\\')
+                                if matches!(self.peek2(), Some(b'"' | b'\\' | b'$' | b'`')) =>
+                            {
+                                self.advance();
+                                let start = self.pos;
+                                self.advance();
+                                self.push_utf8(&mut delim, start);
+                            }
+                            Some(_) => {
+                                let start = self.pos;
+                                self.advance();
+                                self.push_utf8(&mut delim, start);
+                            }
+                        }
                     }
                     quoted = true;
+                }
+                // A line continuation, gone before the word is read.
+                Some(b'\\') if self.peek2() == Some(b'\n') => {
+                    self.advance();
+                    self.advance();
                 }
                 Some(b'\\') => {
                     self.advance();
@@ -570,6 +601,8 @@ impl<'src> Lexer<'src> {
         Ok(Token::HereDoc {
             body: String::new(),
             quoted,
+            fd,
+            fd_var: None,
         })
     }
 
@@ -669,12 +702,16 @@ impl<'src> Lexer<'src> {
                         self.skip_whitespace();
                         let mut s = String::new();
                         self.lex_word_into(&mut s)?;
-                        return Ok(Token::HereString(s));
+                        return Ok(Token::HereString {
+                            word: s,
+                            fd,
+                            fd_var: None,
+                        });
                     } else if self.peek() == Some(b'-') {
                         self.advance();
-                        return self.lex_heredoc(true);
+                        return self.lex_heredoc(true, fd);
                     }
-                    return self.lex_heredoc(false);
+                    return self.lex_heredoc(false, fd);
                 }
                 Some(b'&') => {
                     self.advance();
@@ -746,7 +783,11 @@ impl<'src> Lexer<'src> {
                 Some(b'\\') => {
                     self.advance();
                     match self.advance() {
-                        None => break,
+                        // Ending the input, it quotes nothing and is kept.
+                        None => {
+                            buf.push_str("\\\\");
+                            break;
+                        }
                         Some(b'\n') => {}
                         Some(b) if b < UTF8_CONT_START => {
                             buf.push('\\');
@@ -1293,8 +1334,11 @@ impl<'src> Lexer<'src> {
             && (!name.contains('[') || name.ends_with(']'))
         {
             let mut token = self.lex_redir(None)?;
-            if let Token::Redir(redir) = &mut token {
-                redir.fd_var = Some(name.into());
+            match &mut token {
+                Token::Redir(RedirToken { fd_var, .. })
+                | Token::HereDoc { fd_var, .. }
+                | Token::HereString { fd_var, .. } => *fd_var = Some(name.into()),
+                _ => {}
             }
             return Ok(token);
         }
@@ -1701,7 +1745,13 @@ fn heredoc_delimiter(s: &[u8], mut i: usize) -> (Vec<u8>, bool, usize) {
             (None, b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>') => break,
             (None, b'\'' | b'"') => quote = Some(b),
             (Some(q), _) if q == b => quote = None,
+            // As in `Lexer::lex_heredoc`: a line continuation is dropped.
+            (None, b'\\') if s.get(i + 1) == Some(&b'\n') => i += 1,
             (None, b'\\') => {
+                i += 1;
+                delim.extend(s.get(i));
+            }
+            (Some(b'"'), b'\\') if matches!(s.get(i + 1), Some(b'"' | b'\\' | b'$' | b'`')) => {
                 i += 1;
                 delim.extend(s.get(i));
             }

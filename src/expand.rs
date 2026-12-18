@@ -405,12 +405,16 @@ fn char_in_class(class: &str, c: char) -> bool {
 }
 
 /// Backslash-escapes the characters [`glob_match`] treats specially, so
-/// that `s` matches only itself.
+/// that `s` matches only itself: in a bracket expression (`["!"a]`, `[a"-"z]`)
+/// and an extended pattern (`"@(a|b)"`) too.
 #[must_use]
 pub fn escape_glob(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        if matches!(c, '*' | '?' | '[' | '\\') {
+        if matches!(
+            c,
+            '*' | '?' | '[' | ']' | '\\' | '-' | '!' | '^' | '@' | '+' | '(' | ')' | '|'
+        ) {
             out.push('\\');
         }
         out.push(c);
@@ -430,161 +434,160 @@ fn take_hex(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, max: usize) ->
     hex
 }
 
-/// Expands `echo -e`/`printf` backslash escapes. Also returns whether a `\c`
-/// was seen, which ends all output, `echo`'s newline included.
-#[must_use]
-pub fn unescape(s: &str) -> (String, bool) {
-    unescape_with(s, false)
+/// Which escapes a backslash text takes, as they differ between its users.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Escapes {
+    /// `echo -e`: octal is `\0NNN`, and `\c` ends all output.
+    Echo,
+    /// A `printf %b` argument: octal is `\0NNN` or `\NNN`.
+    Argument,
+    /// A `printf` format: octal is `\NNN`, `\c` stays, and `\"`, `\'` and
+    /// `\?` are their characters.
+    Format,
 }
 
-/// Expands the backslash escapes of a `printf` format: those of
-/// [`unescape`], except that an octal escape is `\NNN` with no leading `0`,
-/// `\c` is left as it is, and `\"`, `\'` and `\?` are added.
+/// Expands `echo -e` backslash escapes, into bytes: `\xc3\xa9` is the two
+/// bytes of `é`, and `\xff` a byte no text holds. Also returns whether a
+/// `\c` was seen, which ends all output, `echo`'s newline included.
 #[must_use]
-pub fn unescape_format(s: &str) -> String {
-    unescape_with(s, true).0
+pub fn unescape(s: &str) -> (Vec<u8>, bool) {
+    unescape_with(s, Escapes::Echo)
 }
 
-fn unescape_with(s: &str, format: bool) -> (String, bool) {
-    let mut out = String::with_capacity(s.len());
+/// Expands the escapes of a `printf %b` argument, as [`unescape`] does,
+/// with octal also written `\NNN`.
+#[must_use]
+pub fn unescape_argument(s: &str) -> (Vec<u8>, bool) {
+    unescape_with(s, Escapes::Argument)
+}
+
+/// Expands the backslash escapes of a `printf` format.
+#[must_use]
+pub fn unescape_format(s: &str) -> Vec<u8> {
+    unescape_with(s, Escapes::Format).0
+}
+
+fn push_char(out: &mut Vec<u8>, c: char) {
+    out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+}
+
+/// Up to `max` octal digits from `chars`, as a byte, starting from `value`.
+fn take_octal(chars: &mut std::iter::Peekable<std::str::Chars<'_>>, max: usize, value: u32) -> u8 {
+    let mut value = value;
+    for _ in 0..max {
+        match chars.peek().and_then(|c| c.to_digit(8)) {
+            Some(d) => {
+                value = value * 8 + d;
+                chars.next();
+            }
+            None => break,
+        }
+    }
+    u8::try_from(value & 0xff).unwrap_or(0)
+}
+
+fn unescape_with(s: &str, escapes: Escapes) -> (Vec<u8>, bool) {
+    let mut out = Vec::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         if c != '\\' {
-            out.push(c);
+            push_char(&mut out, c);
             continue;
         }
-        match chars.peek().copied() {
-            Some('n') => {
+        let Some(e) = chars.peek().copied() else {
+            out.push(b'\\');
+            break;
+        };
+        let simple = match e {
+            'n' => Some(b'\n'),
+            't' => Some(b'\t'),
+            'r' => Some(b'\r'),
+            'a' => Some(0x07),
+            'b' => Some(0x08),
+            'e' | 'E' => Some(0x1b),
+            'f' => Some(0x0c),
+            'v' => Some(0x0b),
+            '\\' => Some(b'\\'),
+            '"' | '\'' | '?' if escapes == Escapes::Format => u8::try_from(e).ok(),
+            _ => None,
+        };
+        if let Some(byte) = simple {
+            chars.next();
+            out.push(byte);
+            continue;
+        }
+        match e {
+            'c' if escapes != Escapes::Format => return (out, true),
+            '0' if escapes != Escapes::Format => {
                 chars.next();
-                out.push('\n');
+                out.push(take_octal(&mut chars, 3, 0));
             }
-            Some('t') => {
+            '0'..='7' if escapes != Escapes::Echo => out.push(take_octal(&mut chars, 3, 0)),
+            'x' | 'u' | 'U' => {
                 chars.next();
-                out.push('\t');
-            }
-            Some('r') => {
-                chars.next();
-                out.push('\r');
-            }
-            Some('a') => {
-                chars.next();
-                out.push('\x07');
-            }
-            Some('b') => {
-                chars.next();
-                out.push('\x08');
-            }
-            Some('e') => {
-                chars.next();
-                out.push('\x1b');
-            }
-            Some('f') => {
-                chars.next();
-                out.push('\x0c');
-            }
-            Some('v') => {
-                chars.next();
-                out.push('\x0b');
-            }
-            Some('\\') => {
-                chars.next();
-                out.push('\\');
-            }
-            Some('c') if !format => {
-                chars.next();
-                return (out, true);
-            }
-            Some(q @ ('"' | '\'' | '?')) if format => {
-                chars.next();
-                out.push(q);
-            }
-            Some(d @ '0'..='7') if format || d == '0' => {
-                let mut value: u32 = 0;
-                let mut digits = 0;
-                if !format {
-                    chars.next();
-                }
-                while digits < 3
-                    && let Some(d) = chars.peek().and_then(|c| c.to_digit(8))
-                {
-                    value = value * 8 + d;
-                    chars.next();
-                    digits += 1;
-                }
-                out.push(char::from_u32(value).unwrap_or('\0'));
-            }
-            Some(marker @ ('x' | 'u' | 'U')) => {
-                chars.next();
-                let max_digits = if marker == 'x' {
-                    2
-                } else if marker == 'u' {
-                    4
-                } else {
-                    8
+                let max = match e {
+                    'x' => 2,
+                    'u' => 4,
+                    _ => 8,
                 };
-                let hex = take_hex(&mut chars, max_digits);
+                let hex = take_hex(&mut chars, max);
+                let value = u32::from_str_radix(&hex, 16).unwrap_or(0);
                 if hex.is_empty() {
-                    out.push('\\');
-                    out.push(marker);
+                    out.extend_from_slice(&[b'\\', u8::try_from(e).unwrap_or(b'x')]);
+                } else if e == 'x' {
+                    out.push(u8::try_from(value).unwrap_or(0));
                 } else {
-                    let value = u32::from_str_radix(&hex, 16).unwrap_or(0);
-                    out.push(char::from_u32(value).unwrap_or('\u{FFFD}'));
+                    push_char(&mut out, char::from_u32(value).unwrap_or('\u{FFFD}'));
                 }
             }
-            Some(other) => {
+            other => {
                 chars.next();
-                out.push('\\');
-                out.push(other);
+                out.push(b'\\');
+                push_char(&mut out, other);
             }
-            None => out.push('\\'),
         }
     }
     (out, false)
 }
 
+/// Text from `bytes`, any that are not UTF-8 as U+FFFD: a variable cannot
+/// hold a byte that is no character.
+#[must_use]
+pub fn bytes_to_text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
 /// Decodes the inside of a `$'...'` string: the escapes of C, plus `\e`
-/// and `\E` for escape and `\cX` for control-X. As in bash, a NUL ends
-/// the string.
+/// and `\E` for escape and `\cX` for control-X. Escapes are bytes, so
+/// `\xc3\xa9` is `é`. As in bash, a NUL ends the string.
 #[must_use]
 pub fn ansi_c_unescape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+    let mut out = Vec::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
         if c != '\\' {
-            out.push(c);
+            push_char(&mut out, c);
             continue;
         }
         let Some(e) = chars.next() else {
-            out.push('\\');
+            out.push(b'\\');
             break;
         };
         match e {
-            'n' => out.push('\n'),
-            't' => out.push('\t'),
-            'r' => out.push('\r'),
-            'a' => out.push('\x07'),
-            'b' => out.push('\x08'),
-            'e' | 'E' => out.push('\x1b'),
-            'f' => out.push('\x0c'),
-            'v' => out.push('\x0b'),
-            '\\' | '\'' | '"' | '?' => out.push(e),
+            'n' => out.push(b'\n'),
+            't' => out.push(b'\t'),
+            'r' => out.push(b'\r'),
+            'a' => out.push(0x07),
+            'b' => out.push(0x08),
+            'e' | 'E' => out.push(0x1b),
+            'f' => out.push(0x0c),
+            'v' => out.push(0x0b),
+            '\\' | '\'' | '"' | '?' => push_char(&mut out, e),
             'c' => match chars.next() {
-                Some(x) => out.push(char::from(u8::try_from(u32::from(x) & 0x1f).unwrap_or(0))),
-                None => out.push_str("\\c"),
+                Some(x) => out.push(u8::try_from(u32::from(x) & 0x1f).unwrap_or(0)),
+                None => out.extend_from_slice(b"\\c"),
             },
-            '0'..='7' => {
-                let mut value = e.to_digit(8).unwrap_or(0);
-                for _ in 0..2 {
-                    match chars.peek().and_then(|c| c.to_digit(8)) {
-                        Some(d) => {
-                            value = value * 8 + d;
-                            chars.next();
-                        }
-                        None => break,
-                    }
-                }
-                out.push(char::from_u32(value & 0xff).unwrap_or('\0'));
-            }
+            '0'..='7' => out.push(take_octal(&mut chars, 2, e.to_digit(8).unwrap_or(0))),
             'x' | 'u' | 'U' => {
                 let max = match e {
                     'x' => 2,
@@ -592,24 +595,26 @@ pub fn ansi_c_unescape(s: &str) -> String {
                     _ => 8,
                 };
                 let hex = take_hex(&mut chars, max);
+                let value = u32::from_str_radix(&hex, 16).unwrap_or(0);
                 if hex.is_empty() {
-                    out.push('\\');
-                    out.push(e);
+                    out.push(b'\\');
+                    push_char(&mut out, e);
+                } else if e == 'x' {
+                    out.push(u8::try_from(value).unwrap_or(0));
                 } else {
-                    let value = u32::from_str_radix(&hex, 16).unwrap_or(0);
-                    out.push(char::from_u32(value).unwrap_or('\u{FFFD}'));
+                    push_char(&mut out, char::from_u32(value).unwrap_or('\u{FFFD}'));
                 }
             }
             other => {
-                out.push('\\');
-                out.push(other);
+                out.push(b'\\');
+                push_char(&mut out, other);
             }
         }
     }
-    if let Some(nul) = out.find('\0') {
+    if let Some(nul) = out.iter().position(|&b| b == 0) {
         out.truncate(nul);
     }
-    out
+    bytes_to_text(out)
 }
 
 /// The parameter a `${...}` expansion names.
@@ -1640,16 +1645,14 @@ fn take_while_end(
     chars.peek().map_or(len, |&(i, _)| i)
 }
 
-/// An unset or empty variable counts as `0`; anything else must be an
-/// integer constant.
-fn read_arith_var(vars: &dyn ArithVars, name: &str) -> Result<i64, ArithError> {
-    parse_arith_value(name, vars.get_var(name))
+fn is_blank(s: &str) -> bool {
+    s.trim_matches([' ', '\t', '\n']).is_empty()
 }
 
 fn parse_arith_value(name: &str, value: Option<&str>) -> Result<i64, ArithError> {
     match value {
         None => Ok(0),
-        Some(v) if v.trim_matches([' ', '\t', '\n']).is_empty() => Ok(0),
+        Some(v) if is_blank(v) => Ok(0),
         Some(v) => {
             parse_arith_number(v).ok_or_else(|| ArithError(format!("{name}: invalid number `{v}`")))
         }
@@ -1726,13 +1729,49 @@ impl<'t> ArithParser<'t, '_> {
     /// The value of variable or element `target`.
     fn read(&mut self, target: Tok<'_>) -> Result<i64, ArithError> {
         match target {
-            Tok::Ident(name) => read_arith_var(self.vars, name),
-            Tok::Elem(name, index) => {
-                let value = self.vars.get_elem(name, index)?;
-                parse_arith_value(&format!("{name}[{index}]"), value.as_deref())
+            Tok::Ident(name) => {
+                let Some(v) = self.vars.get_var(name) else {
+                    return Ok(0);
+                };
+                match parse_arith_number(v) {
+                    Some(n) => Ok(n),
+                    None if is_blank(v) => Ok(0),
+                    None => {
+                        let v = v.to_owned();
+                        self.evaluate_value(name, &v)
+                    }
+                }
             }
+            Tok::Elem(name, index) => match self.vars.get_elem(name, index)? {
+                Some(v) if !is_blank(&v) && parse_arith_number(&v).is_none() => {
+                    self.evaluate_value(&format!("{name}[{index}]"), &v)
+                }
+                value => parse_arith_value(&format!("{name}[{index}]"), value.as_deref()),
+            },
             _ => Err(ArithError("expected a variable".to_owned())),
         }
+    }
+
+    /// A variable's value that is no number, evaluated as an expression in
+    /// turn, as bash does (`x=3+4; $((x))` is 7, and a name names another).
+    fn evaluate_value(&mut self, what: &str, value: &str) -> Result<i64, ArithError> {
+        if self.depth >= MAX_ARITH_DEPTH {
+            return Err(ArithError(format!(
+                "{what}: expression recursion level exceeded"
+            )));
+        }
+        let tokens = arith_tokenize(value)?;
+        let mut inner = ArithParser {
+            tokens: &tokens,
+            pos: 0,
+            depth: self.depth + 1,
+            vars: &mut *self.vars,
+        };
+        let result = inner.comma(true)?;
+        if inner.pos != tokens.len() {
+            return Err(ArithError(format!("{what}: invalid number `{value}`")));
+        }
+        Ok(result)
     }
 
     fn write(&mut self, target: Tok<'_>, value: i64) -> Result<(), ArithError> {

@@ -1,4 +1,4 @@
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use clap::Parser;
 
 use crate::errfmt::strerror;
@@ -11,7 +11,7 @@ use super::cli::no_flags;
 
 /// Resolves `.` and `..` in `base/target` as text, so a symlink gone through
 /// stays in `$PWD` (`cd -L`).
-fn normalize_logical(base: &str, target: &str) -> String {
+fn normalize_logical(base: &str, target: &str) -> Result<String, std::io::Error> {
     let joined = if target.starts_with('/') {
         target.to_owned()
     } else if base.is_empty() {
@@ -24,12 +24,38 @@ fn normalize_logical(base: &str, target: &str) -> String {
         match comp {
             "" | "." => {}
             ".." => {
+                // As in bash, `..` only leaves a directory: `file/..` fails.
+                if !stack.is_empty() {
+                    let dir = format!("/{}", stack.join("/"));
+                    if !std::fs::metadata(&dir)?.is_dir() {
+                        return Err(std::io::Error::from_raw_os_error(ENOTDIR));
+                    }
+                }
                 stack.pop();
             }
             c => stack.push(c),
         }
     }
-    format!("/{}", stack.join("/"))
+    Ok(format!("/{}", stack.join("/")))
+}
+
+const ENOTDIR: i32 = 20;
+
+/// `$PWD` if it names the working directory, else the working directory
+/// read back: `cd` after `unset PWD` or `PWD=/elsewhere` still works.
+fn logical_pwd(shell: &Shell) -> String {
+    use std::os::unix::fs::MetadataExt as _;
+    let same = |pwd: &str| {
+        let (Ok(a), Ok(b)) = (std::fs::metadata(pwd), std::fs::metadata(".")) else {
+            return false;
+        };
+        a.dev() == b.dev() && a.ino() == b.ino()
+    };
+    match shell.env.get("PWD") {
+        Some(pwd) if pwd.starts_with('/') && same(&pwd) => pwd,
+        _ => std::env::current_dir()
+            .map_or_else(|_| String::new(), |p| p.to_string_lossy().into_owned()),
+    }
 }
 
 #[derive(Parser)]
@@ -69,9 +95,15 @@ impl Builtin for CdBuiltin {
         let physical = self.physical && !self.logical;
 
         let (target, print_target) = match self.dir.as_deref() {
-            Some("-") => (shell.env.get("OLDPWD").unwrap_or_else(|| "/".into()), true),
+            Some("-") => match shell.env.get("OLDPWD") {
+                Some(old) => (old, true),
+                None => bail!("cd: OLDPWD not set"),
+            },
             Some(path) => search_cdpath(shell, &expand_tilde(path, &shell.env)),
-            None => (shell.env.get("HOME").unwrap_or_else(|| "/".into()), false),
+            None => match shell.env.get("HOME") {
+                Some(home) => (home, false),
+                None => bail!("cd: HOME not set"),
+            },
         };
         match change_dir(shell, &target, physical)? {
             Some(new_pwd) if print_target => shell.outln(&new_pwd)?,
@@ -118,11 +150,11 @@ pub(super) fn change_dir(
     target: &str,
     physical: bool,
 ) -> Result<Option<String>> {
-    let old_pwd = shell.env.get("PWD").unwrap_or_default();
+    let old_pwd = logical_pwd(shell);
     let dest = if physical {
         target.to_owned()
     } else {
-        normalize_logical(&old_pwd, target)
+        normalize_logical(&old_pwd, target).map_err(|e| anyhow!("cd: {target}: {}", strerror(e)))?
     };
     std::env::set_current_dir(&dest).map_err(|e| anyhow!("cd: {target}: {}", strerror(e)))?;
     shell.env.export("OLDPWD", old_pwd);

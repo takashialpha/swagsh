@@ -392,11 +392,30 @@ fn declare_one(shell: &mut Shell, flags: &Flags, operand: &str, scope: Scope) ->
     if !is_name(&name) {
         bail!("`{operand}': not a valid identifier");
     }
+    let swap = if flags.global && scope == Scope::Auto {
+        shell.env.enter_global(&name)
+    } else {
+        None
+    };
+    let result = declare_named(shell, flags, &name, assign, scope);
+    if let Some(swap) = swap {
+        shell.env.leave_global(swap);
+    }
+    result
+}
+
+fn declare_named(
+    shell: &mut Shell,
+    flags: &Flags,
+    name: &str,
+    assign: Option<ExpandedAssign>,
+    scope: Scope,
+) -> Result<()> {
     if scope == Scope::Local || (scope == Scope::Auto && !flags.global) {
-        shell.env.make_local(&name);
+        shell.env.make_local(name)?;
     }
     if flags.has_attributes() || assign.is_none() {
-        shell.env.declare(&name, flags.add, flags.remove)?;
+        shell.env.declare(name, flags.add, flags.remove)?;
     }
     match assign {
         // `declare -n ref=name` points the reference, wherever it pointed.
@@ -405,22 +424,22 @@ fn declare_one(shell: &mut Shell, flags: &Flags, operand: &str, scope: Scope) ->
                 ExpandedValue::Scalar(v) => v.clone(),
                 ExpandedValue::Array(_) => bail!("{name}: reference variable cannot be an array"),
             };
-            shell.env.set_nameref(&name, &target);
+            shell.env.set_nameref(name, &target);
             // A reference that leads back to itself stays a plain variable.
-            if !target.is_empty() && shell.env.nameref_target(&name).is_none() {
+            if !target.is_empty() && shell.env.nameref_target(name).is_none() {
                 emit(format!("{name}: circular name reference"));
-                shell.env.declare(&name, Attrs::default(), Attrs::NAMEREF)?;
+                shell.env.declare(name, Attrs::default(), Attrs::NAMEREF)?;
             }
         }
         Some(assign) => shell.apply_assign(assign)?,
         None => {}
     }
     if flags.readonly {
-        shell.env.mark_readonly(&name);
+        shell.env.mark_readonly(name);
     }
     match flags.export {
-        Some(true) => shell.env.mark_exported(&name),
-        Some(false) => shell.env.unexport(&name),
+        Some(true) => shell.env.mark_exported(name),
+        Some(false) => shell.env.unexport(name),
         None => {}
     }
     Ok(())

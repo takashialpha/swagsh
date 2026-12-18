@@ -3,6 +3,7 @@
 //! so nothing here depends on the shell's own output; the rest call the
 //! function under test directly.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -73,6 +74,26 @@ mod parsing {
     use super::*;
 
     #[test]
+    fn backslashes_at_the_edges() {
+        assert_eq!(var("x=a\\", "x"), "a\\");
+        assert_eq!(
+            var("printf -v x '[%s]' {Z..a}", "x"),
+            "[Z][[][][]][^][_][`][a]"
+        );
+    }
+
+    #[test]
+    fn reserved_words_and_negations() {
+        let sh = run(
+            "out=; for i in if then fi do { }; do out+=$i; done; ! ! true; a=$?; ! ! ! true; b=$?; \
+             ! time true 2>/dev/null; c=$?",
+        );
+        for (name, want) in [("out", "ifthenfido{}"), ("a", "0"), ("b", "1"), ("c", "1")] {
+            assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
+        }
+    }
+
+    #[test]
     fn heredoc_body_before_cond_is_not_run() {
         let sh = run("read -r v <<EOF; [[ -n a ]] && w=t\nbody\nEOF\nafter=$?\n");
         assert_eq!(sh.env.get("v").as_deref(), Some("body"));
@@ -130,6 +151,58 @@ mod unparse {
         let first = unparse(&format!("f() {{\n{body}\n}}\n"))?;
         assert_eq!(unparse(&first).as_deref(), Some(first.as_str()));
         Some(first)
+    }
+
+    /// The body of `f` as printed, one line per command.
+    fn body_lines(body: &str) -> Vec<String> {
+        // Unparsed, it prints nothing, which no test expects.
+        let printed = round_trip(body).unwrap_or_default();
+        printed
+            .lines()
+            .skip(2)
+            .map(|l| l.trim().to_owned())
+            .filter(|l| l != "}")
+            .collect()
+    }
+
+    #[test]
+    fn descriptor_variables_are_kept() {
+        assert_eq!(
+            body_lines("exec {fd}>/dev/null; echo x {o}>&2; exec {r}<&0; cat {h}<<<w"),
+            [
+                "exec {fd}>/dev/null",
+                "echo x {o}>&2",
+                "exec {r}<&0",
+                "cat {h}<<<w"
+            ]
+        );
+    }
+
+    // Quoting would make the pattern's or regex's `(`, `|`, `*` and `{2}`
+    // match themselves.
+    #[test]
+    fn conditional_patterns_stay_bare() {
+        assert_eq!(
+            body_lines(
+                "[[ x =~ ^x+$ ]]; [[ ab == @(a|b)* ]]; [[ aa =~ a{2} ]]; [[ x == \\$y ]]; [[ x == a\\ b ]]"
+            ),
+            [
+                "[[ x =~ ^x+$ ]]",
+                "[[ ab == @(a|b)* ]]",
+                "[[ aa =~ a{2} ]]",
+                "[[ x == '$'y ]]",
+                "[[ x == a' 'b ]]"
+            ]
+        );
+        assert_eq!(body_lines("[[ ! (a || b) ]]"), ["[[ ! ( a || b ) ]]"]);
+    }
+
+    #[test]
+    fn background_command_in_a_condition() {
+        assert_eq!(
+            body_lines("if true & false; then :; fi"),
+            ["if true & false; then", ":", "fi"]
+        );
     }
 
     // A word starting with `#` (brace expansion can make one) is quoted,
@@ -393,6 +466,144 @@ mod arrays {
     }
 }
 
+mod read_builtin {
+    use super::*;
+
+    #[test]
+    fn nul_delimited() {
+        let src =
+            "out=; while IFS= read -r -d '' f; do out+=\"[$f]\"; done < <(printf 'a b\\0c\\0')";
+        assert_eq!(var(src, "out"), "[a b][c]");
+    }
+
+    #[test]
+    fn reply_keeps_the_line_whole() {
+        assert_eq!(var("read <<< '  x y  '; v=\"[$REPLY]\"", "v"), "[  x y  ]");
+        assert_eq!(var("read v <<< '  x  '", "v"), "x");
+    }
+
+    #[test]
+    fn escaped_backslash_before_newline() {
+        // `a\\` then a newline: the backslash is escaped, the newline ends.
+        assert_eq!(var("read x < <(printf 'a\\\\\\\\\\nb\\n')", "x"), "a\\");
+        assert_eq!(var("read x < <(printf 'a\\\\\\nb\\n')", "x"), "ab");
+    }
+
+    #[test]
+    fn counts_timeouts_and_descriptors() {
+        let sh = run(
+            "read -n 3 a <<< abcdef; read -N 4 b < <(printf 'ab\\ncd'); read -n 2 c <<< héllo; \
+             read -t 0.05 d < <(sleep 1); t=$?; exec 4<<< four; read -u 4 e; read -u 9 f; u=$?",
+        );
+        for (name, want) in [
+            ("a", "abc"),
+            ("b", "ab\nc"),
+            ("c", "hé"),
+            ("t", "142"),
+            ("e", "four"),
+            ("u", "1"),
+        ] {
+            assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
+        }
+    }
+}
+
+mod positional {
+    use super::*;
+
+    #[test]
+    fn star_joins_with_the_first_ifs_character() {
+        let sh = run(
+            "set -- a b; IFS=,; q=\"$*\"; u=$*; b=\"${*}\"; IFS=; e=\"$*\"; unset IFS; d=\"$*\"; at=$@",
+        );
+        for (name, want) in [
+            ("q", "a,b"),
+            ("u", "a,b"),
+            ("b", "a,b"),
+            ("e", "ab"),
+            ("d", "a b"),
+            ("at", "a b"),
+        ] {
+            assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
+        }
+    }
+}
+
+mod arithmetic {
+    use super::*;
+
+    #[test]
+    fn values_are_expressions() {
+        let sh = run(
+            "x=3+4; a=$((x*2)); n=b; b=5; c=$((n+1)); y='z=3'; d=$((y)); e=$z; arr=('1+1' 2); f=$((arr[0]*3)); h=0x1f; g=$((h))",
+        );
+        for (name, want) in [
+            ("a", "14"),
+            ("c", "6"),
+            ("d", "3"),
+            ("e", "3"),
+            ("f", "6"),
+            ("g", "31"),
+        ] {
+            assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_value_naming_itself_fails() {
+        assert_eq!(var("c=c; (: $((c))); s=$?", "s"), "1");
+        assert_eq!(var("g='1+'; (: $((g))); s=$?", "s"), "1");
+    }
+}
+
+mod scopes {
+    use super::*;
+
+    #[test]
+    fn a_local_starts_unset_and_ends_with_its_function() {
+        let sh = run(
+            "y=outer; declare -i n=1; g() { local y; a=\"[${y-unset}]\"; local -r r=1; local n; n=1+1; b=$n; }; g; r=2; \
+             readonly ro=1; h() { local ro; }; h; c=$?",
+        );
+        for (name, want) in [
+            ("a", "[unset]"),
+            ("y", "outer"),
+            ("b", "1+1"),
+            ("r", "2"),
+            ("c", "1"),
+        ] {
+            assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
+        }
+    }
+
+    #[test]
+    fn exporting_an_unset_name_leaves_it_unset() {
+        let sh = run(
+            "unset z; export z; a=${z-unset}; b=$(sh -c 'echo ${z-unset}'); z=5; c=$(sh -c 'echo $z')",
+        );
+        for (name, want) in [("a", "unset"), ("b", "unset"), ("c", "5")] {
+            assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
+        }
+    }
+
+    #[test]
+    fn builtins_do_not_write_readonly_variables() {
+        let sh = run("readonly opt=k p=1; getopts a opt -a; a=$?; sleep 0 & wait -n -p p; b=$?");
+        for (name, want) in [("a", "2"), ("opt", "k"), ("b", "1"), ("p", "1")] {
+            assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
+        }
+    }
+
+    #[test]
+    fn declare_g_reaches_past_a_local() {
+        let sh = run("x=0; f() { local x=1; declare -g x=2; a=$x; }; f; \
+             k() { local q=1; m; }; m() { local q=2; declare -g q=9; b=$q; }; k");
+        for (name, want) in [("a", "1"), ("x", "2"), ("b", "2"), ("q", "9")] {
+            assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
+        }
+    }
+}
+
 mod namerefs {
     use super::*;
 
@@ -420,10 +631,49 @@ mod patterns {
     /// Nested groups that can split a run many ways: without memoizing,
     /// matching takes time exponential in its length (bash hangs here).
     #[test]
+    fn ampersand_in_a_replacement() {
+        let src = r#"x=abc; v='&'; a="${x/b/[&]}|${x//[ac]/(&)}|${x/b/\&}|${x/b/"&"}|${x/b/'&'}|${x/b/$v}|${x/b/"$v"}"; shopt -u patsub_replacement; b=${x/b/<&>}"#;
+        let sh = run(src);
+        assert_eq!(
+            sh.env.get("a").as_deref(),
+            Some("a[b]c|(a)b(c)|a&c|a&c|a&c|abc|a&c")
+        );
+        assert_eq!(sh.env.get("b").as_deref(), Some("a<&>c"));
+    }
+
+    #[test]
+    fn quoted_pattern_characters_match_themselves() {
+        let src = "shopt -s extglob; out=; for c in a - b c; do case $c in [a\"-\"c]) out+=1;; *) out+=0;; esac; done; \
+                   for c in a '!' b; do case $c in [\"!\"a]) out+=1;; *) out+=0;; esac; done; \
+                   case b in \"@(a|b)\") out+=1;; *) out+=0;; esac; [[ b == \"+(b)\" ]]; out+=$?";
+        assert_eq!(var(src, "out"), "110111001");
+    }
+
+    #[test]
     fn nested_extglob_groups_stay_fast() {
         let src =
             "shopt -s extglob; x=$(printf 'a%.0s' {1..40}); [[ ${x}b == +(+(a)|+(a|aa))c ]]; s=$?";
         assert_eq!(var(src, "s"), "1");
+    }
+}
+
+mod cd {
+    use super::*;
+
+    /// `cd` runs in a `$( )` child: the tests share one working directory.
+    #[test]
+    fn checks_what_it_is_given() {
+        let dir = TempDir::new("cd");
+        let d = dir.path().display();
+        let src = format!(
+            "mkdir {d}/sub; touch {d}/file; cd {d} || exit; \
+             a=$(unset PWD; cd sub && echo \"$PWD\"); \
+             b=$(cd file/.. 2>/dev/null; echo $?); \
+             c=$(unset HOME; cd 2>/dev/null; echo $?); \
+             e=$(unset OLDPWD; cd - 2>/dev/null; echo $?)"
+        );
+        let out = run(&format!("o=$({src}; echo \"$a|$b|$c|$e\")"));
+        assert_eq!(out.env.get("o"), Some(format!("{d}/sub|1|1|1")));
     }
 }
 
@@ -449,6 +699,29 @@ mod environment {
         assert_eq!(ansi_c_unescape("c\\x00d"), "c");
         assert_eq!(ansi_c_unescape("e\\c@f"), "e");
         assert_eq!(ansi_c_unescape("g\\th"), "g\th");
+    }
+}
+
+mod byte_escapes {
+    use super::*;
+
+    #[test]
+    fn escapes_are_bytes() {
+        let sh = run(
+            r"a=$(printf '\xc3\xa9'); b=$(printf '%b' '\101\0102\303\251'); c=$(echo -e '\xc3\xa9 \0101 \101'); \
+              d=$'\xc3\xa9'; n=${#d}; e=$(printf '\xff' | wc -c); printf -v f '%5b|%.1b' ab cd",
+        );
+        for (name, want) in [
+            ("a", "é"),
+            ("b", "ABé"),
+            ("c", r"é A \101"),
+            ("d", "é"),
+            ("n", "1"),
+            ("e", "1"),
+            ("f", "   ab|c"),
+        ] {
+            assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
+        }
     }
 }
 
@@ -483,6 +756,103 @@ mod printf {
             var("printf -v x '%5s|%-4d|%.2s|' a 7 xyz", "x"),
             "    a|7   |xy|"
         );
+    }
+}
+
+mod test_builtin {
+    use super::*;
+
+    /// The status of `[ ARGS ]` for each case.
+    fn statuses(cases: &[&str]) -> String {
+        let mut src = String::new();
+        for c in cases {
+            let _ = write!(src, "[ {c} ]; out+=$?; ");
+        }
+        var(&format!("out=; {src}"), "out")
+    }
+
+    #[test]
+    fn numbers_must_be_numbers() {
+        assert_eq!(
+            statuses(&[
+                "abc -eq 0",
+                "99999999999999999999 -eq 0",
+                "0x10 -eq 16",
+                "'' -eq 0",
+                "' 12 ' -eq 12",
+                "-5 -lt +3"
+            ]),
+            "222200"
+        );
+    }
+
+    #[test]
+    fn posix_argument_counts() {
+        // One to four arguments: `[ -f = -f ]` compares, `[ ! ]` is a string.
+        assert_eq!(
+            statuses(&[
+                "'('",
+                "!",
+                "-f = -f",
+                "! -z",
+                "'(' a ')'",
+                "'(' = ')'",
+                "! a = b",
+                "-n ="
+            ]),
+            "00010100"
+        );
+    }
+
+    #[test]
+    fn syntax_errors_are_status_2() {
+        assert_eq!(
+            statuses(&["a b", "1 -eq", "a -a", "x = x -o", "a b c d e", "'(' a"]),
+            "222222"
+        );
+        assert_eq!(var("[ 1 = 1; s=$?", "s"), "2");
+    }
+
+    #[test]
+    fn expressions() {
+        assert_eq!(
+            statuses(&[
+                "a = a -a b = c",
+                "a = a -o b = c",
+                "'(' a = b ')' -o '(' 1 -lt 2 ')'",
+                "! ! a"
+            ]),
+            "1000"
+        );
+    }
+}
+
+mod getopts {
+    use super::*;
+
+    #[test]
+    fn assigning_optind_restarts() {
+        let sh = run(
+            "getopts ab o -ab; OPTIND=1; getopts ab o -ab; a=$o; getopts a: o -: 2>/dev/null; b=$o; \
+             getopts ab 1bad -a 2>/dev/null; c=$?",
+        );
+        for (name, want) in [("a", "a"), ("b", "?"), ("c", "1")] {
+            assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
+        }
+    }
+}
+
+mod traps {
+    use super::*;
+
+    #[test]
+    fn only_real_signal_numbers() {
+        let sh = run(
+            "trap 'echo x' -1 2>/dev/null; a=$?; trap 'echo y' 99 2>/dev/null; b=$?; t=$(trap -p)",
+        );
+        for (name, want) in [("a", "1"), ("b", "1"), ("t", "")] {
+            assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
+        }
     }
 }
 
@@ -543,6 +913,16 @@ mod returning {
     }
 
     #[test]
+    fn a_child_exits_with_the_return_status() {
+        let sh = run(
+            "f() { (return 3); a=$?; x=$(return 4); b=$?; return 5 | cat; c=${PIPESTATUS[0]}; }; f",
+        );
+        for (name, want) in [("a", "3"), ("b", "4"), ("c", "5")] {
+            assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
+        }
+    }
+
+    #[test]
     fn return_ends_only_the_sourced_file() {
         let (_dir, file) = sourced_file();
         let src = format!(
@@ -596,6 +976,17 @@ mod redirects {
     use super::*;
 
     #[test]
+    fn pipeline_stage_expands_before_redirecting() {
+        let dir = TempDir::new("stageorder");
+        let f = dir.path().join("f");
+        let src = format!(
+            "echo hello > {f}; echo $(cat {f}) > {f} | cat; read v < {f}",
+            f = f.display()
+        );
+        assert_eq!(var(&src, "v"), "hello");
+    }
+
+    #[test]
     fn quoted_glob_target_is_literal() {
         let dir = TempDir::new("redirect-glob");
         let d = dir.path().display();
@@ -622,8 +1013,153 @@ mod redirects {
     }
 }
 
+mod numbered_input {
+    use super::*;
+
+    #[test]
+    fn here_documents_and_strings_on_other_descriptors() {
+        let sh = run(
+            "a=$(cat 4<<<hi <&4); b=$(cat 5<<EOF <&5\ndoc\nEOF\n); { read -u 6 c; } 6<<<six; read d <<< zero",
+        );
+        for (name, want) in [("a", "hi"), ("b", "doc"), ("c", "six"), ("d", "zero")] {
+            assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
+        }
+    }
+
+    #[test]
+    fn delimiters_as_bash_reads_them() {
+        let src = "x=1; a=$(cat <<\"E\\\"F\"\n$x\nE\"F\n); b=$(cat <<EO\\\nF\n$x\nEOF\n); c=after";
+        let sh = run(src);
+        for (name, want) in [("a", "$x"), ("b", "1"), ("c", "after")] {
+            assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
+        }
+    }
+
+    #[test]
+    fn descriptor_variables_for_here_documents() {
+        let sh = run("exec {h}<<<hello; read -u $h a; exec {d}<<EOF\ndoc $a\nEOF\nread -u $d b");
+        assert_eq!(sh.env.get("b").as_deref(), Some("doc hello"));
+    }
+
+    #[test]
+    fn exec_keeps_a_process_substitution() {
+        assert_eq!(
+            var("exec 3< <(echo fd3); read -u 3 y; exec 3<&-", "y"),
+            "fd3"
+        );
+    }
+}
+
+mod command_lookup {
+    use super::*;
+
+    #[test]
+    fn command_v_and_type_as_in_bash() {
+        let dir = TempDir::new("cmdv");
+        let d = dir.path().display();
+        let src = format!(
+            "mkdir {d}/sub; a=$(command -v /bin/sh); command -v {d}/sub; b=$?; c=$(command -v if); \
+             t=$(type -t while); printf '#!/bin/sh\\n' > {d}/lx; chmod +x {d}/lx; e=$(cd {d} && PATH=\":$PATH\" command -v lx)"
+        );
+        let sh = run(&src);
+        for (name, want) in [
+            ("a", "/bin/sh"),
+            ("b", "1"),
+            ("c", "if"),
+            ("t", "keyword"),
+            ("e", "./lx"),
+        ] {
+            assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
+        }
+    }
+
+    #[test]
+    fn prefix_path_bypasses_the_hash() {
+        let dir = TempDir::new("prefixpath");
+        let d = dir.path().display();
+        let src = format!(
+            "ls >/dev/null; PATH=/nonexistent ls 2>/dev/null; gone=$?; \
+             printf '#!/bin/sh\\necho mine\\n' > {d}/ls; chmod +x {d}/ls; mine=$(PATH={d} ls)"
+        );
+        let sh = run(&src);
+        assert_eq!(sh.env.get("gone").as_deref(), Some("127"));
+        assert_eq!(sh.env.get("mine").as_deref(), Some("mine"));
+    }
+}
+
+mod prefix_assignments {
+    use super::*;
+
+    #[test]
+    fn exported_to_what_a_function_or_builtin_runs() {
+        let sh = run(
+            "f() { sh -c 'echo $B'; }; B=1; a=$(B=2 f); b=$(B=3 eval 'sh -c \"echo \\$B\"'); c=$(sh -c 'echo \"[$B]\"'); \
+             Y=2 :; Z=3 export Z; z=$(sh -c 'echo $Z')",
+        );
+        for (name, want) in [("a", "2"), ("b", "3"), ("c", "[]"), ("B", "1"), ("z", "3")] {
+            assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
+        }
+        assert!(!sh.env.is_exported("B"));
+        assert_eq!(sh.env.get("Y"), None);
+    }
+
+    #[test]
+    fn special_builtins_keep_them_only_in_posix_mode() {
+        assert_eq!(var("Y=2 :", "Y"), "");
+        assert_eq!(var("set -o posix; Y=2 :", "Y"), "2");
+    }
+}
+
+mod scripts_without_shebang {
+    use super::*;
+
+    #[test]
+    fn run_by_the_shell() {
+        let dir = TempDir::new("noshebang");
+        let d = dir.path().display();
+        let src = format!(
+            "printf 'echo \"$1|$#\"; exit 7\\n' > {d}/s; chmod +x {d}/s; out=$({d}/s 'a b' c); st=$?; \
+             printf '\\177ELF\\0x' > {d}/b; chmod +x {d}/b; {d}/b 2>/dev/null; bin=$?"
+        );
+        let sh = run(&src);
+        for (name, want) in [("out", "a b|2"), ("st", "7"), ("bin", "126")] {
+            assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
+        }
+    }
+}
+
 mod children {
     use super::*;
+
+    /// `set -m` in a `$( )` child: in the test process itself it would
+    /// change signal dispositions under the other tests.
+    #[test]
+    fn kill_a_group_and_go_on_past_errors() {
+        let src = "out=$(set -m; sleep 5 & p=$!; kill -- -$p; a=$?; wait $p; b=$?; \
+                   sleep 5 & q=$!; kill 999999 $q 2>/dev/null; c=$?; wait $q; d=$?; \
+                   kill 999999 2>/dev/null; echo \"$a $b $c $d $?\")";
+        assert_eq!(var(src, "out"), "0 143 0 143 1");
+    }
+
+    #[test]
+    fn background_commands_without_job_control() {
+        let dir = TempDir::new("bgstdin");
+        let f = dir.path().join("f");
+        let src = format!(
+            "echo data > {f}; a=$(cat & wait); b=$(cat < {f} & wait); c=$(echo piped | {{ cat & wait; }}); \
+             sleep 1 & ign=$(grep SigIgn /proc/$!/status); kill $!",
+            f = f.display()
+        );
+        let sh = run(&src);
+        for (name, want) in [
+            ("a", ""),
+            ("b", "data"),
+            ("c", "piped"),
+            ("ign", "SigIgn:\t0000000000000006"),
+        ] {
+            assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
+        }
+    }
 
     /// Whether process `pid` has exited and not been reaped.
     fn is_zombie(pid: &str) -> bool {
@@ -838,6 +1374,18 @@ mod highlighting {
     }
 }
 
+mod prompt_width {
+    use crate::repl::split_prompt;
+
+    #[test]
+    fn marked_sequences_are_shown_but_not_measured() {
+        let (measured, shown) =
+            split_prompt("\x01\x1b]0;t\x07\x02\x01\x1b[32m\x02P> \x01\x1b[0m\x02");
+        assert_eq!(measured, "P> ");
+        assert_eq!(shown, "\x1b]0;t\x07\x1b[32mP> \x1b[0m");
+    }
+}
+
 mod history_expansion {
     use crate::repl::histexpand::expand;
 
@@ -850,6 +1398,22 @@ mod history_expansion {
     fn parameters_are_not_references() {
         assert_eq!(expanded("sleep 1 & echo $!; wait $!"), None);
         assert_eq!(expanded("echo ${!prefix*} ${!name}"), None);
+    }
+
+    #[test]
+    fn quoting_and_patterns_as_in_bash() {
+        assert_eq!(expanded("echo \"done!\""), None);
+        assert_eq!(expanded("ls [!a]* !(x)"), None);
+        assert_eq!(expanded("echo '!!'"), None);
+        // A `'` inside double quotes quotes nothing.
+        assert_eq!(
+            expanded("echo \"it's\" !!").as_deref(),
+            Some("echo \"it's\" ls -l /tmp")
+        );
+        assert_eq!(
+            expanded("echo \"a!!\"").as_deref(),
+            Some("echo \"als -l /tmp\"")
+        );
     }
 
     #[test]

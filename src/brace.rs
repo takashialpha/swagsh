@@ -165,9 +165,17 @@ fn sequence(inner: &str) -> Option<Vec<String>> {
     let (Some(a), Some(b)) = (single_letter(from), single_letter(to)) else {
         return None;
     };
+    // Between `Z` and `a` lie `[\]^_` and a backquote: words are lexed
+    // again, so the backquote is escaped, and the backslash, which quote
+    // removal takes, is the empty word it is in bash.
     Some(
         range(i64::from(a), i64::from(b), step)
-            .filter_map(|n| u8::try_from(n).ok().map(|c| char::from(c).to_string()))
+            .filter_map(|n| u8::try_from(n).ok())
+            .map(|c| match c {
+                b'\\' => String::from_iter([QUOTE_START, QUOTE_END]),
+                b'`' => "\\`".to_owned(),
+                c => char::from(c).to_string(),
+            })
             .collect(),
     )
 }

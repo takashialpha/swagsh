@@ -1,10 +1,11 @@
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
 
 use anyhow::{Result, anyhow, bail};
 use rustix::fd::RawFd;
 use rustix::io::Errno;
-use rustix::process::{Pid, WaitOptions, getpid, setpgid, wait, waitpid};
+use rustix::process::{Pid, Signal, WaitOptions, getpid, setpgid, wait, waitpid};
 
 use rustix::termios::tcsetpgrp;
 
@@ -14,11 +15,12 @@ use crate::errfmt::{emit, strerror};
 use crate::jobs::{ExitStatus, JobState, Waited, decode_wait_status};
 use crate::signal::first_pending_trap;
 use crate::sys::{
-    Fork, close_if_open, close_raw, cpu_times, dup2_raw, execve, fork, open_read, open_read_write,
-    open_write, open_write_noclobber, raw_pipe, restore_child_signals, set_cloexec, write_raw,
+    Fork, SigHandler, close_if_open, close_raw, cpu_times, dup2_raw, execve, fork, open_read,
+    open_read_write, open_write, open_write_noclobber, raw_pipe, restore_child_signals,
+    set_cloexec, sigaction, write_raw,
 };
 
-use super::{Resolved, Shell, catch_return, is_break, is_continue, is_return};
+use super::{Resolved, Shell, catch_return};
 
 impl Shell {
     /// # Errors
@@ -112,7 +114,7 @@ impl Shell {
     /// Returns an error if forking any stage fails.
     pub fn run_pipeline_async(&mut self, pipeline: &Pipeline) -> Result<ExitStatus> {
         let label = describe_pipeline(pipeline);
-        let (pgid, pids) = self.spawn_pipeline(pipeline)?;
+        let (pgid, pids, _) = self.spawn_stages(pipeline, pipeline.commands.len(), true)?;
         self.last_bg_pid = pids.last().copied();
         let job_id = self.jobs.add(pgid, pids, label);
         // `[N] PID` is announced only under job control, as in other shells.
@@ -120,6 +122,23 @@ impl Shell {
             eprintln!("[{job_id}] {pgid}");
         }
         Ok(ExitStatus::SUCCESS)
+    }
+
+    /// What a here-document or here-string redirect `r` reads: its text,
+    /// expanded unless the delimiter was quoted, ending in a newline.
+    fn here_text(&mut self, r: &Redirect) -> Result<String> {
+        let mut text = match &r.kind {
+            RedirectKind::HereDoc {
+                raw_body,
+                quoted: true,
+            } => raw_body.clone(),
+            RedirectKind::HereDoc { raw_body, .. } => self.expand_heredoc_body(raw_body)?,
+            _ => self.expand_word_to_string(&r.target)?,
+        };
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        Ok(text)
     }
 
     /// `{name}>file` and the like: opens the target on a new descriptor of
@@ -151,7 +170,11 @@ impl Shell {
             RedirectKind::Append => self.open_target(&r.target, |p| open_write(p, true))?,
             RedirectKind::In => self.open_target(&r.target, open_read)?,
             RedirectKind::ReadWrite => self.open_target(&r.target, open_read_write)?,
-            _ => bail!("{var}: this redirection cannot pick its own descriptor"),
+            RedirectKind::HereDoc { .. } | RedirectKind::HereString => {
+                let text = self.here_text(r)?;
+                here_pipe(&text)?
+            }
+            RedirectKind::Both => bail!("{var}: this redirection cannot pick its own descriptor"),
         };
         let new = crate::sys::dup_at_least(opened, 10);
         close_raw(opened);
@@ -167,7 +190,15 @@ impl Shell {
     pub(super) fn run_coproc(&mut self, name: &str, body: &Command) -> Result<ExitStatus> {
         let (to_read, to_write) = raw_pipe()?;
         let (from_read, from_write) = raw_pipe()?;
-        let pid = self.fork_command(body, Some(to_read), Some(from_write), Some(to_write), None)?;
+        let stage = Stage {
+            stdin: Some(to_read),
+            stdout: Some(from_write),
+            unused_pipe_end: Some(to_write),
+            pgid: None,
+            background: true,
+            alone: false,
+        };
+        let pid = self.fork_command(body, &stage)?;
         close_raw(to_read);
         close_raw(from_write);
         // Kept for the shell's own redirections, and from no one else.
@@ -191,7 +222,7 @@ impl Shell {
     /// in one process group. Returns the first pid (the group's id) and all of
     /// them, in order.
     fn spawn_pipeline(&mut self, pipeline: &Pipeline) -> Result<(Pid, Vec<Pid>)> {
-        let (pgid, pids, _) = self.spawn_stages(pipeline, pipeline.commands.len())?;
+        let (pgid, pids, _) = self.spawn_stages(pipeline, pipeline.commands.len(), false)?;
         Ok((pgid, pids))
     }
 
@@ -202,6 +233,7 @@ impl Shell {
         &mut self,
         pipeline: &Pipeline,
         count: usize,
+        background: bool,
     ) -> Result<(Pid, Vec<Pid>, Option<RawFd>)> {
         let n = pipeline.commands.len();
         let mut pgid: Option<Pid> = None;
@@ -217,7 +249,15 @@ impl Shell {
                 (Some(r), Some(w))
             };
 
-            let child = self.fork_command(cmd, prev_read, pipe_write, pipe_read, pgid)?;
+            let stage = Stage {
+                stdin: prev_read,
+                stdout: pipe_write,
+                unused_pipe_end: pipe_read,
+                pgid,
+                background,
+                alone: n == 1,
+            };
+            let child = self.fork_command(cmd, &stage)?;
 
             let group = *pgid.get_or_insert(child);
             if self.monitor {
@@ -257,7 +297,7 @@ impl Shell {
     /// input the pipe from the stages before it, so it can set variables.
     fn run_pipeline_lastpipe(&mut self, pipeline: &Pipeline) -> Result<ExitStatus> {
         let n = pipeline.commands.len();
-        let (_, pids, read) = self.spawn_stages(pipeline, n - 1)?;
+        let (_, pids, read) = self.spawn_stages(pipeline, n - 1, false)?;
         let saved = crate::sys::save_fds(&[0])?;
         if let Some(read) = read {
             let _ = dup2_raw(read, 0);
@@ -279,18 +319,8 @@ impl Shell {
         Ok(status)
     }
 
-    /// Forks one pipeline stage. The child closes `unused_pipe_end`, the read
-    /// end of the pipe it writes to: while that stays open the pipe has a
-    /// reader, so `yes | head -1` would block forever instead of getting
-    /// `SIGPIPE`.
-    fn fork_command(
-        &mut self,
-        cmd: &Command,
-        stdin_override: Option<RawFd>,
-        stdout_override: Option<RawFd>,
-        unused_pipe_end: Option<RawFd>,
-        pgid: Option<Pid>,
-    ) -> Result<Pid> {
+    /// Forks one pipeline stage.
+    fn fork_command(&mut self, cmd: &Command, stage: &Stage) -> Result<Pid> {
         self.reap_exited();
         // SAFETY: fork rules: async-signal-safe code only in child until exec.
         match unsafe { fork()? } {
@@ -299,18 +329,32 @@ impl Shell {
                 unsafe { restore_child_signals(self.interactive || self.monitor) };
                 if self.monitor {
                     let my_pid = getpid();
-                    let _ = setpgid(Some(my_pid), Some(pgid.unwrap_or(my_pid)));
+                    let _ = setpgid(Some(my_pid), Some(stage.pgid.unwrap_or(my_pid)));
+                } else if stage.background {
+                    // POSIX: with no job control to stop them, `^C` and `^\`
+                    // reach background commands too, which ignore them; and
+                    // the terminal is not theirs to read.
+                    // SAFETY: in child, before exec; ignoring is
+                    // async-signal-safe.
+                    unsafe {
+                        let _ = sigaction(Signal::INT, SigHandler::Ignore);
+                        let _ = sigaction(Signal::QUIT, SigHandler::Ignore);
+                    }
+                    if stage.alone && !self.stdin_redirected {
+                        crate::sys::stdin_to_dev_null();
+                    }
                 }
                 // Before the `dup2`s below, so a descriptor number being
                 // reused as 0/1 cannot close the wrong thing.
-                if let Some(fd) = unused_pipe_end {
+                if let Some(fd) = stage.unused_pipe_end {
                     close_raw(fd);
                 }
-                if let Some(fd) = stdin_override {
+                if let Some(fd) = stage.stdin {
                     let _ = dup2_raw(fd, 0);
                     close_raw(fd);
+                    self.stdin_redirected = true;
                 }
-                if let Some(fd) = stdout_override {
+                if let Some(fd) = stage.stdout {
                     let _ = dup2_raw(fd, 1);
                     close_raw(fd);
                 }
@@ -327,8 +371,7 @@ impl Shell {
             Command::Simple(sc) => self.exec_simple_in_child(sc),
             other => match self.run_command(other) {
                 Ok(s) => s.0,
-                Err(e) if is_break(&e) || is_continue(&e) || is_return(&e) => 1,
-                Err(e) => child_error_status(&e),
+                Err(e) => child_error_status(e),
             },
         }
     }
@@ -337,10 +380,8 @@ impl Shell {
     /// in `run_simple`; a child that is about to exit exports its assignments
     /// rather than restoring them, and execs programs without forking again.
     fn exec_simple_in_child(&mut self, sc: &SimpleCmd) -> i32 {
-        if let Err(e) = self.apply_redirects(&sc.redirects) {
-            emit(e);
-            return 1;
-        }
+        // Words first, as in bash: `echo $(cat f) > f` reads f before
+        // the redirect empties it.
         let (assignments, resolved) = match self.resolve_simple(sc) {
             Ok(r) => r,
             Err(e) => {
@@ -348,6 +389,10 @@ impl Shell {
                 return 1;
             }
         };
+        if let Err(e) = self.apply_redirects(&sc.redirects) {
+            emit(e);
+            return 1;
+        }
         for a in &assignments {
             let (k, v) = super::split_assignment(a);
             self.env.export(k, v);
@@ -362,14 +407,14 @@ impl Shell {
                 let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
                 match f(self, &arg_refs) {
                     Ok(s) => s.0,
-                    Err(e) => child_error_status(&e),
+                    Err(e) => child_error_status(e),
                 }
             }
             Resolved::Function(_, body, args) => {
                 self.env.set_positional_args(args);
                 match catch_return(self.run_command(&body)) {
                     Ok(s) => s.0,
-                    Err(e) => child_error_status(&e),
+                    Err(e) => child_error_status(e),
                 }
             }
             Resolved::External(words) => match Self::do_exec(&words, None) {
@@ -394,7 +439,16 @@ impl Shell {
         words: &[String],
         assignments: &[String],
     ) -> Result<ExitStatus> {
-        let resolved = words.first().and_then(|name| self.find_command(name));
+        // `PATH=dir cmd` looks `cmd` up in `dir`, not through the hash table.
+        let path_prefix = assignments
+            .iter()
+            .rev()
+            .find_map(|a| a.strip_prefix("PATH="));
+        let resolved = match (words.first(), path_prefix) {
+            (Some(name), Some(path)) => search_path(name, path),
+            (Some(name), None) => self.find_command(name),
+            (None, _) => None,
+        };
         self.reap_exited();
         // SAFETY: fork; async-signal-safe code only in child.
         match unsafe { fork()? } {
@@ -473,17 +527,7 @@ impl Shell {
         {
             return Some(path.to_owned());
         }
-        let path_var = self.env.get("PATH").unwrap_or_default();
-        let found = path_var
-            .split(':')
-            .map(|dir| {
-                if dir.is_empty() {
-                    format!("./{name}")
-                } else {
-                    format!("{dir}/{name}")
-                }
-            })
-            .find(|candidate| is_executable(candidate))?;
+        let found = search_path(name, &self.env.get("PATH").unwrap_or_default())?;
         self.env.hash_command(name, found.clone());
         Some(found)
     }
@@ -538,7 +582,18 @@ impl Shell {
             .map(|w| CString::new(w.as_str()))
             .collect::<Result<_, _>>()?;
         let display_cstring = display_name.map(CString::new).transpose()?;
+        // What the shell ignores for itself is not the program's to inherit;
+        // it is ignored again if the exec fails.
+        let ignored = self.ignored_for_job_control();
+        for &sig in ignored {
+            // SAFETY: the shell is single-threaded.
+            let _ = unsafe { sigaction(sig, SigHandler::Default) };
+        }
         let errno = execvp_path(&exec_argv, display_cstring.as_ref(), parsed.clear_env, None);
+        for &sig in ignored {
+            // SAFETY: the shell is single-threaded.
+            let _ = unsafe { sigaction(sig, SigHandler::Ignore) };
+        }
         emit(format!("exec: {}: {}", words[0], strerror(errno)));
         // A non-interactive shell exits outright when `exec`'s COMMAND
         // can't be run (no `execfail` option here to opt out of that).
@@ -546,6 +601,23 @@ impl Shell {
             self.exit(127);
         }
         Ok(ExitStatus(127))
+    }
+
+    /// The signals an interactive or job-control shell ignores for itself.
+    const fn ignored_for_job_control(&self) -> &'static [Signal] {
+        if self.interactive {
+            &[
+                Signal::TTOU,
+                Signal::TTIN,
+                Signal::TSTP,
+                Signal::TERM,
+                Signal::QUIT,
+            ]
+        } else if self.monitor {
+            &[Signal::TTOU, Signal::TTIN, Signal::TSTP]
+        } else {
+            &[]
+        }
     }
 
     /// # Errors
@@ -569,14 +641,22 @@ impl Shell {
         let mut hangup_passed_on = false;
         loop {
             match self.wait_once(if any { None } else { Some(pid) })? {
-                Some(w) if waited_pid(w).is_some_and(|p| p != pid) => self.background_event(w),
-                Some(Waited::Exited(_, status)) => return Ok(status),
-                Some(Waited::Stopped(_)) => return Ok(ExitStatus(130)),
-                Some(Waited::Trapped(_)) | None => {}
+                Some((w, _)) if waited_pid(w).is_some_and(|p| p != pid) => self.background_event(w),
+                Some((Waited::Exited(_, status), signal)) => {
+                    // The terminal sent `^C` to the child's group alone: the
+                    // shell takes it as its own, to stop the loop or list
+                    // the child ran in, as bash does.
+                    if self.interactive && signal == Some(SIGINT) {
+                        crate::signal::note_interrupt();
+                    }
+                    return Ok(status);
+                }
+                Some((Waited::Stopped(_), _)) => return Ok(ExitStatus(130)),
+                Some((Waited::Trapped(_), _)) | None => {}
             }
             // The shell is going: so is what it waits for, as in bash.
             if self.interactive && !hangup_passed_on && crate::signal::hung_up() {
-                let _ = rustix::process::kill_process(pid, rustix::process::Signal::HUP);
+                let _ = rustix::process::kill_process(pid, Signal::HUP);
                 hangup_passed_on = true;
             }
         }
@@ -671,15 +751,16 @@ impl Shell {
             if let Some(sig) = first_pending_trap() {
                 return Ok(Waited::Trapped(sig));
             }
-            if let Some(waited) = self.wait_once(pid)? {
+            if let Some((waited, _)) = self.wait_once(pid)? {
                 return Ok(waited);
             }
         }
     }
 
-    /// One `waitpid` call. `None` means it was interrupted by a signal or
-    /// reported nothing, and should be retried.
-    fn wait_once(&mut self, pid: Option<Pid>) -> Result<Option<Waited>> {
+    /// One `waitpid` call, with the signal that ended the child if one did.
+    /// `None` means it was interrupted by a signal or reported nothing, and
+    /// should be retried.
+    fn wait_once(&mut self, pid: Option<Pid>) -> Result<Option<(Waited, Option<i32>)>> {
         // `waitpid(None)` would mean only this shell's own process group;
         // `wait` is any child, background jobs' groups included.
         let waited = pid.map_or_else(
@@ -694,7 +775,10 @@ impl Shell {
                     {
                         job.signal = Some(sig);
                     }
-                    return Ok(Some(Waited::Exited(pid, exit)));
+                    return Ok(Some((
+                        Waited::Exited(pid, exit),
+                        status.terminating_signal(),
+                    )));
                 }
                 if status.stopped() {
                     if let Some(job) = self.jobs.by_pgid_mut(pid) {
@@ -707,7 +791,7 @@ impl Shell {
                             self.jobs.describe(job, false, crate::paint::stderr())
                         );
                     }
-                    return Ok(Some(Waited::Stopped(pid)));
+                    return Ok(Some((Waited::Stopped(pid), None)));
                 }
                 Ok(None)
             }
@@ -766,25 +850,9 @@ impl Shell {
                         close_raw(fd);
                     }
                 }
-                RedirectKind::HereDoc { raw_body, quoted } => {
-                    let content = if *quoted {
-                        let mut s = raw_body.clone();
-                        if !s.ends_with('\n') {
-                            s.push('\n');
-                        }
-                        s
-                    } else {
-                        self.expand_heredoc_body(raw_body)?
-                    };
-                    write_herestring(&content)?;
-                }
-                RedirectKind::HereString => {
-                    // `<<<word`: the expanded word and a newline.
-                    let mut content = self.expand_word_to_string(&r.target)?;
-                    if !content.ends_with('\n') {
-                        content.push('\n');
-                    }
-                    write_herestring(&content)?;
+                RedirectKind::HereDoc { .. } | RedirectKind::HereString => {
+                    let content = self.here_text(r)?;
+                    move_fd(here_pipe(&content)?, r.fd)?;
                 }
             }
         }
@@ -812,7 +880,8 @@ impl Shell {
     }
 }
 
-fn write_herestring(content: &str) -> Result<()> {
+/// A pipe holding `content`, its read end returned.
+fn here_pipe(content: &str) -> Result<RawFd> {
     let (read_fd, write_fd) = raw_pipe()?;
     let bytes = content.as_bytes();
     if bytes.len() < 65536 {
@@ -839,9 +908,7 @@ fn write_herestring(content: &str) -> Result<()> {
         }
     }
     close_raw(write_fd);
-    dup2_raw(read_fd, 0)?;
-    close_raw(read_fd);
-    Ok(())
+    Ok(read_fd)
 }
 
 /// Rebuilds a pipeline's text for job listings (`[1]+  Running  sleep 5`):
@@ -938,17 +1005,29 @@ fn execvp_path(
         .collect();
     envp_ptrs.push(std::ptr::null());
 
-    if let Some(path) = resolved {
+    // A file the kernel cannot run, with no `#!`, is a script for this
+    // shell, as in every shell: run by the shell itself, as `sh file args`.
+    let run = |path: &CStr, argv_ptrs: &[*const u8]| {
         // SAFETY: null-terminated arrays of valid CString data.
-        return unsafe { execve(path, argv_ptrs.as_ptr(), envp_ptrs.as_ptr()) };
+        let err = unsafe { execve(path, argv_ptrs.as_ptr(), envp_ptrs.as_ptr()) };
+        if err != Errno::NOEXEC || looks_binary(path) {
+            return err;
+        }
+        let mut script_argv = vec![c"swagsh".as_ptr().cast::<u8>(), path.as_ptr().cast::<u8>()];
+        script_argv.extend_from_slice(&argv_ptrs[1..]);
+        // SAFETY: as above; `argv_ptrs` ends in its null.
+        unsafe { execve(SHELL_FOR_SCRIPTS, script_argv.as_ptr(), envp_ptrs.as_ptr()) }
+    };
+
+    if let Some(path) = resolved {
+        return run(path, &argv_ptrs);
     }
 
     let name = &argv[0];
     let name_bytes = name.to_bytes();
 
     if name_bytes.contains(&b'/') {
-        // SAFETY: null-terminated arrays of valid CString data.
-        return unsafe { execve(name, argv_ptrs.as_ptr(), envp_ptrs.as_ptr()) };
+        return run(name, &argv_ptrs);
     }
 
     let path_var =
@@ -961,8 +1040,7 @@ fn execvp_path(
             if display_argv0.is_none() {
                 argv_ptrs[0] = candidate.as_ptr().cast::<u8>();
             }
-            // SAFETY: null-terminated arrays of valid CString data.
-            let err = unsafe { execve(&candidate, argv_ptrs.as_ptr(), envp_ptrs.as_ptr()) };
+            let err = run(&candidate, &argv_ptrs);
             if err != Errno::NOENT && err != Errno::NOTDIR {
                 return err;
             }
@@ -970,6 +1048,46 @@ fn execvp_path(
         }
     }
     last_err
+}
+
+/// The first executable `name` in the directories of `path`, an empty one
+/// being the current directory. `None` for a name containing `/`.
+fn search_path(name: &str, path: &str) -> Option<String> {
+    if name.contains('/') {
+        return None;
+    }
+    path.split(':')
+        .map(|dir| {
+            if dir.is_empty() {
+                format!("./{name}")
+            } else {
+                format!("{dir}/{name}")
+            }
+        })
+        .find(|candidate| is_executable(candidate))
+}
+
+const SIGINT: i32 = 2;
+
+/// What runs a script with no `#!`: this shell, or, in the tests, where
+/// this executable is the test runner, `sh`.
+const SHELL_FOR_SCRIPTS: &CStr = if cfg!(test) {
+    c"/bin/sh"
+} else {
+    c"/proc/self/exe"
+};
+
+/// Whether the file at `path` holds a NUL in its first line (of the first
+/// 80 bytes), bash's test for a binary that is no script.
+fn looks_binary(path: &CStr) -> bool {
+    use std::io::Read as _;
+    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(path.to_bytes()));
+    let mut head = [0u8; 80];
+    let Ok(n) = std::fs::File::open(path).and_then(|mut f| f.read(&mut head)) else {
+        return true;
+    };
+    let first_line = head[..n].split(|&b| b == b'\n').next().unwrap_or_default();
+    first_line.contains(&0)
 }
 
 /// A regular file with an execute bit set.
@@ -995,6 +1113,11 @@ impl ExecFailure {
                 "command not found"
             };
             (format!("{name}: {what}"), 127)
+        } else if errno == Errno::NOEXEC {
+            (
+                format!("{name}: cannot execute binary file: Exec format error"),
+                126,
+            )
         } else {
             (format!("{name}: {}", strerror(errno)), 126)
         };
@@ -1026,6 +1149,23 @@ fn move_fd(fd: RawFd, target: RawFd) -> Result<()> {
     Ok(())
 }
 
+/// How one forked pipeline stage is wired.
+struct Stage {
+    /// The read end of the pipe from the stage before.
+    stdin: Option<RawFd>,
+    /// The write end of the pipe to the stage after.
+    stdout: Option<RawFd>,
+    /// The read end of that pipe, for the child to close: while it stays
+    /// open the pipe has a reader, so `yes | head -1` would block forever
+    /// instead of getting `SIGPIPE`.
+    unused_pipe_end: Option<RawFd>,
+    pgid: Option<Pid>,
+    background: bool,
+    /// The whole pipeline: a background one gets `/dev/null` for input,
+    /// as in bash, only when it is a single command.
+    alone: bool,
+}
+
 /// The child a [`Waited`] is about, unless it is a trap.
 const fn waited_pid(waited: Waited) -> Option<Pid> {
     match waited {
@@ -1035,11 +1175,10 @@ const fn waited_pid(waited: Waited) -> Option<Pid> {
 }
 
 /// The status a forked stage exits with after `e`: a builtin's own (a usage
-/// error is 2), already reported, or 1 after reporting it.
-fn child_error_status(e: &anyhow::Error) -> i32 {
+/// error is 2), already reported, a `return`'s, or 1 after reporting it.
+fn child_error_status(e: anyhow::Error) -> i32 {
     if let Some(failed) = e.downcast_ref::<crate::builtins::BuiltinFailed>() {
         return failed.0.0;
     }
-    emit(e);
-    1
+    super::status_of_unwinding(e).0
 }

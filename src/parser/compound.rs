@@ -72,8 +72,16 @@ impl Parser<'_> {
 
         let items = if self.eat(&Token::In) {
             let mut words = Vec::new();
-            while let Some(w) = self.take_word() {
-                self.push_words(w, &mut words)?;
+            loop {
+                if let Some(w) = self.take_word() {
+                    self.push_words(w, &mut words)?;
+                } else if let Some(text) = keyword_text(self.peek()) {
+                    // Reserved words are not recognized here: `for x in if fi`.
+                    self.advance();
+                    words.push(Word::Literal(text.to_owned()));
+                } else {
+                    break;
+                }
             }
             words
         } else {

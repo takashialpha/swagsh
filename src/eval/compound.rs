@@ -11,7 +11,7 @@ use crate::errfmt::emit;
 use crate::expand::glob_match_case;
 use crate::jobs::ExitStatus;
 
-use super::{LoopSignal, Shell, is_break, is_continue, is_return, loop_signal_level};
+use super::{LoopSignal, Shell, is_break, is_continue, loop_signal_level};
 
 impl Shell {
     pub(super) fn run_and_or(&mut self, aol: &AndOrList) -> Result<ExitStatus> {
@@ -356,12 +356,7 @@ impl Shell {
                     self.reset_traps_for_subshell();
                     let status = match self.run_list(&gc.body) {
                         Ok(s) => s,
-                        Err(e) => {
-                            if !is_break(&e) && !is_continue(&e) && !is_return(&e) {
-                                emit(e);
-                            }
-                            ExitStatus::FAILURE
-                        }
+                        Err(e) => super::status_of_unwinding(e),
                     };
                     self.exit(status.0);
                 }

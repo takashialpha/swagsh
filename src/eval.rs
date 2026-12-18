@@ -114,6 +114,21 @@ pub fn catch_return(result: Result<ExitStatus>) -> Result<ExitStatus> {
     }
 }
 
+/// The status a forked child exits with when `e` ended what it ran:
+/// `(return 3)` exits 3, as in bash; `break` and `continue` end it quietly.
+fn status_of_unwinding(e: Error) -> ExitStatus {
+    if !is_break(&e) && !is_continue(&e) {
+        return match catch_return(Err(e)) {
+            Ok(status) => status,
+            Err(e) => {
+                emit(e);
+                ExitStatus::FAILURE
+            }
+        };
+    }
+    ExitStatus::FAILURE
+}
+
 // Each bool is a separately named shell option, never built positionally.
 #[allow(clippy::struct_excessive_bools)]
 pub struct Shell {
@@ -219,6 +234,10 @@ pub struct Shell {
     pub sources: Vec<Rc<str>>,
     /// How many `source`s are running, for `return` to end the innermost.
     pub sourcing: usize,
+    /// Standard input was redirected or is a pipe, here or in a parent this
+    /// subshell was forked from: a background command keeps it rather than
+    /// getting `/dev/null`.
+    pub stdin_redirected: bool,
     /// Running a script file, rather than `-c` or at a prompt; `FUNCNAME`
     /// then ends in `main`.
     pub script: bool,
@@ -298,6 +317,8 @@ pub struct Shopt {
     pub nocasematch: bool,
     /// A pattern that matches no file expands to nothing.
     pub nullglob: bool,
+    /// An unquoted `&` in the replacement of `${x/pat/rep}` is the match.
+    pub patsub_replacement: bool,
     /// `.` and `source` look for a name without a `/` on `$PATH`.
     pub sourcepath: bool,
     /// `echo` interprets backslash escapes without `-e`.
@@ -317,6 +338,7 @@ impl Default for Shopt {
             nocaseglob: false,
             nocasematch: false,
             nullglob: false,
+            patsub_replacement: true,
             sourcepath: true,
             xpg_echo: false,
         }
@@ -354,6 +376,8 @@ impl std::error::Error for WriteError {}
 pub struct GetoptsState {
     pub optind: i64,
     pub offset: usize,
+    /// `Env::optind_writes` when `getopts` last set `OPTIND`.
+    pub optind_writes: u64,
 }
 
 impl Shell {
@@ -424,6 +448,7 @@ impl Shell {
             frames: Vec::new(),
             sources: Vec::new(),
             sourcing: 0,
+            stdin_redirected: false,
             script: false,
             command_string: None,
             subshell: 0,
@@ -659,10 +684,19 @@ impl Shell {
     ///
     /// Returns a [`WriteError`] if the write fails.
     pub fn out(&mut self, text: &str) -> Result<()> {
+        self.out_bytes(text.as_bytes())
+    }
+
+    /// [`Shell::out`] for bytes that need not be text (`printf '\xff'`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`WriteError`] if standard output cannot be written.
+    pub fn out_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         use std::io::Write as _;
         // Anything still buffered by `print!` elsewhere goes first.
         let _ = std::io::stdout().flush();
-        let mut rest = text.as_bytes();
+        let mut rest = bytes;
         while !rest.is_empty() {
             match write_raw(1, rest) {
                 Ok(0) => return Err(WriteError(rustix::io::Errno::IO).into()),
@@ -671,7 +705,9 @@ impl Shell {
                 Err(e) => return Err(WriteError(e).into()),
             }
         }
-        self.note_stdout(text);
+        if let Some(&last) = bytes.last() {
+            self.at_line_start = last == b'\n';
+        }
         Ok(())
     }
 
@@ -979,7 +1015,8 @@ impl Shell {
             |v| v.iter().map(String::as_str).collect(),
         );
 
-        let saved_vars: Vec<(String, Option<String>)> = if special {
+        // Only POSIX makes a special builtin's prefix assignments outlive it.
+        let saved_vars = if special && self.posix {
             for a in assignments {
                 let (k, v) = split_assignment(a);
                 self.env.assign(k, v)?;
@@ -1025,7 +1062,7 @@ impl Shell {
                 }
                 other => other,
             });
-        self.env.restore_vars(saved_vars);
+        self.env.restore_temporary(saved_vars);
         result
     }
 
@@ -1071,7 +1108,7 @@ impl Shell {
         self.env.pop_scope();
         self.loop_depth = outer_loop_depth;
         self.env.set_positional_args(old_args);
-        self.env.restore_vars(saved_vars);
+        self.env.restore_temporary(saved_vars);
 
         catch_return(result)
     }
@@ -1096,16 +1133,15 @@ impl Shell {
         hidden
     }
 
-    /// Sets each `VAR=val` word, returning the old values for
-    /// `Env::restore_vars`: a prefix assignment lasts only for its command.
-    fn apply_temp_assignments(&mut self, assignments: &[String]) -> Vec<(String, Option<String>)> {
+    /// Sets and exports each `VAR=val` word, returning the old state for
+    /// `Env::restore_temporary`: a prefix assignment lasts only for its
+    /// command, and reaches the programs that command runs.
+    fn apply_temp_assignments(&mut self, assignments: &[String]) -> Vec<crate::env::TempVar> {
         assignments
             .iter()
             .map(|a| {
                 let (k, v) = split_assignment(a);
-                let old = self.env.get(k);
-                self.env.set(k, v);
-                (k.to_owned(), old)
+                self.env.assign_temporarily(k, v)
             })
             .collect()
     }
@@ -1136,15 +1172,19 @@ impl Shell {
         fds.sort_unstable();
         fds.dedup();
         let saved_fds = save_fds(&fds)?;
+        let outer_stdin = self.stdin_redirected;
+        self.stdin_redirected |= fds.first() == Some(&0);
         let result = match self.apply_redirects(redirects) {
             Ok(()) => f(self),
             Err(e) if special => Err(e),
             Err(e) => {
+                self.stdin_redirected = outer_stdin;
                 let _ = restore_fds(saved_fds);
                 emit(e);
                 return Ok(ExitStatus::FAILURE);
             }
         };
+        self.stdin_redirected = outer_stdin;
         let _ = restore_fds(saved_fds);
         result
     }

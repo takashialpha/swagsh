@@ -4,17 +4,15 @@ use rustix::io::Errno;
 use rustix::process::{WaitOptions, waitpid};
 
 use crate::ast::{Command, Word};
-use crate::errfmt::emit;
 use crate::expand::{
     GlobOptions, ParamOp, escape_glob, eval_arith_with, expand_tilde, glob_expand, has_glob_syntax,
     parse_param_op,
 };
-use crate::jobs::ExitStatus;
 use crate::lexer::{QUOTE_END, QUOTE_START};
 use crate::parser::{parse, parse_word};
 
 use super::param::{Conditional, Expansion};
-use super::{Shell, is_assignment_word, is_break, is_continue, is_return};
+use super::{Shell, is_assignment_word};
 
 impl Shell {
     /// # Errors
@@ -353,12 +351,7 @@ impl Shell {
                 }
                 let status = match self.run_command(cmd) {
                     Ok(s) => s,
-                    Err(e) => {
-                        if !is_break(&e) && !is_continue(&e) && !is_return(&e) {
-                            emit(e);
-                        }
-                        ExitStatus::FAILURE
-                    }
+                    Err(e) => super::status_of_unwinding(e),
                 };
                 self.exit(status.0);
             }
@@ -408,17 +401,19 @@ impl Shell {
                 self.reset_traps_for_subshell();
                 let status = match self.run_command(cmd) {
                     Ok(s) => s,
-                    Err(e) => {
-                        if !is_break(&e) && !is_continue(&e) && !is_return(&e) {
-                            emit(e);
-                        }
-                        ExitStatus::FAILURE
-                    }
+                    Err(e) => super::status_of_unwinding(e),
                 };
                 self.exit(status.0);
             }
             Fork::ParentOf(child) => {
                 close_raw(theirs);
+                // Out of the way of the descriptors scripts name: closed
+                // when the command finishes, it must not be the `3` of
+                // `exec 3< <(cmd)`.
+                let ours = crate::sys::dup_at_least(ours, 10).map_or(ours, |high| {
+                    close_raw(ours);
+                    high
+                });
                 self.proc_subs.push(ours);
                 self.last_bg_pid = Some(child);
                 Ok(format!("/dev/fd/{ours}"))

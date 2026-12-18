@@ -534,6 +534,30 @@ pub fn stdin_to_dev_null() {
     }
 }
 
+/// Whether `fd` has input to read (or its end, or an error) within
+/// `timeout`; `None` waits as long as it takes.
+pub fn wait_readable(fd: RawFd, timeout: Option<std::time::Duration>) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    // SAFETY: borrowed only for the `poll` call; one that is not open is
+    // reported as ready, and the read after it fails.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    let mut fds = [PollFd::new(&borrowed, PollFlags::IN)];
+    let timeout = timeout.and_then(|t| Timespec::try_from(t).ok());
+    loop {
+        match poll(&mut fds, timeout.as_ref()) {
+            Ok(n) => return n > 0,
+            Err(Errno::INTR) => {}
+            Err(_) => return true,
+        }
+    }
+}
+
+/// Whether `fd` is an open descriptor.
+pub fn fd_is_open(fd: RawFd) -> bool {
+    // SAFETY: borrowed only for the `fcntl` probe.
+    rustix::io::fcntl_getfd(unsafe { BorrowedFd::borrow_raw(fd) }).is_ok()
+}
+
 /// Creates a new pipe, returning the raw `(read, write)` file descriptors.
 pub fn raw_pipe() -> rustix::io::Result<(RawFd, RawFd)> {
     let (r, w) = pipe()?;

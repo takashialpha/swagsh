@@ -70,15 +70,14 @@ fn echo(shell: &mut Shell, args: &[&str]) -> Result<ExitStatus> {
         start += 1;
     }
     let output = args[start..].join(" ");
-    let (output, stopped_early) = if interpret_escapes {
+    let (mut output, stopped_early) = if interpret_escapes {
         unescape(&output)
     } else {
-        (output, false)
+        (output.into_bytes(), false)
     };
-    if no_newline || stopped_early {
-        shell.out(&output)?;
-    } else {
-        shell.outln(&output)?;
+    if !no_newline && !stopped_early {
+        output.push(b'\n');
     }
+    shell.out_bytes(&output)?;
     Ok(ExitStatus::SUCCESS)
 }

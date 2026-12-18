@@ -12,6 +12,7 @@ use super::Builtin;
 use super::cli::{operand_first, owned};
 
 enum Kind {
+    Keyword,
     Builtin,
     Function,
     File(String),
@@ -19,6 +20,9 @@ enum Kind {
 
 fn classify(name: &str, env: &Env) -> Vec<Kind> {
     let mut kinds = Vec::new();
+    if crate::unparse::RESERVED.contains(&name) {
+        kinds.push(Kind::Keyword);
+    }
     let builtin = crate::builtins::lookup_builtin(name).is_some();
     let special = builtin && crate::eval::is_special_builtin(name);
     if special {
@@ -69,7 +73,9 @@ impl Builtin for TypeBuiltin {
             }
             for kind in kinds {
                 match kind {
-                    Kind::Builtin | Kind::Function if self.path_only => {}
+                    Kind::Keyword | Kind::Builtin | Kind::Function if self.path_only => {}
+                    Kind::Keyword if self.type_only => shell.outln("keyword")?,
+                    Kind::Keyword => shell.outln(&format!("{name} is a shell keyword"))?,
                     Kind::Builtin if self.type_only => {
                         shell.outln("builtin")?;
                     }
@@ -181,28 +187,43 @@ fn describe_command(shell: &mut Shell, name: &str, verbose: bool) -> Result<Exit
     };
     if verbose {
         match kind {
+            Kind::Keyword => shell.outln(&format!("{name} is a shell keyword"))?,
             Kind::Builtin => shell.outln(&format!("{name} is a shell builtin"))?,
             Kind::Function => shell.outln(&format!("{name} is a function"))?,
             Kind::File(path) => shell.outln(&format!("{name} is {path}"))?,
         }
     } else {
         match kind {
-            Kind::Builtin | Kind::Function => shell.outln(name)?,
+            Kind::Keyword | Kind::Builtin | Kind::Function => shell.outln(name)?,
             Kind::File(path) => shell.outln(&path)?,
         }
     }
     Ok(ExitStatus::SUCCESS)
 }
 
+/// The program `name` runs: itself if it has a `/`, else the first on
+/// `$PATH`, where an empty entry is the current directory. Only an
+/// executable regular file counts, as for running it.
 fn find_in_path(name: &str, env: &Env) -> Option<String> {
-    let path_var = env.get("PATH").unwrap_or_default();
-    for dir in path_var.split(':') {
-        let full = format!("{dir}/{name}");
-        if std::fs::metadata(&full).is_ok() {
-            return Some(full);
-        }
+    if name.contains('/') {
+        return is_executable_file(name).then(|| name.to_owned());
     }
-    None
+    env.get("PATH")
+        .unwrap_or_default()
+        .split(':')
+        .map(|dir| {
+            if dir.is_empty() {
+                format!("./{name}")
+            } else {
+                format!("{dir}/{name}")
+            }
+        })
+        .find(|full| is_executable_file(full))
+}
+
+fn is_executable_file(path: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 #[derive(Parser)]

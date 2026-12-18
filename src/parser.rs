@@ -569,19 +569,25 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_pipeline(&mut self) -> ParseResult<Pipeline> {
-        // `time` is reserved only here, at the start of a pipeline.
-        let timed = if matches!(self.peek(), Token::Word(w) if w == "time") {
-            self.advance();
-            if matches!(self.peek(), Token::Word(w) if w == "-p") {
+        // `time` is reserved only here, at the start of a pipeline, before
+        // or after any `!`s, which each negate it again: `! ! true` is 0.
+        let mut timed = None;
+        let mut negated = false;
+        loop {
+            if timed.is_none() && matches!(self.peek(), Token::Word(w) if w == "time") {
                 self.advance();
-                Some(TimeFormat::Posix)
+                timed = Some(if matches!(self.peek(), Token::Word(w) if w == "-p") {
+                    self.advance();
+                    TimeFormat::Posix
+                } else {
+                    TimeFormat::Default
+                });
+            } else if self.eat(&Token::Bang) {
+                negated = !negated;
             } else {
-                Some(TimeFormat::Default)
+                break;
             }
-        } else {
-            None
-        };
-        let negated = self.eat(&Token::Bang);
+        }
         let mut commands = Vec::with_capacity(1);
 
         commands.push(self.parse_command()?);
@@ -643,7 +649,7 @@ impl<'src> Parser<'src> {
         let mut redirects = Vec::new();
         while matches!(
             self.peek(),
-            Token::Redir(_) | Token::HereString(_) | Token::HereDoc { .. }
+            Token::Redir(_) | Token::HereString { .. } | Token::HereDoc { .. }
         ) {
             redirects.push(self.parse_redirect()?);
         }
@@ -716,7 +722,7 @@ impl<'src> Parser<'src> {
             }
             if matches!(
                 self.peek(),
-                Token::Redir(_) | Token::HereString(_) | Token::HereDoc { .. }
+                Token::Redir(_) | Token::HereString { .. } | Token::HereDoc { .. }
             ) {
                 redirects.push(self.parse_redirect()?);
                 continue;
@@ -897,21 +903,26 @@ impl<'src> Parser<'src> {
                 })
             }
 
-            Token::HereDoc { body, quoted } => Ok(Redirect {
+            Token::HereDoc {
+                body,
+                quoted,
+                fd,
+                fd_var,
+            } => Ok(Redirect {
                 kind: RedirectKind::HereDoc {
                     raw_body: body,
                     quoted,
                 },
-                fd: 0,
+                fd: fd.unwrap_or(0),
                 target: Word::Literal(String::new()),
-                fd_var: None,
+                fd_var,
             }),
 
-            Token::HereString(s) => Ok(Redirect {
+            Token::HereString { word, fd, fd_var } => Ok(Redirect {
                 kind: RedirectKind::HereString,
-                fd: 0,
-                target: self.parse_word_str(s)?,
-                fd_var: None,
+                fd: fd.unwrap_or(0),
+                target: self.parse_word_str(word)?,
+                fd_var,
             }),
 
             other => Err(self.err(format!("expected redirection, got `{other}`"))),

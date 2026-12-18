@@ -111,6 +111,12 @@ pub fn notify_sigchld(fd: Option<RawFd>) {
     let _ = unsafe { sigaction(Signal::CHILD, handler) };
 }
 
+/// Acts as if `SIGINT` had arrived: a foreground child died of the `^C`
+/// that only its process group received.
+pub fn note_interrupt() {
+    INTERRUPTED.store(true, Ordering::SeqCst);
+}
+
 /// Reports and clears whether `SIGINT` has arrived since the last call.
 pub fn take_interrupted() -> bool {
     INTERRUPTED.swap(false, Ordering::SeqCst)
