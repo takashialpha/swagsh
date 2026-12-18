@@ -61,9 +61,11 @@ pub fn info(dir: &Path, status: bool, env: &Env) -> Option<Info> {
     let head = read_small(&git_dir.join("HEAD"))?;
     let head = head.trim();
     let branch = head.strip_prefix("ref: ").map_or_else(
-        || head.get(..7).unwrap_or(head).to_owned(),
-        |r| r.strip_prefix("refs/heads/").unwrap_or(r).to_owned(),
+        || head.get(..7).unwrap_or(head),
+        |r| r.strip_prefix("refs/heads/").unwrap_or(r),
     );
+    // The file is anyone's to write: no escape sequence reaches the terminal.
+    let branch = branch.chars().filter(|c| !c.is_control()).collect();
     let mut info = Info {
         branch,
         ..Info::default()

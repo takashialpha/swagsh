@@ -11,13 +11,16 @@ use super::Builtin;
 #[derive(Parser)]
 #[command(name = "alias", about = "Define or print aliases")]
 pub struct AliasBuiltin {
+    /// Print every alias, before handling any NAME
+    #[arg(short = 'p')]
+    print: bool,
     /// NAME=VALUE to define, or a bare NAME to print its current definition
     names: Vec<String>,
 }
 
 impl Builtin for AliasBuiltin {
     fn run(self, shell: &mut Shell) -> Result<ExitStatus> {
-        if self.names.is_empty() {
+        if self.names.is_empty() || self.print {
             let mut pairs: Vec<(String, String)> = shell
                 .env
                 .all_aliases()
@@ -27,13 +30,17 @@ impl Builtin for AliasBuiltin {
             for (k, v) in pairs {
                 shell.outln(&format!("alias {k}={}", shell_quote_always(&v)))?;
             }
-            return Ok(ExitStatus::SUCCESS);
         }
         // Every NAME is tried, so each missing one is reported.
         let mut status = ExitStatus::SUCCESS;
         for arg in &self.names {
-            if let Some((k, v)) = arg.split_once('=') {
-                shell.env.set_alias(k.to_owned(), v.to_owned());
+            if let Some((k, v)) = arg.split_once('=').filter(|(k, _)| !k.is_empty()) {
+                if k.contains(|c: char| c.is_whitespace() || "/$`\\'\";|&()<>=".contains(c)) {
+                    emit(format!("alias: `{k}': invalid alias name"));
+                    status = ExitStatus::FAILURE;
+                } else {
+                    shell.env.set_alias(k.to_owned(), v.to_owned());
+                }
             } else if let Some(v) = shell.env.get_alias(arg) {
                 shell.outln(&format!("alias {arg}={}", shell_quote_always(&v)))?;
             } else {

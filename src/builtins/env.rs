@@ -53,10 +53,7 @@ impl Builtin for UnsetBuiltin {
             } else if self.function {
                 shell.env.unset_function(name);
             } else if shell.env.is_readonly(name) {
-                emit(format!(
-                    "unset: {}",
-                    crate::env::ReadonlyError(name.clone())
-                ));
+                emit(format!("unset: {name}: cannot unset: readonly variable"));
                 status = ExitStatus::FAILURE;
             } else if self.variable {
                 shell.env.unset_var(name);
@@ -79,13 +76,18 @@ fn unset_element(shell: &mut Shell, name: &str, index: &str) -> Result<()> {
     }
     if index == "@" || index == "*" {
         if shell.env.is_readonly(name) {
-            anyhow::bail!(crate::env::ReadonlyError(name.to_owned()));
+            anyhow::bail!("{name}: cannot unset: readonly variable");
         }
         shell.env.unset_var(name);
         return Ok(());
     }
     let key = shell.key_for(name, index)?;
-    shell.env.unset_element(name, &key)?;
+    match shell.env.unset_element(name, &key) {
+        Err(crate::env::AssignError::Readonly(name)) => {
+            anyhow::bail!("{name}: cannot unset: readonly variable")
+        }
+        other => other?,
+    }
     Ok(())
 }
 

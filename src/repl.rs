@@ -74,7 +74,13 @@ pub fn run_interactive(mut shell: Shell, cli: &Cli) -> Result<()> {
                 take_interrupted();
                 shell.command_number += 1;
                 let ps2 = continuation_prompt(&mut shell);
-                let (full_text, program_result) = read_program(&mut shell, line, &mut rl, &ps2);
+                let Some((full_text, program_result)) =
+                    read_program(&mut shell, line, &mut rl, &ps2)
+                else {
+                    // `^C` at the continuation prompt drops the command.
+                    shell.last_status = ExitStatus(130);
+                    continue;
+                };
                 if shell.verbose {
                     eprint!("{full_text}");
                 }
@@ -122,7 +128,9 @@ pub fn run_interactive(mut shell: Shell, cli: &Cli) -> Result<()> {
                 }
                 let _ = std::io::stdout().flush();
             }
-            Err(ReadlineError::Interrupted) if !crate::signal::hung_up() => {}
+            Err(ReadlineError::Interrupted) if !crate::signal::hung_up() => {
+                shell.last_status = ExitStatus(130);
+            }
             Err(ReadlineError::Interrupted | ReadlineError::Eof) => break,
             Err(_) if crate::signal::hung_up() => break,
             Err(e) => {
@@ -175,7 +183,7 @@ fn start(shell: &mut Shell) -> Result<(config::Config, LineEditor)> {
         .or_else(|| Some(settings.prompt.keys == config::Keys::Vi));
     shell.editor = Some(settings.editor.command.trim().to_owned()).filter(|c| !c.is_empty());
     let rl = line_editor(shell, &settings)?;
-    let color = std::io::stdout().is_terminal() && shell.env.get("NO_COLOR").is_none();
+    let color = crate::paint::stdout(shell);
     print!("{}", banner::render(&settings.banner, color));
     Ok((settings, rl))
 }
@@ -251,6 +259,38 @@ fn announce_jobs(shell: &mut Shell) {
     }
 }
 
+/// A terminal the line editor cannot drive (`TERM=dumb`, as in an Emacs
+/// shell buffer), where it reads a line that `^C` cannot interrupt.
+fn plain_terminal() -> bool {
+    std::env::var_os("TERM").is_some_and(|t| t == "dumb" || t == "cons25" || t == "emacs")
+}
+
+/// A line read without the line editor, after `prompt`: `^C` abandons it,
+/// as the editor would.
+fn read_plain_line(prompt: &str) -> rustyline::Result<String> {
+    eprint!("{prompt}");
+    let _ = std::io::stderr().flush();
+    let mut line = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        match crate::sys::read_raw(0, &mut byte) {
+            Ok(0) if line.is_empty() => return Err(ReadlineError::Eof),
+            Ok(0) => break,
+            Ok(_) if byte[0] == b'\n' => break,
+            Ok(_) => line.push(byte[0]),
+            // The handler took no `SA_RESTART`, so `^C` ends the read.
+            Err(rustix::io::Errno::INTR) => {
+                if take_interrupted() {
+                    eprintln!();
+                    return Err(ReadlineError::Interrupted);
+                }
+            }
+            Err(e) => return Err(ReadlineError::Io(e.into())),
+        }
+    }
+    Ok(String::from_utf8_lossy(&line).into_owned())
+}
+
 /// A prompt as the line editor takes it: what it measures and what it shows.
 ///
 /// The first leaves out what `\[`...`\]` (`\x01`...`\x02`) enclose, the
@@ -302,11 +342,13 @@ fn read_line(
     first: bool,
 ) -> rustyline::Result<String> {
     if first && let Some(helper) = rl.helper() {
-        crate::paint::set_no_color(shell.env.get("NO_COLOR").is_some());
         helper.refresh(shell);
         helper.set_context("");
     }
     let prompt = split_prompt(prompt);
+    if plain_terminal() {
+        return read_plain_line(&prompt.1);
+    }
     let mut initial: Option<(String, usize)> = None;
     loop {
         let watcher = if first {
@@ -339,11 +381,14 @@ fn read_line(
                 candidates,
             } => {
                 match pager::show(&candidates) {
-                    Ok(true) => {}
+                    Ok(true) => helper::Request::completed(&line, pos, start, &candidates),
                     Ok(false) => return Err(ReadlineError::Interrupted),
-                    Err(e) => return Err(e.into()),
+                    // The terminal would not take the list: the line stays.
+                    Err(e) => {
+                        emit(format!("completion: {e}"));
+                        (line, pos)
+                    }
                 }
-                helper::Request::completed(&line, pos, start, &candidates)
             }
             helper::Request::Edit { line } => {
                 let editor = default_editor(shell);
@@ -467,32 +512,35 @@ fn source_if_exists(shell: &mut Shell, path: &std::path::Path) {
 /// takes to parse: a line more each time the input ran out inside a
 /// construct, a quote or a here-document. A line inside a here-document is
 /// taken as it is; others first have their `\` continuations joined.
-/// Returns the whole text, for one history entry.
+/// Returns the whole text, for one history entry; `None` when `^C`
+/// dropped the command.
 fn read_program(
     shell: &mut Shell,
     first_line: &str,
     rl: &mut LineEditor,
     ps2: &str,
-) -> (String, Result<Program, ParseError>) {
+) -> Option<(String, Result<Program, ParseError>)> {
     let aliases: Rc<Aliases> = shell.env.aliases();
-    let mut buf = join_backslash_continuations(shell, "", first_line, rl, ps2);
+    let mut buf = join_backslash_continuations(shell, "", first_line, rl, ps2)?;
     buf.push('\n');
     loop {
         match crate::parser::parse_with_aliases(&buf, Rc::clone(&aliases)) {
-            Ok(program) => return (buf, Ok(program)),
+            Ok(program) => return Some((buf, Ok(program))),
             Err(e) if e.incomplete => {
-                let Ok(next_line) = read_more(shell, rl, &buf, ps2) else {
-                    return (buf, Err(e));
+                let next_line = match read_more(shell, rl, &buf, ps2) {
+                    Ok(line) => line,
+                    Err(ReadlineError::Interrupted) => return None,
+                    Err(_) => return Some((buf, Err(e))),
                 };
                 if e.in_heredoc {
                     buf.push_str(&next_line);
                 } else {
-                    let joined = join_backslash_continuations(shell, &buf, &next_line, rl, ps2);
+                    let joined = join_backslash_continuations(shell, &buf, &next_line, rl, ps2)?;
                     buf.push_str(&joined);
                 }
                 buf.push('\n');
             }
-            Err(e) => return (buf, Err(e)),
+            Err(e) => return Some((buf, Err(e))),
         }
     }
 }
@@ -500,20 +548,22 @@ fn read_program(
 /// Joins `line` with further lines while it ends in a `\` continuation: an
 /// odd number of trailing backslashes escapes the newline, an even number
 /// is literal backslashes. `before` is the lines of the command read so far.
+/// `None` when `^C` dropped the command.
 fn join_backslash_continuations(
     shell: &mut Shell,
     before: &str,
     line: &str,
     rl: &mut LineEditor,
     ps2: &str,
-) -> String {
+) -> Option<String> {
     let mut line = line.to_owned();
     while line.chars().rev().take_while(|&c| c == '\\').count() % 2 == 1 {
         line.pop();
-        let Ok(next) = read_more(shell, rl, &format!("{before}{line}"), ps2) else {
-            break;
-        };
-        line.push_str(&next);
+        match read_more(shell, rl, &format!("{before}{line}"), ps2) {
+            Ok(next) => line.push_str(&next),
+            Err(ReadlineError::Interrupted) => return None,
+            Err(_) => break,
+        }
     }
-    line
+    Some(line)
 }

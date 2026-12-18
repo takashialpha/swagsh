@@ -1,13 +1,12 @@
-use anyhow::{Result, bail};
-use clap::Parser;
+use anyhow::Result;
 
 use crate::errfmt::emit;
 use crate::eval::Shell;
 use crate::expand::{bytes_to_text, unescape_argument, unescape_format};
 use crate::jobs::ExitStatus;
 
-use super::Builtin;
-use super::cli::{operand_first, owned};
+use super::BuiltinFailed;
+use super::help::{Example, HandParsed, Help, HelpPage};
 
 /// A width or precision: given in the format, or taken from the next
 /// argument (`*`).
@@ -41,6 +40,8 @@ enum Piece {
     Conv(Spec),
     /// A conversion character `printf` does not know.
     Invalid(char),
+    /// A `%` ending the format.
+    Missing,
 }
 
 /// Splits `fmt` into its literal text and conversions.
@@ -61,7 +62,7 @@ fn parse_format(fmt: &str) -> Vec<Piece> {
         let piece = parse_spec(&mut chars);
         rest = &after[after.len() - chars.map(char::len_utf8).sum::<usize>()..];
         let Some(piece) = piece else {
-            pieces.push(Piece::Text(b"%".to_vec()));
+            pieces.push(Piece::Missing);
             return pieces;
         };
         pieces.push(piece);
@@ -69,7 +70,7 @@ fn parse_format(fmt: &str) -> Vec<Piece> {
 }
 
 /// Parses one conversion, starting right after its `%`. `None` at the end
-/// of the format (a lone trailing `%`, printed as it is).
+/// of the format.
 fn parse_spec(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<Piece> {
     let mut spec = Spec::default();
     while let Some(flag) = chars.next_if(|c| "-0+ #".contains(*c)) {
@@ -96,7 +97,9 @@ fn parse_spec(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<Pi
         spec.conv = 'T';
         spec.time_format = format;
     }
-    if !"%sbqcdiouxXeEfFgGaAT".contains(spec.conv) {
+    // `%%` takes no flags, width or precision.
+    let plain = spec.flags.is_empty() && spec.width.is_none() && spec.precision.is_none();
+    if !"%sbqcdiouxXeEfFgGaAT".contains(spec.conv) || (spec.conv == '%' && !plain) {
         return Some(Piece::Invalid(spec.conv));
     }
     Some(Piece::Conv(spec))
@@ -116,13 +119,13 @@ fn parse_count(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Option<C
 
 /// The arguments, and whether one of them was not a valid number.
 struct Args<'a> {
-    rest: std::slice::Iter<'a, String>,
+    rest: std::slice::Iter<'a, &'a str>,
     failed: bool,
 }
 
 impl Args<'_> {
     fn next_str(&mut self) -> &str {
-        self.rest.next().map_or("", String::as_str)
+        self.rest.next().copied().unwrap_or("")
     }
 
     fn is_empty(&self) -> bool {
@@ -438,90 +441,134 @@ impl Output {
     }
 }
 
-// FORMAT and its arguments share one field, as for `exec`: split, clap
-// parsed flags again after the first (`printf "%%s" -n`).
-// Plain `//`: a `///` comment here would become clap's `long_about`.
-#[derive(Parser)]
-#[command(
-    name = "printf",
-    about = "Format and print data",
-    trailing_var_arg = true
-)]
-pub struct PrintfBuiltin {
-    /// Assign the output to shell variable VAR instead of printing it
-    #[arg(short = 'v')]
-    var: Option<String>,
-    /// The format (`%s`, `%d`, `%5.2f`, ...), then the arguments it formats
-    #[arg(allow_hyphen_values = true, value_name = "FORMAT")]
-    format_and_args: Vec<String>,
+/// `printf`: parsed by hand, as bash does, since its format may start with
+/// `-` after `--` and `-vNAME` names the variable.
+pub struct Printf;
+
+const USAGE: &str = "printf: usage: printf [-v var] format [arguments]";
+
+impl Help for Printf {
+    fn help() -> HelpPage {
+        HelpPage::manual(
+            "Format and print data",
+            "printf [-v VAR] FORMAT [ARGUMENTS...]",
+            &[(
+                "-v VAR",
+                "Assign the output to shell variable VAR instead of printing it",
+            )],
+            &[Example {
+                command: "printf '%-10s %5.2f\\n' total 3.14159",
+                meaning: "Print a padded name and a rounded number",
+            }],
+            &["FORMAT (`%s`, `%d`, `%5.2f`, ...) is used again while ARGUMENTS are left."],
+        )
+    }
 }
 
-impl Builtin for PrintfBuiltin {
-    fn quick(args: &[&str]) -> Option<Self> {
-        let (var, rest) = match args {
-            ["-v", var, rest @ ..] if !var.starts_with('-') => (Some((*var).to_owned()), rest),
-            _ => (None, args),
+impl HandParsed for Printf {
+    fn run(shell: &mut Shell, args: &[&str]) -> Result<ExitStatus> {
+        let mut var = None;
+        let mut rest = args;
+        while let [first, after @ ..] = rest {
+            if *first == "--" {
+                rest = after;
+                break;
+            }
+            let Some(flags) = first.strip_prefix('-').filter(|f| !f.is_empty()) else {
+                break;
+            };
+            match flags.strip_prefix('v') {
+                Some("") => {
+                    let [name, after @ ..] = after else {
+                        return usage_error("-v: option requires an argument");
+                    };
+                    var = Some((*name).to_owned());
+                    rest = after;
+                }
+                Some(name) => {
+                    var = Some(name.to_owned());
+                    rest = after;
+                }
+                None => {
+                    let letter = flags.chars().next().unwrap_or('-');
+                    return usage_error(&format!("-{letter}: invalid option"));
+                }
+            }
+        }
+        let [fmt, arguments @ ..] = rest else {
+            emit(USAGE);
+            return Err(BuiltinFailed(ExitStatus(2)).into());
         };
-        (!rest.is_empty() && operand_first(rest)).then(|| Self {
-            var,
-            format_and_args: owned(rest),
-        })
+        print(shell, var, fmt, arguments)
     }
+}
 
-    fn run(self, shell: &mut Shell) -> Result<ExitStatus> {
-        let Some((fmt, arguments)) = self.format_and_args.split_first() else {
-            bail!("printf: missing format string");
-        };
-        let pieces = parse_format(fmt);
-        // The format is reused while arguments are left, as long as it
-        // consumes some (`printf "%s\n" a b c` prints three lines).
-        let consumes = pieces.iter().any(|piece| {
-            matches!(piece, Piece::Conv(spec) if spec.conv != '%'
+fn usage_error(message: &str) -> Result<ExitStatus> {
+    emit(format!("printf: {message}"));
+    emit(USAGE);
+    Err(BuiltinFailed(ExitStatus(2)).into())
+}
+
+/// Formats `arguments` by `fmt`, into variable `var` or to standard output.
+fn print(
+    shell: &mut Shell,
+    var: Option<String>,
+    fmt: &str,
+    arguments: &[&str],
+) -> Result<ExitStatus> {
+    let pieces = parse_format(fmt);
+    // The format is reused while arguments are left, as long as it
+    // consumes some (`printf "%s\n" a b c` prints three lines).
+    let consumes = pieces.iter().any(|piece| {
+        matches!(piece, Piece::Conv(spec) if spec.conv != '%'
                 || matches!(spec.width, Some(Count::Arg))
                 || matches!(spec.precision, Some(Count::Arg)))
-        });
-        let mut args = Args {
-            rest: arguments.iter(),
-            failed: false,
-        };
-        let mut out = Output {
-            text: Vec::new(),
-            stopped: false,
-        };
-        let mut invalid = None;
-        'cycles: loop {
-            for piece in &pieces {
-                match piece {
-                    Piece::Text(text) => out.text.extend_from_slice(text),
-                    Piece::Conv(spec) => out.convert(shell, spec, &mut args),
-                    Piece::Invalid(c) => {
-                        invalid = Some(*c);
-                        break 'cycles;
-                    }
+    });
+    let mut args = Args {
+        rest: arguments.iter(),
+        failed: false,
+    };
+    let mut out = Output {
+        text: Vec::new(),
+        stopped: false,
+    };
+    let mut invalid = None;
+    'cycles: loop {
+        for piece in &pieces {
+            match piece {
+                Piece::Text(text) => out.text.extend_from_slice(text),
+                Piece::Conv(spec) => out.convert(shell, spec, &mut args),
+                Piece::Invalid(c) => {
+                    invalid = Some(format!("`{c}': invalid format character"));
+                    break 'cycles;
                 }
-                if out.stopped {
+                Piece::Missing => {
+                    invalid = Some("`%': missing format character".to_owned());
                     break 'cycles;
                 }
             }
-            if !consumes || args.is_empty() {
-                break;
+            if out.stopped {
+                break 'cycles;
             }
         }
-        if let Some(name) = self.var {
-            shell
-                .assign_target(&name, bytes_to_text(out.text))
-                .map_err(|e| anyhow::anyhow!("printf: {e}"))?;
-        } else {
-            shell.out_bytes(&out.text)?;
+        if !consumes || args.is_empty() {
+            break;
         }
-        if let Some(c) = invalid {
-            emit(format!("printf: `{c}': invalid format character"));
-            return Ok(ExitStatus(1));
-        }
-        Ok(if args.failed {
-            ExitStatus(1)
-        } else {
-            ExitStatus::SUCCESS
-        })
     }
+    if let Some(name) = var {
+        shell
+            .assign_target(&name, bytes_to_text(out.text))
+            .map_err(|e| anyhow::anyhow!("printf: {e}"))?;
+    } else {
+        shell.out_bytes(&out.text)?;
+    }
+    if let Some(message) = invalid {
+        emit(format!("printf: {message}"));
+        return Ok(ExitStatus(1));
+    }
+    Ok(if args.failed {
+        ExitStatus(1)
+    } else {
+        ExitStatus::SUCCESS
+    })
 }

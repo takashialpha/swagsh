@@ -67,7 +67,8 @@ impl Cli {
 const SET_LETTERS: &str = "aBbCEefHmnTuvx";
 
 /// Splits the shell's arguments (without `argv[0]`) into those for [`Cli`]
-/// and the `set` options among them (`-e`, `+x`, `-o pipefail`).
+/// and the `set` and `shopt` options among them (`-e`, `+x`,
+/// `-o pipefail`, `-O extglob`).
 ///
 /// A cluster can mix the two (`-ec`). Options end at the first
 /// operand, the script or the `-c` command, so that the arguments after it
@@ -98,7 +99,7 @@ pub fn split_set_options(args: impl IntoIterator<Item = String>) -> (Vec<String>
         let letters = &arg[1..];
         if !letters
             .chars()
-            .all(|c| SET_LETTERS.contains(c) || c == 'o' || own.contains(c))
+            .all(|c| SET_LETTERS.contains(c) || c == 'o' || c == 'O' || own.contains(c))
         {
             cli.push(arg);
             continue;
@@ -108,8 +109,8 @@ pub fn split_set_options(args: impl IntoIterator<Item = String>) -> (Vec<String>
                 command = true;
             } else if own.contains(c) {
                 cli.push(format!("-{c}"));
-            } else if c == 'o' {
-                set.push(format!("{sign}o"));
+            } else if c == 'o' || c == 'O' {
+                set.push(format!("{sign}{c}"));
                 set.extend(args.next());
             } else {
                 set.push(format!("{sign}{c}"));

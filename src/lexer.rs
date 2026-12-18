@@ -202,6 +202,10 @@ pub struct Lexer<'src> {
     /// [`Lexer::heredoc_ran_out`] instead of with a warning.
     hold_unterminated: bool,
     heredoc_ran_out: bool,
+    /// What [`subscript_close`] gives from each offset just past a `[`
+    /// that an earlier scan crossed, sorted by offset: without it, a line
+    /// of `name[` words is scanned to its end once per word.
+    subscript_closes: Vec<(usize, Option<usize>)>,
 }
 
 impl<'src> Lexer<'src> {
@@ -219,6 +223,7 @@ impl<'src> Lexer<'src> {
             read_bodies: Vec::new(),
             hold_unterminated: false,
             heredoc_ran_out: false,
+            subscript_closes: Vec::new(),
         }
     }
 
@@ -1187,8 +1192,23 @@ impl<'src> Lexer<'src> {
     /// From a `[` after a name: whether a matching `]` followed by `=` or
     /// `+=` comes before the end of the line, making the word an
     /// assignment to an array element.
-    fn subscript_assignment_ahead(&self) -> bool {
-        subscript_close(self.src, self.pos + 1).is_some_and(|close| {
+    fn subscript_assignment_ahead(&mut self) -> bool {
+        let start = self.pos + 1;
+        let known = self
+            .subscript_closes
+            .binary_search_by_key(&start, |&(i, _)| i);
+        let close = if let Ok(found) = known {
+            self.subscript_closes[found].1
+        } else {
+            // Behind the lexer: only a rewind asks there, and scans again.
+            let passed = self.subscript_closes.partition_point(|&(i, _)| i < start);
+            self.subscript_closes.drain(..passed);
+            let close = subscript_close_noting(self.src, start, &mut self.subscript_closes);
+            self.subscript_closes.sort_unstable_by_key(|&(i, _)| i);
+            self.subscript_closes.dedup_by_key(|&mut (i, _)| i);
+            close
+        };
+        close.is_some_and(|close| {
             let rest = &self.src[close + 1..];
             rest.starts_with(b"=") || rest.starts_with(b"+=")
         })
@@ -1222,6 +1242,10 @@ impl<'src> Lexer<'src> {
                 _ => {}
             }
             let mut item = String::new();
+            // `[key]=value`: blanks in the key are part of it.
+            if self.peek() == Some(b'[') && self.subscript_assignment_ahead() {
+                self.lex_subscript(&mut item)?;
+            }
             self.lex_word(&mut item, false)?;
             if item.is_empty() {
                 return Err(self.err("unexpected character in array assignment"));
@@ -1709,22 +1733,42 @@ fn push_source(buf: &mut String, text: &str, marked: bool) {
 /// `s[i]`, read as [`Lexer::lex_subscript`] reads it: quotes, escapes and
 /// `$` expansions are skipped whole, and a newline outside them ends it.
 #[must_use]
-pub fn subscript_close(s: &[u8], mut i: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    loop {
-        match *s.get(i)? {
-            b'\n' => return None,
+pub fn subscript_close(s: &[u8], i: usize) -> Option<usize> {
+    subscript_close_noting(s, i, &mut Vec::new())
+}
+
+/// [`subscript_close`], noting in `closes` its answer from just past each
+/// `[` it crosses: the same scan, started there, ends at the same place.
+fn subscript_close_noting(
+    s: &[u8],
+    start: usize,
+    closes: &mut Vec<(usize, Option<usize>)>,
+) -> Option<usize> {
+    let mut open: Vec<usize> = Vec::new();
+    let mut i = start;
+    let found = loop {
+        let Some(&b) = s.get(i) else { break None };
+        match b {
+            b'\n' => break None,
             b'\\' | b'\'' | b'"' | b'$' => {
-                i = skip_quoted(s, i, false)?;
+                match skip_quoted(s, i, false) {
+                    Some(next) => i = next,
+                    None => break None,
+                }
                 continue;
             }
-            b'[' => depth += 1,
-            b']' if depth == 0 => return Some(i),
-            b']' => depth -= 1,
+            b'[' => open.push(i + 1),
+            b']' => match open.pop() {
+                Some(inner) => closes.push((inner, Some(i))),
+                None => break Some(i),
+            },
             _ => {}
         }
         i += 1;
-    }
+    };
+    closes.extend(open.into_iter().map(|inner| (inner, None)));
+    closes.push((start, found));
+    found
 }
 
 /// The delimiter of the here-document whose operator `<<` ends just before

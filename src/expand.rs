@@ -41,6 +41,16 @@ pub fn expand_tilde<'a>(s: &'a str, env: &Env) -> std::borrow::Cow<'a, str> {
     let (user, tail) = rest.find('/').map_or((rest, ""), |i| rest.split_at(i));
     let home = if user.is_empty() {
         env.get("HOME").unwrap_or_else(|| "/".into())
+    } else if let Some(var) = match user {
+        "+" => Some("PWD"),
+        "-" => Some("OLDPWD"),
+        _ => None,
+    } {
+        // `~+` and `~-`: the current and previous directories.
+        match env.get(var) {
+            Some(dir) => dir,
+            None => return s.into(),
+        }
     } else {
         match crate::sys::home_dir_of(user) {
             Some(home) => home,
@@ -996,6 +1006,9 @@ pub fn replace_matches(
                 return val.to_owned();
             }
             let matcher = Matcher::new(pat, false);
+            if matcher.anchored("", true).is_some() {
+                return replace_allowing_empty(val, &matcher, anchor, rep);
+            }
             let mut out = String::with_capacity(val.len());
             let mut copied = 0;
             while let Some((start, end)) = matcher.next_match(val, copied) {
@@ -1010,6 +1023,43 @@ pub fn replace_matches(
             out
         }
     }
+}
+
+/// [`replace_matches`] for a pattern that matches the empty string, as
+/// bash does it: an empty match counts before each character (and in an
+/// empty value), never at the end.
+fn replace_allowing_empty(
+    val: &str,
+    matcher: &Matcher<'_>,
+    anchor: Anchor,
+    mut rep: impl FnMut(&str) -> String,
+) -> String {
+    let mut out = String::with_capacity(val.len());
+    let mut copied = 0;
+    let mut at = 0;
+    loop {
+        if let Some(len) = matcher.anchored(&val[at..], true) {
+            out.push_str(&val[copied..at]);
+            out.push_str(&rep(&val[at..at + len]));
+            copied = at + len;
+            if anchor == Anchor::First {
+                break;
+            }
+            if len > 0 {
+                at += len;
+                if at < val.len() {
+                    continue;
+                }
+                break;
+            }
+        }
+        match val[at..].chars().next() {
+            Some(c) if at + c.len_utf8() < val.len() => at += c.len_utf8(),
+            _ => break,
+        }
+    }
+    out.push_str(&val[copied..]);
+    out
 }
 
 /// The case a character is changed to by [`ParamOp::Case`].
@@ -1368,6 +1418,19 @@ pub fn eval_arith_with(expr: &str, vars: &mut dyn ArithVars) -> Result<i64, Arit
     Ok(value)
 }
 
+/// `base ** exp` in wrapping 64-bit arithmetic, for any exponent.
+const fn wrapping_pow(mut base: i64, mut exp: u64) -> i64 {
+    let mut result: i64 = 1;
+    while exp > 0 {
+        if exp & 1 == 1 {
+            result = result.wrapping_mul(base);
+        }
+        base = base.wrapping_mul(base);
+        exp >>= 1;
+    }
+    result
+}
+
 /// Parses an integer constant: decimal, octal with a leading `0`, or hex with
 /// `0x`/`0X`, optionally signed and surrounded by blanks (a variable's value
 /// is read this way).
@@ -1465,8 +1528,8 @@ impl BinOp {
         Ok(match self {
             Self::Pow => {
                 let exp =
-                    u32::try_from(b).map_err(|_| ArithError("exponent less than 0".to_owned()))?;
-                a.wrapping_pow(exp)
+                    u64::try_from(b).map_err(|_| ArithError("exponent less than 0".to_owned()))?;
+                wrapping_pow(a, exp)
             }
             Self::Mul => a.wrapping_mul(b),
             Self::Div | Self::Rem if b == 0 => {

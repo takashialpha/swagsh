@@ -202,8 +202,8 @@ pub static BUILTINS: &[(&str, BuiltinFn, HelpFn)] = &[
     ),
     (
         "printf",
-        dispatch::<printf::PrintfBuiltin>,
-        page::<printf::PrintfBuiltin>,
+        hand_parsed::<printf::Printf>,
+        page::<printf::Printf>,
     ),
     (
         "pushd",

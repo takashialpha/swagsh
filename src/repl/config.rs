@@ -358,8 +358,9 @@ pub fn path(env: &Env) -> Option<std::path::PathBuf> {
 /// The configuration, and a note on the file if there is one to make.
 ///
 /// The note says what was wrong with the file, or that it was just
-/// written. A file that cannot be used leaves every setting at its
-/// default; a missing one is written from [`TEMPLATE`].
+/// written. A setting that cannot be used keeps its default and the
+/// others still apply; a file that is not TOML at all leaves every
+/// setting at its default. A missing file is written from [`TEMPLATE`].
 #[must_use]
 pub fn load(env: &Env) -> (Config, Option<String>) {
     let Some(path) = path(env) else {
@@ -380,73 +381,91 @@ pub fn load(env: &Env) -> (Config, Option<String>) {
         }
         Err(e) => return (Config::default(), Some(format!("{}: {e}", path.display()))),
     };
-    let config: Config = match toml::from_str(&text) {
-        Ok(config) => config,
-        Err(e) => {
-            let message = e.message().to_owned();
-            let at = e.span().map(|span| {
-                let line = text[..span.start].matches('\n').count() + 1;
-                format!(" (line {line})")
-            });
-            return (
-                Config::default(),
-                Some(format!(
-                    "{}: {message}{}",
-                    path.display(),
-                    at.unwrap_or_default()
-                )),
-            );
+    let (mut config, mut problems) = parse(text);
+    problems.extend(config.repair_colors());
+    let note =
+        (!problems.is_empty()).then(|| format!("{}: {}", path.display(), problems.join("; ")));
+    (config, note)
+}
+
+/// `text` as settings, and what was wrong with it. A value that does not
+/// fit drops its line, so the rest still applies.
+fn parse(mut text: String) -> (Config, Vec<String>) {
+    let mut problems = Vec::new();
+    let lines = text.lines().count();
+    loop {
+        let e = match toml::from_str::<Config>(&text) {
+            Ok(config) => return (config, problems),
+            Err(e) => e,
+        };
+        let line_start = e
+            .span()
+            .map(|span| text[..span.start].rfind('\n').map_or(0, |i| i + 1));
+        let line = line_start.map(|start| text[..start].matches('\n').count() + 1);
+        problems.push(format!(
+            "{}{}",
+            e.message().trim_end(),
+            line.map_or_else(String::new, |n| format!(" (line {n})"))
+        ));
+        // Not TOML at all, or no line to blame: nothing in it is usable.
+        let well_formed = toml::from_str::<toml::Table>(&text).is_ok();
+        match line_start {
+            Some(start) if well_formed && problems.len() <= lines => text.insert(start, '#'),
+            _ => return (Config::default(), problems),
         }
-    };
-    match config.check() {
-        Ok(()) => (config, None),
-        Err(e) => (Config::default(), Some(format!("{}: {e}", path.display()))),
     }
 }
 
 impl Config {
-    /// An error naming the first color that is not a style.
-    fn check(&self) -> Result<(), String> {
-        let p = &self.prompt;
-        let others = [
-            ("prompt.directory", &p.directory),
-            ("prompt.success", &p.success),
-            ("prompt.failure", &p.failure),
-            ("prompt.git.color", &p.git.color),
-            ("prompt.duration.color", &p.duration.color),
+    /// Puts back the default of every color that is not a style, saying
+    /// which.
+    fn repair_colors(&mut self) -> Vec<String> {
+        let defaults = Self::default();
+        let (p, d) = (&mut self.prompt, &defaults.prompt);
+        let mut colors = vec![
+            ("prompt.directory", &mut p.directory, &d.directory),
+            ("prompt.success", &mut p.success, &d.success),
+            ("prompt.failure", &mut p.failure, &d.failure),
+            ("prompt.git.color", &mut p.git.color, &d.git.color),
+            (
+                "prompt.duration.color",
+                &mut p.duration.color,
+                &d.duration.color,
+            ),
         ];
-        for (key, value) in others {
-            ansi(value).map_err(|e| format!("{key}: {e}"))?;
-        }
-        self.highlight.check()
+        colors.extend(self.highlight.colors_mut(&defaults.highlight));
+        colors
+            .into_iter()
+            .filter_map(|(key, value, default)| {
+                let e = ansi(value).err()?;
+                value.clone_from(default);
+                Some(format!("{key}: {e}"))
+            })
+            .collect()
     }
 }
 
 impl Highlight {
-    /// Every color, by its key.
-    fn colors(&self) -> [(&'static str, &str); 12] {
+    /// Every color, by its key, with its default from `defaults`.
+    const fn colors_mut<'a>(
+        &'a mut self,
+        defaults: &'a Self,
+    ) -> [(&'static str, &'a mut String, &'a String); 12] {
+        let d = defaults;
         [
-            ("command", &self.command),
-            ("unknown", &self.unknown),
-            ("keyword", &self.keyword),
-            ("string", &self.string),
-            ("variable", &self.variable),
-            ("operator", &self.operator),
-            ("option", &self.option),
-            ("comment", &self.comment),
-            ("path", &self.path),
-            ("error", &self.error),
-            ("bracket", &self.bracket),
-            ("suggestion", &self.suggestion),
+            ("highlight.command", &mut self.command, &d.command),
+            ("highlight.unknown", &mut self.unknown, &d.unknown),
+            ("highlight.keyword", &mut self.keyword, &d.keyword),
+            ("highlight.string", &mut self.string, &d.string),
+            ("highlight.variable", &mut self.variable, &d.variable),
+            ("highlight.operator", &mut self.operator, &d.operator),
+            ("highlight.option", &mut self.option, &d.option),
+            ("highlight.comment", &mut self.comment, &d.comment),
+            ("highlight.path", &mut self.path, &d.path),
+            ("highlight.error", &mut self.error, &d.error),
+            ("highlight.bracket", &mut self.bracket, &d.bracket),
+            ("highlight.suggestion", &mut self.suggestion, &d.suggestion),
         ]
-    }
-
-    /// An error naming the first color that is not a style.
-    fn check(&self) -> Result<(), String> {
-        for (key, value) in self.colors() {
-            ansi(value).map_err(|e| format!("highlight.{key}: {e}"))?;
-        }
-        Ok(())
     }
 }
 

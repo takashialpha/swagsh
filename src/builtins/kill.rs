@@ -153,7 +153,7 @@ fn builtin_kill_list(shell: &mut Shell, args: &[&str]) -> Result<ExitStatus> {
 }
 
 /// Sends `sig` to one `kill` target: a pid, `-PGID`, or `%N`.
-fn signal_target(shell: &Shell, target: &str, sig: i32) -> Result<()> {
+fn signal_target(shell: &mut Shell, target: &str, sig: i32) -> Result<()> {
     if let Some(id_str) = target.strip_prefix('%') {
         let id: usize = id_str
             .parse()
@@ -161,13 +161,28 @@ fn signal_target(shell: &Shell, target: &str, sig: i32) -> Result<()> {
         let job = find_job(shell, id).ok_or_else(|| anyhow!("kill: no such job: {id}"))?;
         // Without job control the job has no process group of its own, so
         // signal each of its processes instead.
-        let result = if shell.monitor {
-            kill(-job.pgid.as_raw_nonzero().get(), sig)
-        } else {
-            job.pids
-                .iter()
-                .try_for_each(|&pid| kill(pid.as_raw_nonzero().get(), sig))
+        let send = |sig| {
+            if shell.monitor {
+                kill(-job.pgid.as_raw_nonzero().get(), sig)
+            } else {
+                job.pids
+                    .iter()
+                    .try_for_each(|&pid| kill(pid.as_raw_nonzero().get(), sig))
+            }
         };
+        let mut result = send(sig);
+        // A stopped job acts on `TERM` or `HUP` only once continued, as bash sees to.
+        let ends = [Signal::TERM, Signal::HUP]
+            .iter()
+            .any(|s| s.as_raw() == sig);
+        let stopped = job.state == crate::jobs::JobState::Stopped;
+        if result.is_ok() && ends && stopped {
+            result = send(Signal::CONT.as_raw());
+            let pgid = job.pgid;
+            if let Some(job) = shell.jobs.by_pgid_mut(pgid) {
+                job.state = crate::jobs::JobState::Running;
+            }
+        }
         return result.map_err(|e| anyhow!("kill: ({target}) - {}", crate::errfmt::strerror(e)));
     }
     let pid: i32 = target
@@ -254,6 +269,8 @@ impl Builtin for KillBuiltin {
             return Ok(ExitStatus(2));
         }
 
+        // Job states as they are now: a stopped job needs a `CONT` too.
+        shell.reap_exited();
         // A target that fails is reported, and the rest are still
         // signalled; as in bash, one success is enough.
         let mut any_sent = false;

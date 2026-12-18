@@ -348,10 +348,10 @@ impl Shell {
     pub(super) fn run_group(&mut self, gc: &GroupCmd) -> Result<ExitStatus> {
         if gc.subshell {
             self.reap_exited();
-            // SAFETY: fork.
+            // SAFETY: no other thread runs (`fork` joins one left running).
             match unsafe { fork()? } {
                 Fork::Child => {
-                    // SAFETY: in child, before any allocations.
+                    // SAFETY: in the child, first thing after `fork`.
                     unsafe { restore_child_signals(self.interactive || self.monitor) };
                     self.reset_traps_for_subshell();
                     let status = match self.run_list(&gc.body) {

@@ -12,6 +12,9 @@ use crate::sys::strftime_now;
 /// Style `spec` (see [`ansi`]) wrapped in `\x01`/`\x02`, so the line
 /// editor knows it takes no room.
 fn style(spec: &str) -> String {
+    if crate::paint::no_color() {
+        return String::new();
+    }
     match ansi(spec) {
         Ok(code) if !code.is_empty() => format!("\x01{code}\x02"),
         _ => String::new(),
@@ -39,6 +42,7 @@ pub fn build_prompt(
     settings: &config::Prompt,
     took: Option<std::time::Duration>,
 ) -> String {
+    crate::paint::note(shell);
     let ps1 = shell.env.get("PS1").unwrap_or_default();
     let text = if ps1.is_empty() {
         settings.format.clone()
@@ -145,7 +149,11 @@ fn expand(shell: &mut Shell, text: &str, extras: &Extras) -> String {
     if !expands {
         return escaped;
     }
-    shell.expand_raw_text(&escaped).unwrap_or(escaped)
+    // A `$(...)` in the prompt must leave `$?` as the last command set it.
+    let status = shell.last_status;
+    let expanded = shell.expand_raw_text(&escaped).unwrap_or(escaped);
+    shell.last_status = status;
+    expanded
 }
 
 fn prompt_escapes(text: &str, shell: &Shell, quote: bool, extras: &Extras) -> String {

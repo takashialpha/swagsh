@@ -20,9 +20,14 @@ pub struct Env {
     /// How many times `OPTIND` was assigned or unset: any assignment
     /// restarts `getopts`, even of the value it already had.
     optind_writes: u64,
+    /// `RANDOM` and `SECONDS` that were unset, which made them ordinary
+    /// variables for good, as in bash.
+    undynamic: [bool; 2],
     /// Exported only for the command of a prefix assignment (`B=7 f`); an
     /// `export` while it runs makes it lasting.
     temp_exported: HashSet<String>,
+    /// Functions `export -f` passes to programs, in bash's form.
+    exported_functions: HashSet<String>,
     functions: HashMap<String, Rc<Command>>,
     function_sources: HashMap<String, Rc<str>>,
     /// Shared with the parser, which takes a snapshot for each command it
@@ -203,7 +208,9 @@ impl Env {
             vars,
             exported,
             temp_exported: HashSet::default(),
+            exported_functions: HashSet::default(),
             optind_writes: 0,
+            undynamic: [false; 2],
             functions: HashMap::default(),
             function_sources: HashMap::default(),
             aliases: Rc::default(),
@@ -294,7 +301,7 @@ impl Env {
             "OPTIND" => self.optind_writes += 1,
             "LC_ALL" | "LC_COLLATE" | "LANG" => self.update_collation(),
             // Assigning these sets what they count from; they stay dynamic.
-            "RANDOM" | "SECONDS" => {
+            "RANDOM" | "SECONDS" if !self.is_undynamic(name) => {
                 if let Some(value) = self.vars.remove(name) {
                     let n = value.trim().parse::<i64>().unwrap_or(0);
                     if name == "RANDOM" {
@@ -313,6 +320,9 @@ impl Env {
     /// (seconds since the shell started, or since it was assigned).
     #[must_use]
     pub fn dynamic(&self, name: &str) -> Option<String> {
+        if self.is_undynamic(name) {
+            return None;
+        }
         match name {
             "RANDOM" => {
                 // xorshift32: plenty for a shell's random numbers.
@@ -328,6 +338,14 @@ impl Env {
                 Some((self.seconds.1 + elapsed).to_string())
             }
             _ => None,
+        }
+    }
+
+    fn is_undynamic(&self, name: &str) -> bool {
+        match name {
+            "RANDOM" => self.undynamic[0],
+            "SECONDS" => self.undynamic[1],
+            _ => false,
         }
     }
 
@@ -762,7 +780,7 @@ impl Env {
             return;
         };
         for saved in frame.into_iter().rev() {
-            self.unset_ref(&saved.name);
+            self.remove_var(&saved.name);
             self.readonly.remove(&saved.name);
             self.put_state(saved);
         }
@@ -952,6 +970,16 @@ impl Env {
 
     /// `unset -n name`: removes `name` itself, a reference or not.
     pub fn unset_ref(&mut self, name: &str) {
+        match name {
+            "RANDOM" => self.undynamic[0] = true,
+            "SECONDS" => self.undynamic[1] = true,
+            _ => {}
+        }
+        self.remove_var(name);
+    }
+
+    /// Takes `name` away, attributes and environment entry included.
+    fn remove_var(&mut self, name: &str) {
         self.vars.remove(name);
         self.arrays.remove(name);
         self.attrs.remove(name);
@@ -963,6 +991,62 @@ impl Env {
     /// Removes a function only, leaving a same-named variable untouched.
     pub fn unset_function(&mut self, name: &str) {
         self.functions.remove(name);
+        if self.exported_functions.remove(name) {
+            crate::sys::remove_process_var(&function_entry(name));
+        }
+    }
+
+    /// `export -f name` (or `-nf` when not `on`): whether function `name`
+    /// goes to the programs the shell runs. False if there is no such
+    /// function.
+    pub fn export_function(&mut self, name: &str, on: bool) -> bool {
+        if !self.functions.contains_key(name) {
+            return false;
+        }
+        if on {
+            self.exported_functions.insert(name.to_owned());
+            if let Some(body) = self.functions.get(name) {
+                write_function_entry(name, body);
+            }
+        } else if self.exported_functions.remove(name) {
+            crate::sys::remove_process_var(&function_entry(name));
+        }
+        true
+    }
+
+    #[must_use]
+    pub fn is_function_exported(&self, name: &str) -> bool {
+        self.exported_functions.contains(name)
+    }
+
+    /// Defines the functions a parent exported, as bash passes them. Only
+    /// a single function definition is taken from each, so a crafted
+    /// variable cannot run commands.
+    pub fn import_functions(&mut self) {
+        let entries: Vec<(String, String)> = self
+            .vars
+            .iter()
+            .filter_map(|(k, v)| {
+                let name = k.strip_prefix("BASH_FUNC_")?.strip_suffix("%%")?;
+                v.starts_with("() {").then(|| (name.to_owned(), v.clone()))
+            })
+            .collect();
+        for (name, value) in entries {
+            self.vars.remove(&function_entry(&name));
+            self.exported.remove(&function_entry(&name));
+            if !crate::expand::is_name(&name) {
+                continue;
+            }
+            let Ok(program) = crate::parser::parse(&format!("{name} {value}")) else {
+                continue;
+            };
+            if let Command::FunctionDef(def) = program.into_command()
+                && def.name == name
+            {
+                self.define_function(name.clone(), def.body, Rc::from(""));
+                self.exported_functions.insert(name);
+            }
+        }
     }
 
     /// `unset name` with neither `-v` nor `-f`: the variable if there is one,
@@ -971,6 +1055,7 @@ impl Env {
         if self.vars.contains_key(name)
             || self.arrays.contains_key(name)
             || self.attrs.contains_key(name)
+            || self.dynamic(name).is_some()
         {
             self.unset_var(name);
         } else {
@@ -992,6 +1077,9 @@ impl Env {
     /// `BASH_SOURCE`; empty when it was not read from a file).
     pub fn define_function(&mut self, name: String, body: Rc<Command>, source: Rc<str>) {
         self.function_sources.insert(name.clone(), source);
+        if self.exported_functions.contains(&name) {
+            write_function_entry(&name, &body);
+        }
         self.functions.insert(name, body);
     }
 
@@ -1136,4 +1224,17 @@ fn names_cwd(pwd: &str) -> bool {
             (Ok(a), Ok(b)) => (a.dev(), a.ino()) == (b.dev(), b.ino()),
             _ => false,
         }
+}
+
+/// The environment variable bash passes exported function `name` in.
+fn function_entry(name: &str) -> String {
+    format!("BASH_FUNC_{name}%%")
+}
+
+/// Puts exported function `name` in the environment as bash does:
+/// `BASH_FUNC_name%%=() { ...; }`.
+fn write_function_entry(name: &str, body: &Command) {
+    let text = crate::unparse::function(name, body);
+    let body = text.split_once('\n').map_or("", |(_, body)| body);
+    crate::sys::set_process_var(&function_entry(name), &format!("() {body}"));
 }

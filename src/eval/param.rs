@@ -117,6 +117,11 @@ impl Shell {
                 indirect: false,
             }) if let Some(array) = self.env.array(name) => Expansion::One(array.len().to_string()),
             ParamOp::Length(var) => {
+                // Unlike `${a[@]}`, counting an unset array is an error.
+                if var.is_list() && !matches!(var.name, "@" | "*") && self.lookup(&var)?.is_none() {
+                    // bash exits 1 here, even for a `-c` command string.
+                    self.unbound_exiting(var.name, 1)?;
+                }
                 let n = match self.value_checked(&var)? {
                     Expansion::One(s) => s.chars().count(),
                     Expansion::List { items, .. } => items.len(),
@@ -400,7 +405,18 @@ impl Shell {
             return Ok(Expansion::List { items, star });
         }
         Ok(match self.value_checked(var)? {
-            Expansion::One(s) => Expansion::One(substring(&s, offset, length)),
+            Expansion::One(s) => {
+                // A negative length that ends before the start is an error,
+                // as in bash, when the start is in the string at all.
+                if let Some(l) = length.filter(|&l| l < 0) {
+                    let len = i64::try_from(s.chars().count()).unwrap_or(i64::MAX);
+                    let start = if offset < 0 { len + offset } else { offset };
+                    if (0..=len).contains(&start) && len + l < start {
+                        return Err(anyhow!("{l}: substring expression < 0"));
+                    }
+                }
+                Expansion::One(substring(&s, offset, length))
+            }
             Expansion::List { items, star } => Expansion::List {
                 items: slice_range(items.len(), offset, length)
                     .map_or_default(|r| items[r].to_vec()),
@@ -427,10 +443,22 @@ impl Shell {
         );
         Ok(match (base, missing) {
             ("-", true) | ("+", false) => Conditional::Word(word),
-            ("+", true) => Conditional::Value(Self::empty(var)),
+            // A null list that has items, `set -- ""`, still gives one
+            // empty field, as in bash.
+            ("+", true) => Conditional::Value(match &value {
+                Some(Expansion::List { items, .. }) if !items.is_empty() => {
+                    Expansion::One(String::new())
+                }
+                _ => Self::empty(var),
+            }),
             ("?", true) => {
                 let msg = if word.is_empty() {
-                    "parameter not set".to_owned()
+                    if op.starts_with(':') {
+                        "parameter null or not set"
+                    } else {
+                        "parameter not set"
+                    }
+                    .to_owned()
                 } else {
                     self.expand_param_word(word, in_quotes)?
                 };
@@ -439,7 +467,7 @@ impl Shell {
                     return Err(anyhow!(msg));
                 }
                 emit(msg);
-                self.exit(1);
+                self.exit(self.expansion_failure_status());
             }
             ("=", true) => {
                 let expanded = self.expand_param_word(word, in_quotes)?;
@@ -729,9 +757,14 @@ impl Shell {
     }
 
     /// Reports a reference to unset `name` under `nounset`. A
-    /// non-interactive shell exits, as for a syntax error: with 127, or 1
-    /// if `errexit` is also on. An interactive one fails the command.
+    /// non-interactive shell exits (see [`Self::expansion_failure_status`]);
+    /// an interactive one fails the command.
     fn unbound(&mut self, name: &str) -> Result<()> {
+        self.unbound_exiting(name, self.expansion_failure_status())
+    }
+
+    /// [`Self::unbound`], exiting with `status`.
+    fn unbound_exiting(&mut self, name: &str, status: i32) -> Result<()> {
         if !self.nounset {
             return Ok(());
         }
@@ -739,7 +772,18 @@ impl Shell {
             anyhow::bail!("{name}: unbound variable");
         }
         emit(format!("{name}: unbound variable"));
-        self.exit(if self.errexit { 1 } else { 127 });
+        self.exit(status);
+    }
+
+    /// The status a non-interactive shell exits with when `${x?}` or
+    /// `set -u` stops it: bash's 127 for a `-c` command string without
+    /// `set -e`, else 1.
+    const fn expansion_failure_status(&self) -> i32 {
+        if self.command_string.is_some() && !self.errexit {
+            127
+        } else {
+            1
+        }
     }
 }
 

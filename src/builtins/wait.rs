@@ -28,7 +28,7 @@ enum Outcome {
     Done(ExitStatus),
     /// A trapped signal arrived first.
     Trapped(i32),
-    /// The job stopped, or there was nothing left to wait for.
+    /// There was nothing left to wait for.
     Gone,
 }
 
@@ -43,8 +43,8 @@ fn wait_one(shell: &mut Shell, id: usize) -> Outcome {
                 shell.jobs.remove(id);
                 return Outcome::Done(status);
             }
-            JobState::Stopped => return Outcome::Gone,
-            JobState::Running => job
+            // As in bash, a stopped job is waited for until it ends.
+            JobState::Stopped | JobState::Running => job
                 .pids
                 .iter()
                 .zip(&job.statuses)
@@ -57,7 +57,8 @@ fn wait_one(shell: &mut Shell, id: usize) -> Outcome {
         match shell.wait_or_trap(Some(pid)) {
             Ok(Waited::Exited(pid, status)) => shell.jobs.mark_pid_done(pid, status),
             Ok(Waited::Trapped(sig)) => return Outcome::Trapped(sig),
-            Ok(Waited::Stopped(_)) | Err(_) => return Outcome::Gone,
+            Ok(Waited::Stopped(_)) => {}
+            Err(_) => return Outcome::Gone,
         }
     }
 }
@@ -143,7 +144,7 @@ impl Builtin for WaitBuiltin {
                 let status = pid.and_then(|pid| {
                     shell
                         .jobs
-                        .take_forgotten(pid)
+                        .forgotten(pid)
                         .or_else(|| shell.wait_for_pid(pid).ok())
                 });
                 let Some(status) = status else {

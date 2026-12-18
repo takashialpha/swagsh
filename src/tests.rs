@@ -871,7 +871,7 @@ mod set_options {
     fn bash_options_scripts_set() {
         let sh = run("set -E -T -B -h -o posix -o errtrace -o functrace; f=$-");
         assert!(sh.errtrace && sh.functrace && sh.posix);
-        assert_eq!(sh.env.get("f").as_deref(), Some("BEhT"));
+        assert_eq!(sh.env.get("f").as_deref(), Some("hBET"));
         assert_eq!(var("(set +B); s=$?", "s"), "2");
     }
 
@@ -1110,6 +1110,210 @@ mod prefix_assignments {
     }
 }
 
+mod failures {
+    use super::*;
+
+    #[test]
+    fn statuses_as_in_bash() {
+        let dir = TempDir::new("fail");
+        let d = dir.path().display();
+        let src = format!(
+            "printf x > {d}/nox; mkdir {d}/dir; a=$( (exec {d}/nox) 2>/dev/null; echo $?); \
+             b=$( {d}/dir 2>/dev/null; echo $?); c=$( (exec nosuch_zz) 2>/dev/null; echo $?); \
+             set -C; echo one > {d}/f; echo two &> {d}/f 2>/dev/null; e=$?; set +C; read f < {d}/f; \
+             g=$(set -m; sh -c 'kill -STOP $$'; echo $?; kill -9 %1)"
+        );
+        let sh = run(&src);
+        for (name, want) in [
+            ("a", "126"),
+            ("b", "126"),
+            ("c", "127"),
+            ("e", "1"),
+            ("f", "one"),
+            ("g", "147"),
+        ] {
+            assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
+        }
+    }
+}
+
+mod bash_details {
+    use super::*;
+
+    fn all(sh: &Shell, want: &[(&str, &str)]) {
+        for (name, value) in want {
+            assert_eq!(sh.env.get(name).as_deref(), Some(*value), "{name}");
+        }
+    }
+
+    #[test]
+    fn expansions() {
+        let sh = run(
+            "a=$(cd /; cd /tmp; echo ~+ ~-); unset RANDOM; RANDOM=5; b=$RANDOM; \
+             x=hello; c=$(echo \"${x: -1:-5}\" 2>/dev/null) c=$?; d=$((2**4294967296)); \
+             declare -A n=([b c]=2); e=${n[b c]}; f() { g=$#; }; set -- ''; f \"${@:+y}\"; \
+             set --; f \"${@:+y}\"; h=$g; set -- ''; f \"${@:+y}\"",
+        );
+        all(
+            &sh,
+            &[
+                ("a", "/tmp /"),
+                ("b", "5"),
+                ("c", "1"),
+                ("d", "0"),
+                ("e", "2"),
+                ("h", "0"),
+                ("g", "1"),
+            ],
+        );
+        let (sh, _) = run_status("declare -A m; m['']=1; i=$?");
+        assert_eq!(sh.env.get("i"), None);
+    }
+
+    #[test]
+    fn no_color_for_dumb_terminals() {
+        assert!(crate::paint::refused(&run("TERM=dumb")));
+        assert!(crate::paint::refused(&run("TERM=xterm NO_COLOR=1")));
+        assert!(!crate::paint::refused(&run("TERM=xterm; unset NO_COLOR")));
+    }
+
+    #[test]
+    fn printf_and_umask() {
+        let sh = run(
+            "printf % 2>/dev/null; a=$?; b=$(printf 'x%5%y' 2>/dev/null); \
+             c=$(umask 077; umask -S 022; umask); \
+             d=$(export TZ=UTC; printf '%(%Y)T' 99999999999999999)",
+        );
+        all(
+            &sh,
+            &[
+                ("a", "1"),
+                ("b", "x"),
+                ("c", "u=rwx,g=rx,o=rx\n0022"),
+                ("d", "1970"),
+            ],
+        );
+    }
+
+    #[test]
+    fn builtin_options() {
+        let sh = run(
+            "a=$(ulimit -Sn hard; echo $?); alias x1=y; b=$(alias -p); alias =x 2>/dev/null; c=$?; \
+             alias 'p/q=r' 2>/dev/null; d=$?; e=$(type -P cd; echo $?)$(type -P sh); \
+             f=$(cd /tmp; cd /; pushd - >/dev/null; pwd); false & p=$!; wait $p; wait $p; g=$?; \
+             fn1() { echo from-child; }; export -f fn1; h=$(sh -c 'env' | grep -c '^BASH_FUNC_fn1%%=() {'); \
+             export -nf fn1; i=$(sh -c 'env' | grep -c BASH_FUNC_fn1)",
+        );
+        let e = sh.env.get("e").unwrap_or_default();
+        assert!(e.starts_with('1') && e.ends_with("/sh"), "{e}");
+        all(
+            &sh,
+            &[
+                ("a", "0"),
+                ("b", "alias x1='y'"),
+                ("c", "1"),
+                ("d", "1"),
+                ("f", "/tmp"),
+                ("g", "1"),
+                ("h", "1"),
+                ("i", "0"),
+            ],
+        );
+    }
+
+    #[test]
+    fn here_documents_of_any_size() {
+        let big = "x".repeat(3_000_000);
+        let src = format!(
+            "a=$(cat <<EOF | wc -c\n{}\nEOF\n)\nb=$(cat <<EOF | wc -c\n{big}\nEOF\n)",
+            &big[..69_999]
+        );
+        let sh = run(&src);
+        all(&sh, &[("a", "70000"), ("b", "3000001")]);
+    }
+
+    #[test]
+    fn killing_a_stopped_job_continues_it() {
+        let sh = run("sleep 30 & kill -STOP $!; sleep 0.2; kill %1; wait $!; a=$?");
+        all(&sh, &[("a", "143")]);
+    }
+
+    #[test]
+    fn empty_pattern_matches() {
+        let sh = run(
+            "shopt -s extglob\nx=abc; y=; a=${x//*(z)/-}; b=${x//?(b)/-}; c=${y/*/R}; d=${x/@()/-}; \
+             e=\"${x//$'b'/B}\"; nl=$'1\\n2'; f=${nl//$'\\n'/+}",
+        );
+        all(
+            &sh,
+            &[
+                ("a", "-a-b-c"),
+                ("b", "-a--c"),
+                ("c", "R"),
+                ("d", "-abc"),
+                ("e", "aBc"),
+                ("f", "1+2"),
+            ],
+        );
+    }
+
+    #[test]
+    fn printf_options() {
+        let sh = run(
+            "printf -vA %s hi; printf -v B -- -%s x; printf 2>/dev/null; c=$?; printf -x 2>/dev/null; d=$?; \
+             printf -v 2>/dev/null; e=$?",
+        );
+        all(
+            &sh,
+            &[("A", "hi"), ("B", "-x"), ("c", "2"), ("d", "2"), ("e", "2")],
+        );
+    }
+
+    #[test]
+    fn counting_an_unset_array_under_nounset() {
+        let sh =
+            run("a=$(set -u; echo ${#nope[@]}; echo no) b=$?; c=$(set -u; x=(); echo ${#x[@]})");
+        all(&sh, &[("a", ""), ("b", "1"), ("c", "0")]);
+    }
+
+    #[test]
+    fn help_status_and_shopt_options() {
+        let sh = run("cd --help >/dev/null; a=$?; printf --help >/dev/null; b=$?");
+        all(&sh, &[("a", "2"), ("b", "2")]);
+        let args = ["-eO", "extglob", "+O", "dotglob", "-c", "x"].map(str::to_owned);
+        let (_, set) = crate::cli::split_set_options(args);
+        assert_eq!(set, ["-e", "-O", "extglob", "+O", "dotglob"]);
+    }
+
+    #[test]
+    fn wait_outlasts_a_stop() {
+        let sh = run("sleep 0.5 & p=$!; kill -STOP $p; (sleep 0.3; kill -CONT $p) & wait $p; a=$?");
+        all(&sh, &[("a", "0")]);
+    }
+
+    #[test]
+    fn errors_drop_only_their_command() {
+        let sh = run(
+            "readonly r=1; r=2; a=same\nb=next\nf() { x=$((1/0)); }; f; c=same\nd=next\n\
+             shift 5; e=goes-on\nunset r; g=goes-on\neval 'if'; h=goes-on",
+        );
+        assert_eq!(sh.env.get("a"), None);
+        assert_eq!(sh.env.get("c"), None);
+        all(
+            &sh,
+            &[
+                ("b", "next"),
+                ("d", "next"),
+                ("e", "goes-on"),
+                ("g", "goes-on"),
+                ("h", "goes-on"),
+            ],
+        );
+        let sh = run("i=$(set -o posix; shift 5; echo no) j=$?");
+        all(&sh, &[("i", ""), ("j", "1")]);
+    }
+}
+
 mod scripts_without_shebang {
     use super::*;
 
@@ -1277,6 +1481,31 @@ mod temp_files {
     }
 }
 
+mod config_file {
+    use super::*;
+
+    #[test]
+    fn bad_values_keep_only_their_default() {
+        let dir = TempDir::new("config");
+        let config_dir = dir.path().join("swagsh");
+        assert!(std::fs::create_dir(&config_dir).is_ok());
+        let text = "[prompt]\ndirectory = \"no-such-color\"\n[prompt.git]\nenabled = false\n\
+                    status = true\n[history]\nsize = \"many\"\nignore_dups = false\nbogus = 1\n";
+        assert!(std::fs::write(config_dir.join("config.toml"), text).is_ok());
+        let sh = run(&format!("XDG_CONFIG_HOME={}", dir.path().display()));
+        let (config, note) = crate::repl::config::load(&sh.env);
+        assert!(config.prompt.git.status && !config.prompt.git.enabled);
+        assert!(!config.history.ignore_dups);
+        let defaults = crate::repl::config::Config::default();
+        assert_eq!(config.history.size, defaults.history.size);
+        assert_eq!(config.prompt.directory, defaults.prompt.directory);
+        let note = note.unwrap_or_default();
+        for problem in ["line 7", "line 9", "prompt.directory"] {
+            assert!(note.contains(problem), "{problem} not in {note}");
+        }
+    }
+}
+
 mod prompt_git {
     use std::time::{Duration, Instant};
 
@@ -1292,6 +1521,16 @@ mod prompt_git {
         let start = Instant::now();
         assert_eq!(git::info(dir.path(), false, &Env::from_process()), None);
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn branch_has_no_control_characters() {
+        let dir = TempDir::new("git-esc");
+        let git_dir = dir.path().join(".git");
+        assert!(std::fs::create_dir(&git_dir).is_ok());
+        assert!(std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/a\x1b]0;x\x07b\n").is_ok());
+        let info = git::info(dir.path(), false, &Env::from_process());
+        assert_eq!(info.map(|i| i.branch), Some("a]0;xb".to_owned()));
     }
 
     #[test]
@@ -1520,5 +1759,23 @@ mod manpage {
         assert_eq!(option_words("--color[=WHEN]"), ["--color"]);
         assert_eq!(option_words("--format=FORMAT, -f"), ["--format", "-f"]);
         assert_eq!(option_words("- (a dash)"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn slow_whatis_is_given_up() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = super::TempDir::new("whatis");
+        let bin = dir.path().join("bin");
+        let man1 = dir.path().join("share/man/man1");
+        assert!(std::fs::create_dir_all(&bin).is_ok() && std::fs::create_dir_all(&man1).is_ok());
+        assert!(std::fs::write(man1.join("tool-sub.1"), "").is_ok());
+        let whatis = bin.join("whatis");
+        assert!(std::fs::write(&whatis, "#!/bin/sh\nexec sleep 30\n").is_ok());
+        assert!(std::fs::set_permissions(&whatis, std::fs::Permissions::from_mode(0o755)).is_ok());
+        let start = std::time::Instant::now();
+        let path = bin.display().to_string();
+        let found = crate::repl::manpage::subcommands("tool", &path, None);
+        assert_eq!(found, vec![("sub".to_owned(), String::new())]);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 }

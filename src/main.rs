@@ -26,6 +26,7 @@ fn main() -> Result<()> {
     };
 
     let mut env = Env::from_process();
+    env.import_functions();
     if !args.is_empty() {
         env.set_positional_args(args);
     }
@@ -95,16 +96,38 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// Turns on and off the `set` options given on the command line, exiting
-/// as `set` does on a bad one.
+/// Turns on and off the `set` and `shopt` (`-O name`) options given on the
+/// command line, exiting with 2 on a bad one, as bash does.
 fn apply_set_options(shell: &mut Shell, options: &[String]) {
-    if options.is_empty() {
+    let mut set = Vec::new();
+    let mut shopt = Vec::new();
+    let mut options = options.iter();
+    while let Some(option) = options.next() {
+        match option.as_str() {
+            sign @ ("-O" | "+O") => {
+                let name = options
+                    .next()
+                    .map_or_else(String::new, |n| shell_quote_always(n));
+                let flag = if sign == "-O" { "-s" } else { "-u" };
+                shopt.push(format!("shopt {flag} {name}"));
+            }
+            _ => set.push(shell_quote_always(option)),
+        }
+    }
+    let mut src = shopt.join("\n");
+    if !set.is_empty() {
+        src = format!("set {}\n{src}", set.join(" "));
+    }
+    if src.is_empty() {
         return;
     }
-    let args: Vec<String> = options.iter().map(|o| shell_quote_always(o)).collect();
-    if let Err(e) = shell.run_source(&format!("set {}", args.join(" ")), "") {
-        emit(e);
-        std::process::exit(2);
+    match shell.run_source(&src, "") {
+        Ok(status) if status.is_success() => {}
+        Ok(_) => std::process::exit(2),
+        Err(e) => {
+            emit(e);
+            std::process::exit(2);
+        }
     }
 }
 

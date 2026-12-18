@@ -351,6 +351,9 @@ impl Shell {
             && self.env.get_ref(name).is_none()
             && self.env.array(name).is_none();
         if dynamic_assoc || self.env.is_assoc(name) {
+            if index.is_empty() {
+                return Err(anyhow!("{name}[]: bad array subscript"));
+            }
             return Ok(Key::Name(index.to_owned()));
         }
         if index == "@" || index == "*" {

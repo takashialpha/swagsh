@@ -12,7 +12,7 @@ use rustix::termios::tcsetpgrp;
 use crate::ast::{Command, Pipeline, Redirect, RedirectKind, SimpleCmd, TimeFormat, Word};
 use crate::builtins::limits::minutes_seconds;
 use crate::errfmt::{emit, strerror};
-use crate::jobs::{ExitStatus, JobState, Waited, decode_wait_status};
+use crate::jobs::{ExitStatus, JobState, SIGTSTP, Waited, decode_wait_status};
 use crate::signal::first_pending_trap;
 use crate::sys::{
     Fork, SigHandler, close_if_open, close_raw, cpu_times, dup2_raw, execve, fork, open_read,
@@ -322,10 +322,10 @@ impl Shell {
     /// Forks one pipeline stage.
     fn fork_command(&mut self, cmd: &Command, stage: &Stage) -> Result<Pid> {
         self.reap_exited();
-        // SAFETY: fork rules: async-signal-safe code only in child until exec.
+        // SAFETY: no other thread runs (`fork` joins one left running).
         match unsafe { fork()? } {
             Fork::Child => {
-                // SAFETY: in child, before any allocations.
+                // SAFETY: in the child, first thing after `fork`.
                 unsafe { restore_child_signals(self.interactive || self.monitor) };
                 if self.monitor {
                     let my_pid = getpid();
@@ -450,10 +450,10 @@ impl Shell {
             (None, _) => None,
         };
         self.reap_exited();
-        // SAFETY: fork; async-signal-safe code only in child.
+        // SAFETY: no other thread runs (`fork` joins one left running).
         match unsafe { fork()? } {
             Fork::Child => {
-                // SAFETY: in child, before any allocations.
+                // SAFETY: in the child, first thing after `fork`.
                 unsafe { restore_child_signals(self.interactive || self.monitor) };
                 if self.monitor {
                     let my_pid = getpid();
@@ -594,13 +594,14 @@ impl Shell {
             // SAFETY: the shell is single-threaded.
             let _ = unsafe { sigaction(sig, SigHandler::Ignore) };
         }
-        emit(format!("exec: {}: {}", words[0], strerror(errno)));
+        let failure = ExecFailure::new(&words[0], errno);
+        emit(format!("exec: {failure}"));
         // A non-interactive shell exits outright when `exec`'s COMMAND
         // can't be run (no `execfail` option here to opt out of that).
         if !self.interactive {
-            self.exit(127);
+            self.exit(failure.status);
         }
-        Ok(ExitStatus(127))
+        Ok(ExitStatus(failure.status))
     }
 
     /// The signals an interactive or job-control shell ignores for itself.
@@ -627,7 +628,8 @@ impl Shell {
         if let Some(i) = self.reaped.iter().position(|w| waited_pid(*w) == Some(pid)) {
             return Ok(match self.reaped.remove(i) {
                 Waited::Exited(_, status) => status,
-                Waited::Stopped(_) | Waited::Trapped(_) => ExitStatus(130),
+                Waited::Stopped(_) => ExitStatus(128 + SIGTSTP),
+                Waited::Trapped(_) => ExitStatus(130),
             });
         }
         // `set -b`: wait for any child, to announce background jobs the
@@ -651,7 +653,10 @@ impl Shell {
                     }
                     return Ok(status);
                 }
-                Some((Waited::Stopped(_), _)) => return Ok(ExitStatus(130)),
+                // As in bash, 128 plus the signal that stopped it: 148 for `^Z`.
+                Some((Waited::Stopped(_), signal)) => {
+                    return Ok(ExitStatus(128 + signal.unwrap_or(SIGTSTP)));
+                }
                 Some((Waited::Trapped(_), _)) | None => {}
             }
             // The shell is going: so is what it waits for, as in bash.
@@ -757,7 +762,8 @@ impl Shell {
         }
     }
 
-    /// One `waitpid` call, with the signal that ended the child if one did.
+    /// One `waitpid` call, with the signal that ended or stopped the child
+    /// if one did.
     /// `None` means it was interrupted by a signal or reported nothing, and
     /// should be retried.
     fn wait_once(&mut self, pid: Option<Pid>) -> Result<Option<(Waited, Option<i32>)>> {
@@ -791,7 +797,7 @@ impl Shell {
                             self.jobs.describe(job, false, crate::paint::stderr())
                         );
                     }
-                    return Ok(Some((Waited::Stopped(pid), None)));
+                    return Ok(Some((Waited::Stopped(pid), status.stopping_signal())));
                 }
                 Ok(None)
             }
@@ -843,7 +849,11 @@ impl Shell {
                     }
                 }
                 RedirectKind::Both => {
-                    let fd = open_write(&self.word_to_path(&r.target)?, false)?;
+                    let fd = if self.noclobber {
+                        self.open_target(&r.target, open_write_noclobber)?
+                    } else {
+                        open_write(&self.word_to_path(&r.target)?, false)?
+                    };
                     dup2_raw(fd, 1)?;
                     dup2_raw(fd, 2)?;
                     if fd != 1 && fd != 2 {
@@ -884,31 +894,31 @@ impl Shell {
 fn here_pipe(content: &str) -> Result<RawFd> {
     let (read_fd, write_fd) = raw_pipe()?;
     let bytes = content.as_bytes();
-    if bytes.len() < 65536 {
-        let mut written = 0;
-        while written < bytes.len() {
-            match write_raw(write_fd, &bytes[written..]) {
-                Ok(n) => written += n,
-                Err(_) => break,
-            }
-        }
-    } else {
-        // SAFETY: grandchild only writes to pipe and exits immediately.
-        if matches!(unsafe { fork() }, Ok(Fork::Child)) {
-            close_raw(read_fd);
-            let mut written = 0;
-            while written < bytes.len() {
-                match write_raw(write_fd, &bytes[written..]) {
-                    Ok(n) => written += n,
-                    Err(_) => break,
-                }
-            }
-            close_raw(write_fd);
-            std::process::exit(0);
-        }
+    // Written ahead only when the pipe takes it all: nothing reads it yet.
+    if bytes.len() <= crate::sys::pipe_capacity(write_fd, bytes.len()) {
+        write_all(write_fd, bytes);
+    // SAFETY: no other thread runs (`fork` joins one left running); the
+    // child only writes and exits.
+    } else if matches!(unsafe { fork() }, Ok(Fork::Child)) {
+        close_raw(read_fd);
+        write_all(write_fd, bytes);
+        close_raw(write_fd);
+        std::process::exit(0);
     }
     close_raw(write_fd);
     Ok(read_fd)
+}
+
+/// Writes all of `bytes` to `fd`, up to the first error other than an
+/// interruption.
+fn write_all(fd: RawFd, mut bytes: &[u8]) {
+    while !bytes.is_empty() {
+        match write_raw(fd, bytes) {
+            Ok(n) => bytes = &bytes[n..],
+            Err(Errno::INTR) => {}
+            Err(_) => break,
+        }
+    }
 }
 
 /// Rebuilds a pipeline's text for job listings (`[1]+  Running  sleep 5`):
@@ -1113,6 +1123,8 @@ impl ExecFailure {
                 "command not found"
             };
             (format!("{name}: {what}"), 127)
+        } else if errno == Errno::ACCESS && std::path::Path::new(name).is_dir() {
+            (format!("{name}: Is a directory"), 126)
         } else if errno == Errno::NOEXEC {
             (
                 format!("{name}: cannot execute binary file: Exec format error"),

@@ -1290,6 +1290,13 @@ pub(crate) fn parse_word(
     in_dquotes: bool,
     aliases: Option<&Rc<Aliases>>,
 ) -> ParseResult<Word> {
+    let decoded;
+    let raw = if raw.contains("$'") {
+        decoded = decode_ansi_c_strings(raw, in_dquotes);
+        &decoded
+    } else {
+        raw
+    };
     let marked;
     let raw = if in_dquotes || !raw.contains('\'') {
         raw
@@ -1303,6 +1310,82 @@ pub(crate) fn parse_word(
     } else {
         Word::Compound(parts)
     })
+}
+
+/// Decodes each `$'...'` of `raw` into quoted text, as the lexer does in
+/// ordinary words; bash decodes them in a `${...}` operand even when the
+/// expansion is in double quotes. One inside `"..."` within the operand
+/// stays as it is.
+fn decode_ansi_c_strings(raw: &str, in_dquotes: bool) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    let mut in_nested_dquotes = false;
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                out.push(c);
+                out.extend(chars.next());
+            }
+            '"' => {
+                in_nested_dquotes = !in_nested_dquotes;
+                out.push(c);
+            }
+            '\'' if !in_dquotes && !in_nested_dquotes => {
+                out.push(c);
+                for c in chars.by_ref() {
+                    out.push(c);
+                    if c == '\'' {
+                        break;
+                    }
+                }
+            }
+            // Parsed again on their own, `$'` in them included.
+            '$' if matches!(chars.peek(), Some('(' | '{')) => {
+                out.push(c);
+                let Some(open) = chars.next() else { break };
+                let close = if open == '(' { ')' } else { '}' };
+                out.push(open);
+                let mut depth = 1usize;
+                for c in chars.by_ref() {
+                    out.push(c);
+                    if c == open {
+                        depth += 1;
+                    } else if c == close {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+            '$' if !in_nested_dquotes && chars.peek() == Some(&'\'') => {
+                chars.next();
+                let mut body = String::new();
+                while let Some(c) = chars.next() {
+                    match c {
+                        '\'' => break,
+                        '\\' => {
+                            body.push(c);
+                            body.extend(chars.next());
+                        }
+                        _ => body.push(c),
+                    }
+                }
+                out.push(QUOTE_START);
+                for c in crate::expand::ansi_c_unescape(&body).chars() {
+                    // A decoded marker byte must not read as a marker.
+                    if u8::try_from(c).is_ok_and(crate::lexer::is_marker) {
+                        out.extend([QUOTE_END, '\\', c, QUOTE_START]);
+                    } else {
+                        out.push(c);
+                    }
+                }
+                out.push(QUOTE_END);
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 /// Replaces the `'` around each single-quoted region of `raw` with

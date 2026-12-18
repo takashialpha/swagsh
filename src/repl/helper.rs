@@ -911,7 +911,7 @@ impl Hinter for ShellHelper {
 
 impl Highlighter for ShellHelper {
     fn highlight<'l>(&self, line: &'l str, pos: usize) -> Cow<'l, str> {
-        let Some(styles) = &self.styles else {
+        let Some(styles) = self.styles.as_ref().filter(|_| !crate::paint::no_color()) else {
             return Cow::Borrowed(line);
         };
         let names = lock(&self.names);
@@ -928,7 +928,7 @@ impl Highlighter for ShellHelper {
 
     fn highlight_hint<'h>(&self, hint: &'h str) -> Cow<'h, str> {
         match &self.styles {
-            Some(styles) if !styles.suggestion.is_empty() => {
+            Some(styles) if !styles.suggestion.is_empty() && !crate::paint::no_color() => {
                 Cow::Owned(format!("{}{hint}\x1b[0m", styles.suggestion))
             }
             _ => Cow::Borrowed(hint),

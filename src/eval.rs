@@ -651,24 +651,26 @@ impl Shell {
     /// `$-`: the letters of the options currently on.
     #[must_use]
     pub fn option_flags(&self) -> String {
+        // In bash's order: `himBHs`, `hxBc`.
         [
             ('a', self.env.allexport),
             ('b', self.notify),
-            ('B', true),
-            ('C', self.noclobber),
             ('e', self.errexit),
-            ('E', self.errtrace),
             ('f', self.noglob),
             ('h', true),
-            ('H', self.histexpand),
             ('i', self.interactive),
             ('m', self.monitor),
             ('n', self.noexec),
-            ('s', self.stdin_input),
-            ('T', self.functrace),
             ('u', self.nounset),
             ('v', self.verbose),
             ('x', self.xtrace),
+            ('B', true),
+            ('C', self.noclobber),
+            ('E', self.errtrace),
+            ('H', self.histexpand),
+            ('T', self.functrace),
+            ('s', self.stdin_input),
+            ('c', self.command_string.is_some()),
         ]
         .iter()
         .filter(|(_, on)| *on)
@@ -773,7 +775,7 @@ impl Shell {
                 echoed = end;
             }
             match next {
-                Ok(Some(program)) => status = self.run_program(&program)?,
+                Ok(Some(program)) => status = self.run_discarding(&program)?,
                 Ok(None) => return Ok(status),
                 Err(error) => {
                     return Err(SyntaxError {
@@ -783,6 +785,31 @@ impl Shell {
                     .into());
                 }
             }
+        }
+    }
+
+    /// [`Shell::run_program`] for a command just read: as in bash, an
+    /// expansion or assignment error drops the rest of it, with status 1,
+    /// and reading goes on with the next.
+    ///
+    /// # Errors
+    ///
+    /// Returns what unwinds further: `break`, `continue`, `return`, an
+    /// interrupt or an interactive `exit`.
+    pub fn run_discarding(&mut self, program: &Program) -> Result<ExitStatus> {
+        match self.run_program(program) {
+            Err(e)
+                if !is_break(&e)
+                    && !is_continue(&e)
+                    && !is_return(&e)
+                    && !is_interrupted(&e)
+                    && !e.is::<ExitRequest>() =>
+            {
+                emit(&e);
+                self.last_status = ExitStatus::FAILURE;
+                Ok(ExitStatus::FAILURE)
+            }
+            other => other,
         }
     }
 
@@ -1034,8 +1061,8 @@ impl Shell {
         // A builtin's failure sets `$?` and the script goes on, as with a program;
         // only `break`/`continue`/`return`/`^C` keep unwinding. Caught inside the
         // closure so the message still goes to this command's `2>`.
-        let result =
-            self.with_redirects(&sc.redirects, special, |shell| match f(shell, &arg_refs) {
+        let result = self.with_redirects(&sc.redirects, special && self.posix, |shell| {
+            match f(shell, &arg_refs) {
                 Err(e) if e.is::<WriteError>() => {
                     emit(format!("{name}: {e}"));
                     Ok(ExitStatus::FAILURE)
@@ -1054,14 +1081,16 @@ impl Shell {
                         },
                         |failed| failed.0,
                     );
-                    // POSIX: a special builtin's error ends a non-interactive shell.
-                    if special && !shell.interactive {
+                    // POSIX (unlike bash's default): a special builtin's error
+                    // ends a non-interactive shell.
+                    if special && shell.posix && !shell.interactive {
                         shell.exit(status.0);
                     }
                     Ok(status)
                 }
                 other => other,
-            });
+            }
+        });
         self.env.restore_temporary(saved_vars);
         result
     }
@@ -1148,12 +1177,12 @@ impl Shell {
 
     /// Applies `redirects` around `f`, saving and restoring only the fds they
     /// replace (each save is a syscall in and two out). A failed redirect
-    /// gives status 1 without running `f`, or an error for a `special`
-    /// builtin, where POSIX makes it fatal.
+    /// gives status 1 without running `f`, or an error when `fatal` (a
+    /// special builtin under POSIX).
     fn with_redirects(
         &mut self,
         redirects: &[Redirect],
-        special: bool,
+        fatal: bool,
         f: impl FnOnce(&mut Self) -> Result<ExitStatus>,
     ) -> Result<ExitStatus> {
         if redirects.is_empty() {
@@ -1176,7 +1205,7 @@ impl Shell {
         self.stdin_redirected |= fds.first() == Some(&0);
         let result = match self.apply_redirects(redirects) {
             Ok(()) => f(self),
-            Err(e) if special => Err(e),
+            Err(e) if fatal => Err(e),
             Err(e) => {
                 self.stdin_redirected = outer_stdin;
                 let _ = restore_fds(saved_fds);

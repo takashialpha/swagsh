@@ -76,7 +76,7 @@ pub fn run(shell: &mut Shell) -> ! {
         }
         first_line += src.matches('\n').count();
         src.clear();
-        if let Err(e) = shell.run_program(&program) {
+        if let Err(e) = shell.run_discarding(&program) {
             fail(shell, &e);
         }
     }

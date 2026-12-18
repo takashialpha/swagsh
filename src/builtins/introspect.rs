@@ -46,9 +46,8 @@ pub struct TypeBuiltin {
     /// Print only the type: "builtin", "function", "file" or nothing
     #[arg(short = 't')]
     type_only: bool,
-    /// Print only the file path a NAME would exec to (silent otherwise)
-    #[arg(short = 'p')]
-    path_only: bool,
+    #[command(flatten)]
+    paths: PathFlags,
     /// List every match for NAME, not just the first
     #[arg(short = 'a')]
     all: bool,
@@ -56,13 +55,27 @@ pub struct TypeBuiltin {
     names: Vec<String>,
 }
 
+/// `type`'s flags that print only paths.
+#[derive(clap::Args)]
+struct PathFlags {
+    /// Print only the file path a NAME would exec to (silent otherwise)
+    #[arg(short = 'p')]
+    path_only: bool,
+    /// Search `$PATH` for each NAME, even one that is a builtin or function
+    #[arg(short = 'P')]
+    force_path: bool,
+}
+
 impl Builtin for TypeBuiltin {
     fn run(self, shell: &mut Shell) -> Result<ExitStatus> {
         let mut status = ExitStatus::SUCCESS;
         for name in &self.names {
             let mut kinds = classify(name, &shell.env);
+            if self.paths.force_path {
+                kinds.retain(|kind| matches!(kind, Kind::File(_)));
+            }
             if kinds.is_empty() {
-                if !self.path_only && !self.type_only {
+                if !self.paths.path_only && !self.paths.force_path && !self.type_only {
                     emit(format!("type: {name}: not found"));
                 }
                 status = ExitStatus::FAILURE;
@@ -73,7 +86,7 @@ impl Builtin for TypeBuiltin {
             }
             for kind in kinds {
                 match kind {
-                    Kind::Keyword | Kind::Builtin | Kind::Function if self.path_only => {}
+                    Kind::Keyword | Kind::Builtin | Kind::Function if self.paths.path_only => {}
                     Kind::Keyword if self.type_only => shell.outln("keyword")?,
                     Kind::Keyword => shell.outln(&format!("{name} is a shell keyword"))?,
                     Kind::Builtin if self.type_only => {
@@ -92,7 +105,7 @@ impl Builtin for TypeBuiltin {
                         let _ = path;
                         shell.outln("file")?;
                     }
-                    Kind::File(path) if self.path_only => {
+                    Kind::File(path) if self.paths.path_only || self.paths.force_path => {
                         shell.outln(&path)?;
                     }
                     Kind::File(path) => {

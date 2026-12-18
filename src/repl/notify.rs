@@ -48,6 +48,7 @@ pub struct Watcher {
     /// Where `SIGCHLD` writes while the watcher runs.
     chld_tx: OwnedFd,
     announced: mpsc::Receiver<Announced>,
+    thread: std::thread::JoinHandle<()>,
 }
 
 /// The jobs a watcher announced: finished, and stopped.
@@ -102,7 +103,7 @@ impl Watcher {
         let stop_rx = Arc::new(stop_rx);
         let thread_stop = Arc::clone(&stop_rx);
         let (tx, announced) = mpsc::channel();
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("notify".to_owned())
             .spawn(move || {
                 let _ = tx.send(watch(jobs, &thread_stop, &chld_rx, printer));
@@ -114,20 +115,25 @@ impl Watcher {
             stop_rx,
             chld_tx,
             announced,
+            thread,
         })
     }
 
     /// Stops the thread, returning the jobs it announced. The wait is bounded:
-    /// if the printer blocks, the thread is left to finish, and its jobs are
-    /// announced again before the next prompt.
+    /// if the printer blocks, the thread is left to finish (before the shell
+    /// next forks), and its jobs are announced again before the next prompt.
     pub fn finish(self) -> Announced {
         notify_sigchld(None);
         drop(self.chld_tx);
         let _ = rustix::io::write(&self.stop, b"x");
         drop(self.stop_rx);
-        self.announced
-            .recv_timeout(Duration::from_millis(200))
-            .unwrap_or_default()
+        if let Ok(announced) = self.announced.recv_timeout(Duration::from_millis(200)) {
+            let _ = self.thread.join();
+            announced
+        } else {
+            crate::sys::leave_running(self.thread);
+            Announced::default()
+        }
     }
 }
 

@@ -263,7 +263,8 @@ pub fn hand_parsed<H: HandParsed>(shell: &mut Shell, args: &[&str]) -> Result<Ex
     if H::HELP_FLAG && args == ["--help"] {
         let color = color(shell);
         shell.out(&H::help().render(color))?;
-        return Ok(ExitStatus::SUCCESS);
+        // bash's status for `--help`, which is no command run.
+        return Ok(ExitStatus(2));
     }
     H::run(shell, args)
 }

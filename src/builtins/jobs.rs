@@ -101,7 +101,9 @@ impl Builtin for FgBuiltin {
                     } else if ws.stopped() {
                         let _ = tcsetpgrp(std::io::stdin(), shell.pgid);
                         shell.restore_terminal();
-                        break ExitStatus(130);
+                        break ExitStatus(
+                            128 + ws.stopping_signal().unwrap_or(crate::jobs::SIGTSTP),
+                        );
                     }
                 }
                 Ok(None) => {}

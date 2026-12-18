@@ -14,7 +14,7 @@
 **A fast, minimal, modern Linux shell. Named after swag, slang for stylish flair.**
 
 [![crates.io](https://img.shields.io/crates/v/swagsh?style=flat-square&color=64b4ff&labelColor=161616)](https://crates.io/crates/swagsh)
-[![License](https://img.shields.io/crates/l/swagsh?style=flat-square&color=64b4ff&labelColor=161616)](LICENSE)
+[![License](https://img.shields.io/crates/l/swagsh?style=flat-square&color=2E8B57&label=license&labelColor=161616&v=2)](LICENSE)
 
 </div>
 

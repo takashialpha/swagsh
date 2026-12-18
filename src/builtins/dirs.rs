@@ -293,7 +293,14 @@ impl Builtin for PushdBuiltin {
                 stack[0].clone()
             }
             Some(dir) => {
-                let dir = expand_tilde(dir, &shell.env).into_owned();
+                let dir = if dir == "-" {
+                    shell
+                        .env
+                        .get("OLDPWD")
+                        .ok_or_else(|| anyhow!("pushd: OLDPWD not set"))?
+                } else {
+                    expand_tilde(dir, &shell.env).into_owned()
+                };
                 change_dir(shell, &dir, false).map_err(|e| anyhow!("pushd: {e}"))?;
                 shell.dir_stack.insert(0, stack[0].clone());
                 print_dirs(shell)?;

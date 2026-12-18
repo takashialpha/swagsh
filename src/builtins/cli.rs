@@ -27,7 +27,8 @@ pub fn dispatch<B: Builtin>(shell: &mut Shell, args: &[&str]) -> Result<ExitStat
         ParsedArgs::Help => {
             let color = super::help::color(shell);
             shell.out(&<B as super::help::Help>::help().render(color))?;
-            Ok(ExitStatus::SUCCESS)
+            // bash's status for `--help`, which is no command run.
+            Ok(ExitStatus(2))
         }
         ParsedArgs::UsageError => Err(super::BuiltinFailed(ExitStatus(2)).into()),
     }

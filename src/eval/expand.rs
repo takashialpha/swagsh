@@ -335,10 +335,10 @@ impl Shell {
     fn expand_cmd_sub(&mut self, cmd: &Command) -> Result<String> {
         let (read_fd, write_fd) = raw_pipe()?;
         self.reap_exited();
-        // SAFETY: fork.
+        // SAFETY: no other thread runs (`fork` joins one left running).
         match unsafe { fork()? } {
             Fork::Child => {
-                // SAFETY: in child, before any allocations.
+                // SAFETY: in the child, first thing after `fork`.
                 unsafe { restore_child_signals(self.interactive || self.monitor) };
                 close_raw(read_fd);
                 let _ = dup2_raw(write_fd, 1);
@@ -368,8 +368,18 @@ impl Shell {
                     }
                 }
                 close_raw(read_fd);
-                if let Ok(Some((_, status))) = waitpid(Some(child), WaitOptions::empty()) {
+                let waited = loop {
+                    match waitpid(Some(child), WaitOptions::empty()) {
+                        Err(Errno::INTR) => {}
+                        other => break other,
+                    }
+                };
+                if let Ok(Some((_, status))) = waited {
                     self.cmdsub_status = crate::jobs::decode_wait_status(status);
+                    // As in bash, `$?` is the substitution's status from here on.
+                    if let Some(status) = self.cmdsub_status {
+                        self.last_status = status;
+                    }
                 }
                 Ok(String::from_utf8_lossy(&output)
                     .trim_end_matches('\n')
@@ -390,10 +400,10 @@ impl Shell {
             (read_fd, write_fd, 1)
         };
         self.reap_exited();
-        // SAFETY: fork.
+        // SAFETY: no other thread runs (`fork` joins one left running).
         match unsafe { fork()? } {
             Fork::Child => {
-                // SAFETY: in child, before any allocations.
+                // SAFETY: in the child, first thing after `fork`.
                 unsafe { restore_child_signals(self.interactive || self.monitor) };
                 close_raw(ours);
                 let _ = dup2_raw(theirs, target);

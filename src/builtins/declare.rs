@@ -327,11 +327,14 @@ impl HandParsed for Export {
 }
 
 fn builtin_export(shell: &mut Shell, args: &[&str]) -> Result<ExitStatus> {
-    let (mut flags, operands) = parse_flags("export", args, "np")?;
+    let (mut flags, operands) = parse_flags("export", args, "fnp")?;
     let remove = args
         .iter()
         .take_while(|a| a.starts_with('-') && **a != "--")
         .any(|a| a.contains('n'));
+    if flags.functions {
+        return export_functions(shell, "export", operands, !remove);
+    }
     if operands.is_empty() && !remove {
         let lines: Vec<String> = shell
             .env
@@ -357,6 +360,12 @@ fn declare(
     operands: &[&str],
     scope: Scope,
 ) -> Result<ExitStatus> {
+    if flags.functions
+        && !operands.is_empty()
+        && let Some(on) = flags.export
+    {
+        return export_functions(shell, cmd, operands, on);
+    }
     if flags.functions || flags.function_names {
         return print_functions(shell, cmd, flags.functions, operands);
     }
@@ -577,6 +586,34 @@ fn posix_line(shell: &Shell, cmd: &str, name: &str) -> String {
 }
 
 /// `declare -f` (`definitions`) or `-F`: the named functions, or all.
+/// `export -f NAME...` (`-nf` when not `on`); with no NAME, every
+/// exported function.
+fn export_functions(shell: &mut Shell, cmd: &str, names: &[&str], on: bool) -> Result<ExitStatus> {
+    if names.is_empty() {
+        let listing: String = shell
+            .env
+            .function_names()
+            .into_iter()
+            .filter(|name| shell.env.is_function_exported(name))
+            .filter_map(|name| {
+                let body = shell.env.get_function(name)?;
+                let definition = crate::unparse::function(name, &body);
+                Some(format!("{definition}\ndeclare -fx {name}\n"))
+            })
+            .collect();
+        shell.out(&listing)?;
+        return Ok(ExitStatus::SUCCESS);
+    }
+    let mut status = ExitStatus::SUCCESS;
+    for &name in names {
+        if !shell.env.export_function(name, on) {
+            emit(format!("{cmd}: {name}: not a function"));
+            status = ExitStatus::FAILURE;
+        }
+    }
+    Ok(status)
+}
+
 fn print_functions(
     shell: &mut Shell,
     cmd: &str,
@@ -606,7 +643,12 @@ fn print_functions(
             let source = crate::unparse::function(name, &body);
             shell.outln(&source)?;
         } else {
-            shell.outln(&format!("declare -f {name}"))?;
+            let x = if shell.env.is_function_exported(name) {
+                "x"
+            } else {
+                ""
+            };
+            shell.outln(&format!("declare -f{x} {name}"))?;
         }
     }
     Ok(status)

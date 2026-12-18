@@ -31,21 +31,56 @@ pub enum Fork {
 }
 
 /// Forks through libc, so `pthread_atfork` handlers run, as in other shells.
+/// A thread left by [`leave_running`] is joined first.
 ///
 /// # Safety
 ///
-/// The child may run only async-signal-safe code until it execs or exits;
-/// every call site starts with [`restore_child_signals`].
+/// No other thread may be running: the child, which goes on to run the
+/// interpreter (allocating, locking stdio), must not inherit a lock that a
+/// thread it no longer has was holding. Every call site starts the child
+/// with [`restore_child_signals`].
 pub unsafe fn fork() -> Result<Fork, Errno> {
     give_back_read_ahead();
-    // SAFETY: `fork` takes no arguments, and the caller upholds the child-side
-    // restriction documented above.
-    match unsafe { libc::fork() } {
+    join_left_running();
+    // Output still buffered would be written again by the child when it
+    // flushes; held locked so nothing is buffered between flush and fork.
+    let mut stdout = std::io::stdout().lock();
+    let _ = std::io::Write::flush(&mut stdout);
+    // SAFETY: `fork` takes no arguments, and the caller upholds the
+    // single-thread rule documented above.
+    let forked = unsafe { libc::fork() };
+    drop(stdout);
+    match forked {
         -1 => Err(last_errno()),
         0 => Ok(Fork::Child),
         // `fork` hands the parent a strictly positive pid, and `from_raw`
         // rejects only zero and negatives, so this branch always succeeds.
         pid => Pid::from_raw(pid).map(Fork::ParentOf).ok_or(Errno::SRCH),
+    }
+}
+
+/// A thread that outlived the wait for it, joined before the next [`fork`].
+static LEFT_RUNNING: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
+
+/// Lets `thread` finish on its own, as long as it is done before the shell
+/// next forks.
+pub fn leave_running(thread: std::thread::JoinHandle<()>) {
+    let older = LEFT_RUNNING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .replace(thread);
+    if let Some(older) = older {
+        let _ = older.join();
+    }
+}
+
+fn join_left_running() {
+    let thread = LEFT_RUNNING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    if let Some(thread) = thread {
+        let _ = thread.join();
     }
 }
 
@@ -173,8 +208,8 @@ pub fn signal_description(signum: c_int) -> String {
 /// only then were they changed: each is a syscall per fork.
 ///
 /// # Safety
-/// Call only in the child right after `fork`, before any async-signal-unsafe
-/// code.
+/// Call only in the child right after [`fork`], before it runs anything
+/// that a signal could interrupt.
 #[inline]
 pub unsafe fn restore_child_signals(interactive: bool) {
     let conditional: &[Signal] = if interactive {
@@ -437,7 +472,12 @@ pub fn strftime_at(format: &str, time: i64) -> String {
     let mut tm: libc::tm = unsafe { core::mem::zeroed() };
     // SAFETY: both pointers are valid for the call.
     if unsafe { libc::localtime_r(&raw const time, &raw mut tm) }.is_null() {
-        return String::new();
+        // Out of range: the epoch instead, as bash shows it.
+        let epoch: libc::time_t = 0;
+        // SAFETY: as above.
+        if unsafe { libc::localtime_r(&raw const epoch, &raw mut tm) }.is_null() {
+            return String::new();
+        }
     }
     let mut buf = [0u8; 256];
     // SAFETY: `buf` is writable for its length, `format` is a C string and
@@ -556,6 +596,19 @@ pub fn wait_readable(fd: RawFd, timeout: Option<std::time::Duration>) -> bool {
 pub fn fd_is_open(fd: RawFd) -> bool {
     // SAFETY: borrowed only for the `fcntl` probe.
     rustix::io::fcntl_getfd(unsafe { BorrowedFd::borrow_raw(fd) }).is_ok()
+}
+
+/// How many bytes pipe `fd` holds unread, raised toward `want` (up to
+/// 1 MiB) where the system allows: limits on pipe memory can leave a new
+/// pipe a single page.
+pub fn pipe_capacity(fd: RawFd, want: usize) -> usize {
+    // SAFETY: borrowed only for the `fcntl` calls; the caller holds `fd` open.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    let have = rustix::pipe::fcntl_getpipe_size(borrowed).unwrap_or(4096);
+    if want <= have {
+        return have;
+    }
+    rustix::pipe::fcntl_setpipe_size(borrowed, want.min(1 << 20)).unwrap_or(have)
 }
 
 /// Creates a new pipe, returning the raw `(read, write)` file descriptors.

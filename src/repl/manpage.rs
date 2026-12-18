@@ -6,8 +6,56 @@
 //! `.TP` or `.PP`, an `.IP "tag"`, or mdoc's `.It Fl l`, then the text
 //! saying what it does.
 
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// How long a helper program (`whatis`, `gzip`) may take before it is
+/// killed: the prompt waits on it.
+const HELPER_TIME: Duration = Duration::from_secs(2);
+
+/// `program` from an absolute directory on `path`: a relative entry would
+/// depend on whatever directory the shell is in.
+fn find_helper(program: &str, path: &str) -> Option<PathBuf> {
+    path.split(':')
+        .filter(|d| d.starts_with('/'))
+        .map(|d| Path::new(d).join(program))
+        .find(|p| p.is_file())
+}
+
+/// What `command` writes to its standard output, if it succeeds within
+/// [`HELPER_TIME`].
+fn output_of(command: &mut Command) -> Option<Vec<u8>> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    // Read alongside the wait, so a full pipe cannot stall the child.
+    let reader = std::thread::spawn(move || {
+        let mut out = Vec::new();
+        stdout.read_to_end(&mut out).map(|_| out)
+    });
+    let deadline = Instant::now() + HELPER_TIME;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                // Its pipe is closed now; the shell forks only with no thread left.
+                let _ = reader.join();
+                return None;
+            }
+        }
+    };
+    let out = reader.join().ok()?.ok()?;
+    status.success().then_some(out)
+}
 
 /// An option of a program.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,23 +129,15 @@ pub fn subcommands(name: &str, path: &str, manpath: Option<&str>) -> Vec<(String
 
 /// Fills in what each of `found` does from `whatis`, found on `path`.
 fn describe(prefix: &str, path: &str, found: &mut std::collections::BTreeMap<String, String>) {
-    let Some(whatis) = path
-        .split(':')
-        .filter(|d| !d.is_empty())
-        .map(|d| Path::new(d).join("whatis"))
-        .find(|p| p.is_file())
-    else {
+    let Some(whatis) = find_helper("whatis", path) else {
         return;
     };
-    let Ok(output) = Command::new(whatis)
-        .args(["-w", "-s", "1", &format!("{prefix}*")])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    else {
+    let mut command = Command::new(whatis);
+    command.args(["-w", "-s", "1", &format!("{prefix}*")]);
+    let Some(output) = output_of(&mut command) else {
         return;
     };
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
+    for line in String::from_utf8_lossy(&output).lines() {
         let Some((page, what)) = line.split_once(" - ") else {
             continue;
         };
@@ -182,6 +222,7 @@ fn man_dirs(path: &str, manpath: Option<&str>) -> Vec<PathBuf> {
     let usual = || {
         let mut dirs: Vec<PathBuf> = path
             .split(':')
+            .filter(|dir| dir.starts_with('/'))
             .filter_map(|dir| Path::new(dir).parent())
             .flat_map(|parent| [parent.join("share/man"), parent.join("man")])
             .collect();
@@ -196,8 +237,10 @@ fn man_dirs(path: &str, manpath: Option<&str>) -> Vec<PathBuf> {
                 .flat_map(|dir| {
                     if dir.is_empty() {
                         usual()
-                    } else {
+                    } else if dir.starts_with('/') {
                         vec![PathBuf::from(dir)]
+                    } else {
+                        Vec::new()
                     }
                 })
                 .collect()
@@ -247,22 +290,9 @@ fn uncompress(page: &Path, path: &str) -> Option<String> {
         Some("bz2") => "bzip2",
         _ => return std::fs::read_to_string(page).ok(),
     };
-    let program = path
-        .split(':')
-        .filter(|d| !d.is_empty())
-        .map(|d| Path::new(d).join(program))
-        .find(|p| p.is_file())?;
-    let output = Command::new(program)
-        .arg("-dc")
-        .arg(page)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    output
-        .status
-        .success()
-        .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    let mut command = Command::new(find_helper(program, path)?);
+    command.arg("-dc").arg(page);
+    output_of(&mut command).map(|out| String::from_utf8_lossy(&out).into_owned())
 }
 
 /// The macros that start a new paragraph or item, ending the text of the

@@ -37,6 +37,9 @@ pub fn decode_wait_status(status: WaitStatus) -> Option<ExitStatus> {
         .or_else(|| status.terminating_signal().map(|sig| ExitStatus(128 + sig)))
 }
 
+/// The signal `^Z` sends, which a stopped job's status counts from.
+pub const SIGTSTP: i32 = 20;
+
 /// How one wait for a child ended.
 #[derive(Debug, Clone, Copy)]
 pub enum Waited {
@@ -144,7 +147,19 @@ impl JobTable {
     }
 
     pub fn remove(&mut self, id: usize) {
-        self.jobs.retain(|j| j.id != id);
+        if let Some(i) = self.jobs.iter().position(|j| j.id == id) {
+            let job = self.jobs.remove(i);
+            self.remember(&job);
+        }
+    }
+
+    /// Keeps the statuses of `job`'s finished processes for `wait PID`.
+    fn remember(&mut self, job: &Job) {
+        let statuses = job.pids.iter().zip(&job.statuses);
+        self.forgotten
+            .extend(statuses.filter_map(|(&p, s)| s.map(|s| (p, s))));
+        let excess = self.forgotten.len().saturating_sub(FORGOTTEN_MAX);
+        self.forgotten.drain(..excess);
     }
 
     /// Drops a foreground job once it has been waited for, unless it was
@@ -204,13 +219,9 @@ impl JobTable {
             .into_iter()
             .partition(|j| matches!(j.state, JobState::Done(_)));
         self.jobs = live;
-        for job in done {
-            let statuses = job.pids.iter().zip(&job.statuses);
-            self.forgotten
-                .extend(statuses.filter_map(|(&p, s)| s.map(|s| (p, s))));
+        for job in &done {
+            self.remember(job);
         }
-        let excess = self.forgotten.len().saturating_sub(FORGOTTEN_MAX);
-        self.forgotten.drain(..excess);
         lines
     }
 
@@ -251,10 +262,14 @@ impl JobTable {
     }
 
     /// The status of `pid` if its job was already reported and removed,
-    /// handed out once.
-    pub fn take_forgotten(&mut self, pid: Pid) -> Option<ExitStatus> {
-        let i = self.forgotten.iter().position(|&(p, _)| p == pid)?;
-        Some(self.forgotten.remove(i).1)
+    /// as often as asked, as in bash.
+    #[must_use]
+    pub fn forgotten(&self, pid: Pid) -> Option<ExitStatus> {
+        self.forgotten
+            .iter()
+            .rev()
+            .find(|&&(p, _)| p == pid)
+            .map(|&(_, s)| s)
     }
 
     pub fn by_pgid_mut(&mut self, pgid: Pid) -> Option<&mut Job> {

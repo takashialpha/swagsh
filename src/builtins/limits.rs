@@ -42,6 +42,9 @@ impl Builtin for UmaskBuiltin {
             !apply_symbolic(!current & 0o777, &spec)? & 0o777
         };
         rustix::process::umask(Mode::from_raw_mode(mask));
+        if self.symbolic {
+            shell.outln(&symbolic_permissions(!mask & 0o777))?;
+        }
         Ok(ExitStatus::SUCCESS)
     }
 }
@@ -256,7 +259,9 @@ impl Help for Ulimit {
                     meaning: "Allow core dumps of any size",
                 },
             ],
-            &["With no RESOURCE, -f (file size). LIMIT can be `unlimited`."],
+            &[
+                "With no RESOURCE, -f (file size). LIMIT can be `unlimited`, or `soft` or `hard` for the current limits.",
+            ],
         )
     }
 }
@@ -310,8 +315,13 @@ fn builtin_ulimit(shell: &mut Shell, args: &[&str]) -> Result<ExitStatus> {
         }
         return Ok(ExitStatus::SUCCESS);
     };
+    let current = getrlimit(limit.resource);
     let new = if value == "unlimited" {
         None
+    } else if value == "soft" {
+        current.current
+    } else if value == "hard" {
+        current.maximum
     } else {
         let n: u64 = value
             .parse()
@@ -321,7 +331,7 @@ fn builtin_ulimit(shell: &mut Shell, args: &[&str]) -> Result<ExitStatus> {
                 .ok_or_else(|| anyhow!("ulimit: {value}: too large"))?,
         )
     };
-    let mut rlimit = getrlimit(limit.resource);
+    let mut rlimit = current;
     // Neither -H nor -S sets both, as in other shells.
     if hard || !soft {
         rlimit.maximum = new;
