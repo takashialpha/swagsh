@@ -113,7 +113,7 @@ pub struct SourceBuiltin {
 /// here, else on `search_path` (`-p`), or `$PATH`.
 fn resolve_source_path(filename: &str, search_path: Option<&str>, shell: &Shell) -> String {
     if filename.contains('/')
-        || std::path::Path::new(filename).exists()
+        || crate::bytes::path(filename).exists()
         || (search_path.is_none() && !shell.shopt.sourcepath)
     {
         return filename.to_owned();
@@ -124,7 +124,7 @@ fn resolve_source_path(filename: &str, search_path: Option<&str>, shell: &Shell)
         .unwrap_or_default();
     for dir in search_path.split(':') {
         let candidate = format!("{dir}/{filename}");
-        if std::path::Path::new(&candidate).exists() {
+        if crate::bytes::path(&candidate).exists() {
             return candidate;
         }
     }
@@ -143,11 +143,8 @@ impl Builtin for SourceBuiltin {
 
     fn run(self, shell: &mut Shell) -> Result<ExitStatus> {
         let resolved = resolve_source_path(&self.filename, self.path.as_deref(), shell);
-        let src = std::fs::read(&resolved)
-            .map(|bytes| {
-                String::from_utf8(bytes)
-                    .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
-            })
+        let src = std::fs::read(crate::bytes::path(&resolved))
+            .map(crate::bytes::decode_owned)
             .map_err(|e| anyhow::anyhow!("source: {resolved}: {}", strerror(e)))?;
 
         // Arguments replace `$@` for this run only; with none, the caller's stay.

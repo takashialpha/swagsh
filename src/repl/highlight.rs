@@ -6,8 +6,6 @@
 //! command is colored by whether it exists, and an argument naming a file
 //! that exists is underlined, as fish does.
 
-use std::path::Path;
-
 /// What a stretch of the line is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -449,9 +447,9 @@ impl Scanner<'_> {
             return false;
         }
         let path = match (text.strip_prefix("~/"), self.lookup.home()) {
-            (Some(rest), Some(home)) => Path::new(home).join(rest),
+            (Some(rest), Some(home)) => crate::bytes::path(home).join(&*crate::bytes::path(rest)),
             _ if text == "~" => return self.lookup.home().is_some(),
-            _ => Path::new(&text).to_path_buf(),
+            _ => crate::bytes::path(&text).into_owned(),
         };
         path.symlink_metadata().is_ok()
     }

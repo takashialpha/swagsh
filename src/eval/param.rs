@@ -92,8 +92,19 @@ impl Shell {
         }
         Ok(match self.expand_param(text, in_quotes)? {
             Expansion::One(s) => s,
+            list @ Expansion::List { .. } if text == "*" => list.into_string(self.star_ifs()),
             list @ Expansion::List { .. } => list.into_string(self.env.get_ref("IFS")),
         })
+    }
+
+    /// The `IFS` that `$*` is joined with: none, so a space, in a
+    /// here-document body, as in bash.
+    fn star_ifs(&self) -> Option<&str> {
+        if self.in_heredoc_body {
+            None
+        } else {
+            self.env.get_ref("IFS")
+        }
     }
 
     /// Expands the body of a `${...}` reference, keeping a list a list.
@@ -154,12 +165,12 @@ impl Shell {
             }
             ParamOp::PrefixStrip { var, pat, greedy } => {
                 let value = self.value_checked(&var)?;
-                let pat = self.expand_param_pattern(pat, in_quotes)?;
+                let pat = self.expand_param_pattern(pat)?;
                 value.map(|s| strip_prefix(s, &pat, greedy))
             }
             ParamOp::SuffixStrip { var, pat, greedy } => {
                 let value = self.value_checked(&var)?;
-                let pat = self.expand_param_pattern(pat, in_quotes)?;
+                let pat = self.expand_param_pattern(pat)?;
                 value.map(|s| strip_suffix(s, &pat, greedy))
             }
             ParamOp::Conditional { var, op, word } => {
@@ -186,7 +197,7 @@ impl Shell {
                 anchor,
             } => {
                 let value = self.value_checked(&var)?;
-                let pat = self.expand_param_pattern(pat, in_quotes)?;
+                let pat = self.expand_param_pattern(pat)?;
                 let pieces = match rep {
                     Some(rep) => self.replacement_pieces(rep, in_quotes)?,
                     None => vec![String::new()],
@@ -196,7 +207,7 @@ impl Shell {
             ParamOp::Transform { var, op } => self.transform(&var, op)?,
             ParamOp::Case { var, to, all, pat } => {
                 let value = self.value_checked(&var)?;
-                let pat = self.expand_param_pattern(pat, in_quotes)?;
+                let pat = self.expand_param_pattern(pat)?;
                 value.map(|s| change_case(s, to, all, &pat))
             }
         })
@@ -284,7 +295,7 @@ impl Shell {
     /// plain, single quotes quote even inside double quotes, and an `&` an
     /// unquoted expansion yields is the match too.
     fn replacement_pieces(&mut self, raw: &str, in_quotes: bool) -> Result<Vec<String>> {
-        if !self.shopt.patsub_replacement || !raw.contains(['&', '$', '`', '\'']) {
+        if !self.shopt.patsub_replacement || !raw.contains(['&', '$', '`', '\'', '\\']) {
             return Ok(vec![self.expand_param_word(raw, in_quotes)?]);
         }
         let mut pieces = Vec::new();
@@ -299,15 +310,28 @@ impl Shell {
                     pending.extend([QUOTE_START, '&', QUOTE_END]);
                     i = next + 1;
                 }
-                '\\' => {
-                    let end = raw[next..]
-                        .chars()
-                        .next()
-                        .map_or(next, |n| next + n.len_utf8());
+                // As in bash, `\\.` is `.` even within `"..."`.
+                '\\' if let Some(escaped) = raw[next..].chars().next() => {
+                    pending.extend([QUOTE_START, escaped, QUOTE_END]);
+                    i = next + escaped.len_utf8();
+                }
+                // Kept whole, for `expand_param_word` to decode.
+                '$' if !dquote && raw[next..].starts_with('\'') => {
+                    let mut end = next + 1;
+                    let mut escaped = false;
+                    for (j, b) in raw.bytes().enumerate().skip(end) {
+                        end = j + 1;
+                        match b {
+                            b'\\' if !escaped => escaped = true,
+                            b'\'' if !escaped => break,
+                            _ => escaped = false,
+                        }
+                    }
                     pending.push_str(&raw[i..end]);
                     i = end;
                 }
-                QUOTE_START | '\'' => {
+                // A `'` within `"..."` is plain.
+                QUOTE_START | '\'' if c == QUOTE_START || !dquote => {
                     let close = if c == '\'' { '\'' } else { QUOTE_END };
                     let end = raw[next..].find(close).map_or(raw.len(), |n| next + n);
                     pending.push(QUOTE_START);
@@ -407,11 +431,13 @@ impl Shell {
         Ok(match self.value_checked(var)? {
             Expansion::One(s) => {
                 // A negative length that ends before the start is an error,
-                // as in bash, when the start is in the string at all.
+                // as in bash, when the start is in the string at all and the
+                // variable is set.
                 if let Some(l) = length.filter(|&l| l < 0) {
                     let len = i64::try_from(s.chars().count()).unwrap_or(i64::MAX);
                     let start = if offset < 0 { len + offset } else { offset };
-                    if (0..=len).contains(&start) && len + l < start {
+                    if (0..=len).contains(&start) && len + l < start && self.lookup(var)?.is_some()
+                    {
                         return Err(anyhow!("{l}: substring expression < 0"));
                     }
                 }
@@ -515,11 +541,12 @@ impl Shell {
 
     /// Expands the pattern of `${var#pattern}` and friends. The pattern stays
     /// active even inside double quotes; only its own quoted parts are literal.
-    fn expand_param_pattern(&mut self, raw: &str, in_quotes: bool) -> Result<String> {
+    fn expand_param_pattern(&mut self, raw: &str) -> Result<String> {
         if is_plain_operand(raw) {
             return Ok(raw.to_owned());
         }
-        let word = parse_word(raw, in_quotes, Some(&self.env.aliases()))?;
+        // As in bash, quotes in the pattern quote even within `"..."`.
+        let word = parse_word(raw, false, Some(&self.env.aliases()))?;
         self.expand_pattern(&word)
     }
 
@@ -644,8 +671,7 @@ impl Shell {
             }
             "@" => self.env.positional_args().join(" "),
             "*" => {
-                let ifs = self.env.get_ref("IFS");
-                let sep = ifs.map_or(" ", |ifs| {
+                let sep = self.star_ifs().map_or(" ", |ifs| {
                     ifs.get(..ifs.chars().next().map_or(0, char::len_utf8))
                         .unwrap_or("")
                 });

@@ -159,12 +159,9 @@ impl Builtin for CommandBuiltin {
             return Ok(ExitStatus::SUCCESS);
         };
 
-        if self.print_word || self.print_verbose {
-            return describe_command(shell, name, self.print_verbose);
-        }
-
+        let describe = self.print_word || self.print_verbose;
         // `command` skips functions, not builtins.
-        if let Some(f) = crate::builtins::lookup_builtin(name) {
+        if !describe && let Some(f) = crate::builtins::lookup_builtin(name) {
             let arg_refs: Vec<&str> = rest.iter().map(String::as_str).collect();
             return f(shell, &arg_refs);
         }
@@ -174,12 +171,34 @@ impl Builtin for CommandBuiltin {
             shell.env.set("PATH", DEFAULT_PATH);
             old
         });
-        let empty_sc = crate::ast::SimpleCmd {
-            words: Vec::new(),
-            redirects: Vec::new(),
-            line: 0,
+        let result = if describe {
+            // As in bash, found if any is.
+            let mut found = false;
+            let mut result = Ok(());
+            for name in &self.command_and_args {
+                match describe_command(shell, name, self.print_verbose) {
+                    Ok(one) => found |= one,
+                    Err(e) => {
+                        result = Err(e);
+                        break;
+                    }
+                }
+            }
+            result.map(|()| {
+                if found {
+                    ExitStatus::SUCCESS
+                } else {
+                    ExitStatus::FAILURE
+                }
+            })
+        } else {
+            let empty_sc = crate::ast::SimpleCmd {
+                words: Vec::new(),
+                redirects: Vec::new(),
+                line: 0,
+            };
+            shell.run_external(&empty_sc, &self.command_and_args, &[])
         };
-        let result = shell.run_external(&empty_sc, &self.command_and_args, &[]);
         if let Some(old) = old_path {
             match old {
                 Some(p) => shell.env.set("PATH", p),
@@ -190,13 +209,14 @@ impl Builtin for CommandBuiltin {
     }
 }
 
-/// `command -v`/`-V`: the first match only; `-v` prints a bare word.
-fn describe_command(shell: &mut Shell, name: &str, verbose: bool) -> Result<ExitStatus> {
+/// `command -v`/`-V` of one name: its first match only; `-v` prints a bare
+/// word. Whether there was one.
+fn describe_command(shell: &mut Shell, name: &str, verbose: bool) -> Result<bool> {
     let Some(kind) = classify(name, &shell.env).into_iter().next() else {
         if verbose {
             emit(format!("command: {name}: not found"));
         }
-        return Ok(ExitStatus::FAILURE);
+        return Ok(false);
     };
     if verbose {
         match kind {
@@ -211,7 +231,7 @@ fn describe_command(shell: &mut Shell, name: &str, verbose: bool) -> Result<Exit
             Kind::File(path) => shell.outln(&path)?,
         }
     }
-    Ok(ExitStatus::SUCCESS)
+    Ok(true)
 }
 
 /// The program `name` runs: itself if it has a `/`, else the first on
@@ -236,7 +256,8 @@ fn find_in_path(name: &str, env: &Env) -> Option<String> {
 
 fn is_executable_file(path: &str) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    std::fs::metadata(crate::bytes::path(path))
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 #[derive(Parser)]

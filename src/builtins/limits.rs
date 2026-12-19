@@ -18,6 +18,9 @@ pub struct UmaskBuiltin {
     /// Show the mask symbolically (`u=rwx,g=rx,o=rx`)
     #[arg(short = 'S')]
     symbolic: bool,
+    /// Show the mask as a `umask` command that sets it again
+    #[arg(short = 'p')]
+    reusable: bool,
     /// An octal mask, or symbolic permissions to allow (`g-w`, `o=`)
     mask: Option<String>,
 }
@@ -26,10 +29,15 @@ impl Builtin for UmaskBuiltin {
     fn run(self, shell: &mut Shell) -> Result<ExitStatus> {
         let current = current_umask();
         let Some(spec) = self.mask else {
-            if self.symbolic {
-                shell.outln(&symbolic_permissions(!current & 0o777))?;
+            let shown = if self.symbolic {
+                symbolic_permissions(!current & 0o777)
             } else {
-                shell.outln(&format!("{current:04o}"))?;
+                format!("{current:04o}")
+            };
+            match (self.reusable, self.symbolic) {
+                (true, true) => shell.outln(&format!("umask -S {shown}"))?,
+                (true, false) => shell.outln(&format!("umask {shown}"))?,
+                (false, _) => shell.outln(&shown)?,
             }
             return Ok(ExitStatus::SUCCESS);
         };

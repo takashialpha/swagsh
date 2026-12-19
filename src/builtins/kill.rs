@@ -271,6 +271,9 @@ impl Builtin for KillBuiltin {
 
         // Job states as they are now: a stopped job needs a `CONT` too.
         shell.reap_exited();
+        // The shell may be signalling itself to death: input `read` took
+        // ahead goes back to the file first, for whoever reads it next.
+        crate::sys::give_back_read_ahead();
         // A target that fails is reported, and the rest are still
         // signalled; as in bash, one success is enough.
         let mut any_sent = false;

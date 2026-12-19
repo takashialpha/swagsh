@@ -14,7 +14,7 @@ fn find_job_by_pid_or_spec(shell: &Shell, spec: &str) -> Option<usize> {
         let id: usize = id_str.parse().ok()?;
         return shell.jobs.iter().find(|j| j.id == id).map(|j| j.id);
     }
-    let raw: i32 = spec.parse().ok()?;
+    let raw: i32 = spec.parse().ok().filter(|&raw| raw > 0)?;
     let pid = Pid::from_raw(raw)?;
     shell
         .jobs
@@ -140,7 +140,19 @@ impl Builtin for WaitBuiltin {
                     continue;
                 }
                 // A reported job's, or a child that is no job (`<(...)`).
-                let pid = spec.parse().ok().and_then(Pid::from_raw);
+                if spec.starts_with('%') {
+                    emit(format!("wait: {spec}: no such job"));
+                    return Ok(ExitStatus(127));
+                }
+                let Ok(raw) = spec.parse::<i32>() else {
+                    emit(format!("wait: `{spec}': not a pid or valid job spec"));
+                    return Ok(ExitStatus::FAILURE);
+                };
+                if raw < 0 {
+                    emit(format!("wait: `{spec}': not a pid or valid job spec"));
+                    return Ok(ExitStatus::FAILURE);
+                }
+                let pid = Pid::from_raw(raw);
                 let status = pid.and_then(|pid| {
                     shell
                         .jobs

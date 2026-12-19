@@ -97,11 +97,15 @@ fn builtin_trap(shell: &mut Shell, args: &[&str]) -> Result<ExitStatus> {
 
 fn set_trap(shell: &mut Shell, action: &str, condition: &str) -> Result<()> {
     let sig = parse_condition(condition)?;
+    shell.parent_traps.clear();
     if sig <= 0 {
         if action == "-" {
             shell.traps.remove(&sig);
         } else {
             shell.traps.insert(sig, action.to_owned());
+        }
+        if sig == 0 {
+            catch_fatal_signals(shell);
         }
         return Ok(());
     }
@@ -128,18 +132,43 @@ fn set_trap(shell: &mut Shell, action: &str, condition: &str) -> Result<()> {
             trap_action()
         }
     };
+    if sig == Signal::CHILD.as_raw() {
+        crate::signal::set_chld_trapped(!action.is_empty() && action != "-");
+    }
     // SAFETY: the shell is single-threaded, and every handler installed here
     // only stores to an atomic.
     unsafe { sigaction_raw(sig, handler) }.map_err(|e| anyhow!("trap: {condition}: {e}"))?;
     Ok(())
 }
 
+/// Gives `HUP`, `INT` and `TERM`, where no trap or inherited ignoring
+/// decides them, the disposition [`default_disposition`] says, now that
+/// the `EXIT` trap changed.
+fn catch_fatal_signals(shell: &mut Shell) {
+    for sig in [Signal::HUP, Signal::INT, Signal::TERM] {
+        let sig = sig.as_raw();
+        if shell.traps.contains_key(&sig) || shell.was_ignored_on_entry(sig) {
+            continue;
+        }
+        let handler = default_disposition(shell, sig);
+        // SAFETY: the shell is single-threaded, and the handler only stores
+        // to an atomic.
+        let _ = unsafe { sigaction_raw(sig, handler) };
+    }
+}
+
 /// What the shell itself uses for `signal` when no trap is set: an
 /// interactive shell catches `INT` and, like any job-control shell, ignores
-/// the terminal stop signals.
+/// the terminal stop signals. A script with an `EXIT` trap catches the
+/// signals that would kill it, to run the trap first.
 fn default_disposition(shell: &Shell, sig: i32) -> SigHandler {
     match Signal::from_named_raw(sig) {
         Some(Signal::INT) if shell.interactive => sig_interrupt_action(),
+        Some(Signal::HUP | Signal::INT | Signal::TERM)
+            if !shell.interactive && shell.traps.get(&0).is_some_and(|a| !a.is_empty()) =>
+        {
+            crate::signal::fatal_action()
+        }
         Some(Signal::TTOU | Signal::TTIN | Signal::TSTP) if shell.interactive || shell.monitor => {
             SigHandler::Ignore
         }
@@ -186,8 +215,12 @@ fn print_traps(shell: &mut Shell, conditions: Option<&[&str]>) -> Result<ExitSta
                 .collect::<Result<Vec<_>>>()
         })
         .transpose()?;
-    let traps: Vec<(i32, String)> = shell
-        .traps
+    let listed = if shell.parent_traps.is_empty() {
+        &shell.traps
+    } else {
+        &shell.parent_traps
+    };
+    let traps: Vec<(i32, String)> = listed
         .iter()
         .filter(|(sig, _)| wanted.as_ref().is_none_or(|w| w.contains(sig)))
         .map(|(&sig, action)| (sig, action.clone()))

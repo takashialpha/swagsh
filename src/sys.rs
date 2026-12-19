@@ -294,7 +294,7 @@ pub fn home_dir_of(user: &str) -> Option<String> {
         // SAFETY: on success `pw_dir` points at a NUL-terminated string
         // inside `buf`, which is still alive here.
         let dir = unsafe { CStr::from_ptr(pwd.pw_dir) };
-        return Some(dir.to_string_lossy().into_owned());
+        return Some(crate::bytes::decode(dir.to_bytes()).into_owned());
     }
 }
 
@@ -521,12 +521,27 @@ pub fn format_float(spec: &str, value: f64) -> Option<String> {
     }
 }
 
+/// `fd` borrowed for one call; `BADF` for a negative number, which a
+/// `BorrowedFd` cannot hold. A descriptor that is not open makes the call
+/// it is lent to fail.
+const fn borrow(fd: RawFd) -> Result<BorrowedFd<'static>, Errno> {
+    if fd < 0 {
+        return Err(Errno::BADF);
+    }
+    // SAFETY: lent only to the one call at hand, which reports `BADF` for a
+    // descriptor that is not open; nothing here takes ownership or closes it.
+    Ok(unsafe { BorrowedFd::borrow_raw(fd) })
+}
+
 /// Duplicates `oldfd` onto `newfd` (`dup2` semantics).
 #[inline]
 pub fn dup2_raw(oldfd: RawFd, newfd: RawFd) -> rustix::io::Result<()> {
     give_back_read_ahead_of(&[oldfd, newfd]);
-    // SAFETY: both fds are valid at every call site.
-    let src = unsafe { BorrowedFd::borrow_raw(oldfd) };
+    let src = borrow(oldfd)?;
+    if newfd < 0 {
+        return Err(Errno::BADF);
+    }
+    move_saved_copy_from(newfd);
     // SAFETY: the caller owns `newfd`; `ManuallyDrop` keeps it from closing here.
     let dst = unsafe { OwnedFd::from_raw_fd(newfd) };
     let mut dst = std::mem::ManuallyDrop::new(dst);
@@ -535,7 +550,11 @@ pub fn dup2_raw(oldfd: RawFd, newfd: RawFd) -> rustix::io::Result<()> {
 
 #[inline]
 pub fn close_raw(fd: RawFd) {
+    if fd < 0 {
+        return;
+    }
     give_back_read_ahead_of(&[fd]);
+    move_saved_copy_from(fd);
     // SAFETY: transferring ownership to OwnedFd so it closes on drop.
     let _ = unsafe { OwnedFd::from_raw_fd(fd) };
 }
@@ -543,18 +562,13 @@ pub fn close_raw(fd: RawFd) {
 /// Whether `fd` is a terminal.
 #[must_use]
 pub fn fd_is_tty(fd: RawFd) -> bool {
-    // SAFETY: the descriptor is only borrowed for the `isatty` query; nothing
-    // here takes ownership of it or closes it.
-    rustix::termios::isatty(unsafe { BorrowedFd::borrow_raw(fd) })
+    borrow(fd).is_ok_and(rustix::termios::isatty)
 }
 
 /// Closes `fd` if it is open. [`close_raw`] aborts the process on a
 /// descriptor that is not (`exec 3>&-` with no fd 3).
 pub fn close_if_open(fd: RawFd) {
-    // SAFETY: borrowed only for the fcntl probe; ownership is not taken
-    // here, and `close_raw` below re-derives its own owned handle.
-    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-    if rustix::io::fcntl_getfd(borrowed).is_ok() {
+    if borrow(fd).is_ok_and(|b| rustix::io::fcntl_getfd(b).is_ok()) {
         close_raw(fd);
     }
 }
@@ -578,9 +592,10 @@ pub fn stdin_to_dev_null() {
 /// `timeout`; `None` waits as long as it takes.
 pub fn wait_readable(fd: RawFd, timeout: Option<std::time::Duration>) -> bool {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
-    // SAFETY: borrowed only for the `poll` call; one that is not open is
-    // reported as ready, and the read after it fails.
-    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    // One that is not open is reported as ready, and the read after it fails.
+    let Ok(borrowed) = borrow(fd) else {
+        return true;
+    };
     let mut fds = [PollFd::new(&borrowed, PollFlags::IN)];
     let timeout = timeout.and_then(|t| Timespec::try_from(t).ok());
     loop {
@@ -594,16 +609,16 @@ pub fn wait_readable(fd: RawFd, timeout: Option<std::time::Duration>) -> bool {
 
 /// Whether `fd` is an open descriptor.
 pub fn fd_is_open(fd: RawFd) -> bool {
-    // SAFETY: borrowed only for the `fcntl` probe.
-    rustix::io::fcntl_getfd(unsafe { BorrowedFd::borrow_raw(fd) }).is_ok()
+    borrow(fd).is_ok_and(|b| rustix::io::fcntl_getfd(b).is_ok())
 }
 
 /// How many bytes pipe `fd` holds unread, raised toward `want` (up to
 /// 1 MiB) where the system allows: limits on pipe memory can leave a new
 /// pipe a single page.
 pub fn pipe_capacity(fd: RawFd, want: usize) -> usize {
-    // SAFETY: borrowed only for the `fcntl` calls; the caller holds `fd` open.
-    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    let Ok(borrowed) = borrow(fd) else {
+        return 0;
+    };
     let have = rustix::pipe::fcntl_getpipe_size(borrowed).unwrap_or(4096);
     if want <= have {
         return have;
@@ -631,27 +646,22 @@ fn above_standard(fd: OwnedFd) -> rustix::io::Result<RawFd> {
 
 /// Reads from `fd` into `buf`.
 pub fn read_raw(fd: RawFd, buf: &mut [u8]) -> rustix::io::Result<usize> {
-    // SAFETY: the descriptor is only borrowed for the one `read` call, and
-    // nothing closes it meanwhile; one that is not open just fails.
-    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-    read(borrowed, buf)
+    read(borrow(fd)?, buf)
 }
 
 /// A copy of `fd` on the lowest free descriptor from `min` up, which
 /// programs the shell runs inherit.
 pub fn dup_at_least(fd: RawFd, min: RawFd) -> rustix::io::Result<RawFd> {
-    // SAFETY: as in `read_raw`.
-    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-    let fd = fcntl_dupfd_cloexec(borrowed, min)?;
+    let fd = fcntl_dupfd_cloexec(borrow(fd)?, min)?;
     rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::empty())?;
     Ok(fd.into_raw_fd())
 }
 
 /// Marks `fd` close-on-exec, so programs the shell runs do not inherit it.
 pub fn set_cloexec(fd: RawFd) {
-    // SAFETY: as in `read_raw`.
-    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-    let _ = rustix::io::fcntl_setfd(borrowed, rustix::io::FdFlags::CLOEXEC);
+    if let Ok(borrowed) = borrow(fd) {
+        let _ = rustix::io::fcntl_setfd(borrowed, rustix::io::FdFlags::CLOEXEC);
+    }
 }
 
 /// Input `read` took from a file past the end of the line it wanted.
@@ -745,8 +755,9 @@ pub fn read_buffered(
 /// Moves `fd`'s file offset back by `n` bytes. False if it cannot seek (a
 /// pipe or terminal).
 pub fn seek_back(fd: RawFd, n: usize) -> bool {
-    // SAFETY: as in `read_raw`.
-    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    let Ok(borrowed) = borrow(fd) else {
+        return false;
+    };
     let Ok(n) = i64::try_from(n) else {
         return false;
     };
@@ -755,9 +766,7 @@ pub fn seek_back(fd: RawFd, n: usize) -> bool {
 
 /// Writes `buf` to `fd`.
 pub fn write_raw(fd: RawFd, buf: &[u8]) -> rustix::io::Result<usize> {
-    // SAFETY: fd is a valid open pipe write-end at every call site.
-    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-    write(borrowed, buf)
+    write(borrow(fd)?, buf)
 }
 
 /// Opens `path` for writing, truncating unless `append` is set.
@@ -807,30 +816,62 @@ pub fn open_read(path: &std::path::Path) -> Result<RawFd> {
     Ok(fd.into_raw_fd())
 }
 
-/// Duplicates `fd` onto a fresh, close-on-exec descriptor.
-pub fn dup_save(fd: RawFd) -> rustix::io::Result<RawFd> {
-    // SAFETY: borrowed only for the `fcntl` call, which reports `BADF`
-    // rather than misbehaving if `fd` is not open.
-    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-    let duped = fcntl_dupfd_cloexec(borrowed, 10)?;
-    Ok(duped.into_raw_fd())
+std::thread_local! {
+    /// Where each copy [`save_fds`] made is now, by slot: `None` once
+    /// restored.
+    static SAVED_COPIES: std::cell::RefCell<Vec<Option<RawFd>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Saves a copy of each fd in `fds`, returning `(original, saved)` pairs. A
-/// descriptor that is not open is recorded as `None`, so restoring closes
-/// whatever a redirect opened there.
-pub fn save_fds(fds: &[RawFd]) -> Result<Vec<(RawFd, Option<RawFd>)>> {
-    let mut saved = Vec::with_capacity(fds.len());
+/// Moves a copy [`save_fds`] made away from `fd`, which a redirect is
+/// about to take (`{ exec 10>f; } 2>&-` with stderr saved on 10): it
+/// would be lost, and the descriptor it saved with it.
+fn move_saved_copy_from(fd: RawFd) {
+    if fd < 10 {
+        return;
+    }
+    SAVED_COPIES.with_borrow_mut(|copies| {
+        for copy in copies.iter_mut().filter(|c| **c == Some(fd)) {
+            if let Ok(moved) = borrow(fd).and_then(|b| fcntl_dupfd_cloexec(b, 10)) {
+                *copy = Some(moved.into_raw_fd());
+            }
+        }
+    });
+}
+
+/// Descriptors [`save_fds`] saved, for [`restore_fds`] to put back.
+#[must_use]
+pub struct SavedFds(Vec<(RawFd, Option<usize>)>);
+
+/// Saves a copy of each fd in `fds`, for [`restore_fds`]. A descriptor
+/// that is not open is recorded as such, so restoring closes whatever a
+/// redirect opened there. The copies go above every fd in `fds`, so that
+/// none of them lands where a redirect is about to go.
+///
+/// # Errors
+///
+/// Returns an error if a copy cannot be made (too many open files).
+pub fn save_fds(fds: &[RawFd]) -> Result<SavedFds> {
+    let above = fds.iter().max().map_or(10, |&max| (max + 1).max(10));
+    let mut saved = SavedFds(Vec::with_capacity(fds.len()));
     for &fd in fds {
-        match dup_save(fd) {
-            Ok(saved_fd) => saved.push((fd, Some(saved_fd))),
-            Err(Errno::BADF) => saved.push((fd, None)),
-            Err(e) => {
-                for (_, s) in saved {
-                    if let Some(s) = s {
-                        close_raw(s);
+        match borrow(fd).and_then(|b| fcntl_dupfd_cloexec(b, above)) {
+            Ok(copy) => {
+                let slot = SAVED_COPIES.with_borrow_mut(|copies| {
+                    let copy = Some(copy.into_raw_fd());
+                    if let Some(free) = copies.iter().position(Option::is_none) {
+                        copies[free] = copy;
+                        free
+                    } else {
+                        copies.push(copy);
+                        copies.len() - 1
                     }
-                }
+                });
+                saved.0.push((fd, Some(slot)));
+            }
+            Err(Errno::BADF) => saved.0.push((fd, None)),
+            Err(e) => {
+                let _ = restore_fds(saved);
                 return Err(e.into());
             }
         }
@@ -838,20 +879,30 @@ pub fn save_fds(fds: &[RawFd]) -> Result<Vec<(RawFd, Option<RawFd>)>> {
     Ok(saved)
 }
 
-/// Restores each `(original, saved)` fd pair produced by [`save_fds`],
-/// closing the saved copy afterwards, or closing `original` if it was not
-/// open when saved.
-pub fn restore_fds(saved: Vec<(RawFd, Option<RawFd>)>) -> Result<()> {
-    for (original, saved_fd) in saved {
-        match saved_fd {
-            Some(saved_fd) => {
-                dup2_raw(saved_fd, original)?;
-                close_raw(saved_fd);
-            }
-            None => close_if_open(original),
+/// Puts back each descriptor [`save_fds`] saved, closing its copy, or
+/// closes it if it was not open then. Goes on past a failure.
+///
+/// # Errors
+///
+/// Returns the first error.
+pub fn restore_fds(saved: SavedFds) -> Result<()> {
+    let mut result = Ok(());
+    for (original, slot) in saved.0 {
+        let Some(slot) = slot else {
+            close_if_open(original);
+            continue;
+        };
+        let copy =
+            SAVED_COPIES.with_borrow_mut(|copies| copies.get_mut(slot).and_then(Option::take));
+        let Some(copy) = copy else { continue };
+        if let Err(e) = dup2_raw(copy, original)
+            && result.is_ok()
+        {
+            result = Err(e.into());
         }
+        close_raw(copy);
     }
-    Ok(())
+    result
 }
 
 /// Sets a variable in the process environment, which programs the shell
@@ -865,7 +916,7 @@ pub fn set_process_var(name: &str, value: &str) {
     // SAFETY: the shell is single-threaded, so nothing reads the
     // environment concurrently; the name and value were checked above, as
     // `set_var` panics on what it cannot store.
-    unsafe { std::env::set_var(name, value) }
+    unsafe { std::env::set_var(name, crate::bytes::to_os(value)) }
 }
 
 /// Removes a variable from the process environment.

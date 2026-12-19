@@ -4,6 +4,7 @@
 pub mod ast;
 pub mod brace;
 pub(crate) mod builtins;
+pub mod bytes;
 pub mod cli;
 pub(crate) mod collate;
 pub mod env;

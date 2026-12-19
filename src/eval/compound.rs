@@ -360,7 +360,10 @@ impl Shell {
                     };
                     self.exit(status.0);
                 }
-                Fork::ParentOf(child) => return self.wait_for_pid(child),
+                Fork::ParentOf(child) => {
+                    self.forked(child);
+                    return self.wait_for_pid(child);
+                }
             }
         }
         self.run_list(&gc.body)

@@ -276,6 +276,11 @@ impl JobTable {
         self.jobs.iter_mut().find(|j| j.pgid == pgid)
     }
 
+    /// The job `pid` is one of the processes of.
+    pub fn by_pid_mut(&mut self, pid: Pid) -> Option<&mut Job> {
+        self.jobs.iter_mut().find(|j| j.pids.contains(&pid))
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &Job> {
         self.jobs.iter()
     }

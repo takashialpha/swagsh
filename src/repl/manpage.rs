@@ -27,12 +27,17 @@ fn find_helper(program: &str, path: &str) -> Option<PathBuf> {
 /// What `command` writes to its standard output, if it succeeds within
 /// [`HELPER_TIME`].
 fn output_of(command: &mut Command) -> Option<Vec<u8>> {
+    use std::os::unix::process::CommandExt as _;
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
+        // Its own group, so a timeout ends what it started too, which
+        // could hold the pipe open.
+        .process_group(0)
         .spawn()
         .ok()?;
+    let group = rustix::process::Pid::from_child(&child);
     let mut stdout = child.stdout.take()?;
     // Read alongside the wait, so a full pipe cannot stall the child.
     let reader = std::thread::spawn(move || {
@@ -40,21 +45,25 @@ fn output_of(command: &mut Command) -> Option<Vec<u8>> {
         stdout.read_to_end(&mut out).map(|_| out)
     });
     let deadline = Instant::now() + HELPER_TIME;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                // Its pipe is closed now; the shell forks only with no thread left.
-                let _ = reader.join();
-                return None;
-            }
+    let mut status = None;
+    while Instant::now() < deadline {
+        if status.is_none() {
+            status = child.try_wait().ok().flatten();
         }
-    };
+        if status.is_some() && reader.is_finished() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if status.is_none() || !reader.is_finished() {
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+        let _ = child.wait();
+        // Its pipe is closed now; the shell forks only with no thread left.
+        let _ = reader.join();
+        return None;
+    }
     let out = reader.join().ok()?.ok()?;
-    status.success().then_some(out)
+    status.is_some_and(|s| s.success()).then_some(out)
 }
 
 /// An option of a program.

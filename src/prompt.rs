@@ -269,7 +269,7 @@ pub fn current_dir_display(env: &Env) -> String {
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| std::path::PathBuf::from("?"));
 
-    let s = cwd.to_string_lossy().into_owned();
+    let s = crate::bytes::from_os(cwd.as_os_str()).into_owned();
     let home = env.get_or_empty("HOME");
 
     if home.is_empty() {

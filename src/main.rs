@@ -13,7 +13,7 @@ use swagsh::{parser, repl, signal, stdin_script};
 fn main() -> Result<()> {
     swagsh::mark_stack_start();
     signal::reset_sigpipe();
-    let mut process_args = std::env::args_os().map(|a| a.to_string_lossy().into_owned());
+    let mut process_args = std::env::args_os().map(swagsh::bytes::from_os_owned);
     let argv0 = process_args.next().unwrap_or_default();
     let (cli_args, set_options) = split_set_options(process_args);
     let cli = Cli::parse_from(std::iter::once(argv0.clone()).chain(cli_args));
@@ -46,7 +46,7 @@ fn main() -> Result<()> {
     if env.get("SHELL").is_none_or(|s| s.is_empty())
         && let Ok(exe) = std::env::current_exe()
     {
-        env.export("SHELL", exe.to_string_lossy());
+        env.export("SHELL", swagsh::bytes::from_os(exe.as_os_str()));
     }
 
     if let Some(cmd) = &cli.command {
@@ -61,10 +61,11 @@ fn main() -> Result<()> {
         let mut shell = Shell::new(env, false);
         shell.arg0 = dollar_zero.unwrap_or(shell.arg0);
         shell.script = true;
-        shell.sources.push(path.to_string_lossy().into());
+        shell
+            .sources
+            .push(swagsh::bytes::from_os(path.as_os_str()).into());
         let src = match std::fs::read(path) {
-            Ok(bytes) => String::from_utf8(bytes)
-                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+            Ok(bytes) => swagsh::bytes::decode_owned(bytes),
             Err(e) => {
                 let status = if e.kind() == std::io::ErrorKind::NotFound {
                     127

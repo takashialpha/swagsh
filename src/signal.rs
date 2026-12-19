@@ -23,6 +23,38 @@ pub const fn sig_interrupt_action() -> SigHandler {
     SigHandler::Handler(handle_sigint)
 }
 
+/// A signal that would have killed the shell outright, caught only so that
+/// an `EXIT` trap runs first; see [`fatal_action`].
+static FATAL: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn handle_fatal(signum: core::ffi::c_int) {
+    FATAL.store(signum, Ordering::SeqCst);
+}
+
+/// What a script with an `EXIT` trap does on `HUP`, `INT` or `TERM` it has
+/// no trap for: note it, for the shell to run the trap and then die of it,
+/// as bash does.
+#[must_use]
+pub const fn fatal_action() -> SigHandler {
+    SigHandler::Handler(handle_fatal)
+}
+
+/// The signal [`fatal_action`] caught, if one has.
+pub fn fatal_signal() -> Option<i32> {
+    match FATAL.load(Ordering::SeqCst) {
+        0 => None,
+        sig => Some(sig),
+    }
+}
+
+/// [`fatal_signal`], cleared: the trap that runs next must not find it.
+pub fn take_fatal_signal() -> Option<i32> {
+    match FATAL.swap(0, Ordering::SeqCst) {
+        0 => None,
+        sig => Some(sig),
+    }
+}
+
 /// Set by [`handle_sighup`]: the terminal hung up.
 static HUNG_UP: AtomicBool = AtomicBool::new(false);
 
@@ -88,7 +120,19 @@ pub fn take_pending_traps() -> u64 {
 /// nowhere.
 static SIGCHLD_PIPE: AtomicI32 = AtomicI32::new(-1);
 
-extern "C" fn handle_sigchld(_signum: core::ffi::c_int) {
+/// Whether `SIGCHLD` has a `trap` action, which [`handle_sigchld`] must
+/// run too, and which [`notify_sigchld`] puts back.
+static CHLD_TRAPPED: AtomicBool = AtomicBool::new(false);
+
+/// Records whether `SIGCHLD` has a `trap` action.
+pub fn set_chld_trapped(trapped: bool) {
+    CHLD_TRAPPED.store(trapped, Ordering::SeqCst);
+}
+
+extern "C" fn handle_sigchld(signum: core::ffi::c_int) {
+    if CHLD_TRAPPED.load(Ordering::SeqCst) {
+        handle_trapped(signum);
+    }
     let fd = SIGCHLD_PIPE.load(Ordering::SeqCst);
     if fd >= 0 {
         // A write to a non-blocking pipe is async-signal-safe; a full pipe
@@ -98,12 +142,14 @@ extern "C" fn handle_sigchld(_signum: core::ffi::c_int) {
 }
 
 /// Makes every `SIGCHLD` write a byte to `fd`, a non-blocking pipe, or with
-/// `None`, restores the default disposition. For waiting on children
+/// `None`, restores the disposition `trap` gave it. For waiting on children
 /// alongside other descriptors.
 pub fn notify_sigchld(fd: Option<RawFd>) {
     SIGCHLD_PIPE.store(fd.unwrap_or(-1), Ordering::SeqCst);
     let handler = if fd.is_some() {
         SigHandler::Handler(handle_sigchld)
+    } else if CHLD_TRAPPED.load(Ordering::SeqCst) {
+        trap_action()
     } else {
         SigHandler::Default
     };

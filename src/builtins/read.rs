@@ -7,7 +7,7 @@ use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr
 use crate::errfmt::strerror;
 use crate::eval::{ExpandedAssign, ExpandedValue, Shell};
 use crate::jobs::ExitStatus;
-use crate::sys::{fd_is_open, read_buffered, read_raw, wait_readable};
+use crate::sys::{fd_is_open, fd_is_tty, read_buffered, read_raw, wait_readable};
 use rustix::fd::RawFd;
 use std::time::{Duration, Instant};
 
@@ -46,8 +46,10 @@ impl Drop for EchoGuard {
 /// reader needs. Unless `raw`, a backslash before `delim` escapes it, and
 /// both are dropped. Also returns whether `delim` was seen, rather than the
 /// end of input. Invalid UTF-8 becomes U+FFFD.
+/// What follows a NUL byte in the line is dropped, as in bash's `mapfile`.
 pub(super) fn read_until_delim(fd: RawFd, delim: u8, raw: bool) -> std::io::Result<(String, bool)> {
     let mut reader = LineReader::new(Some(delim), raw, None);
+    reader.nul = Nul::Ends;
     let end = reader.read(fd, None)?;
     Ok((reader.text(), end == End::Done))
 }
@@ -71,6 +73,22 @@ struct LineReader {
     chars: usize,
     /// Continuation bytes the character being read still needs.
     pending: usize,
+    /// The last byte was a backslash escaping the next (without `-r`), so
+    /// it counts toward no `-n` limit.
+    escaped: bool,
+    /// What a NUL byte that is not the delimiter does.
+    nul: Nul,
+}
+
+/// What a NUL byte in a line does, which no shell value can hold.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Nul {
+    /// It is left out (`read`).
+    Dropped,
+    /// It ends what is kept of the line (`mapfile`).
+    Ends,
+    /// One has ended it.
+    Ended,
 }
 
 impl LineReader {
@@ -82,22 +100,41 @@ impl LineReader {
             out: Vec::new(),
             chars: 0,
             pending: 0,
+            escaped: false,
+            nul: Nul::Dropped,
         }
     }
 
     /// Takes bytes from `block`: how many it used, once it is done.
     fn take(&mut self, block: &[u8]) -> Option<usize> {
         for (i, &b) in block.iter().enumerate() {
+            if self.escaped && b == b'\n' && self.delim != Some(b'\n') {
+                // A line continuation, even where newline ends nothing.
+                self.out.pop();
+                self.escaped = false;
+                continue;
+            }
             if Some(b) == self.delim {
-                // Escaped by an odd run of backslashes: `a\` is no escape.
-                let run = self.out.iter().rev().take_while(|&&c| c == b'\\').count();
-                if self.raw || run % 2 == 0 {
+                if !self.escaped {
                     return Some(i + 1);
                 }
                 self.out.pop();
+                self.escaped = false;
+                continue;
+            }
+            // A shell value cannot hold NUL: bash leaves it out.
+            if b == 0 && self.nul == Nul::Ends {
+                self.nul = Nul::Ended;
+            }
+            if b == 0 || self.nul == Nul::Ended {
                 continue;
             }
             self.out.push(b);
+            if !self.raw && !self.escaped && b == b'\\' {
+                self.escaped = true;
+                continue;
+            }
+            self.escaped = false;
             if self.pending > 0 {
                 self.pending -= 1;
             } else {
@@ -140,6 +177,9 @@ impl LineReader {
             match read_raw(fd, &mut byte) {
                 Ok(0) => return Ok(End::Eof),
                 Ok(_) if self.take(&byte).is_some() => return Ok(End::Done),
+                Err(rustix::io::Errno::INTR) if crate::signal::fatal_signal().is_some() => {
+                    return Err(rustix::io::Errno::INTR.into());
+                }
                 Ok(_) | Err(rustix::io::Errno::INTR) => {}
                 Err(e) => return Err(e.into()),
             }
@@ -147,8 +187,7 @@ impl LineReader {
     }
 
     fn text(&self) -> String {
-        String::from_utf8(self.out.clone())
-            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+        crate::bytes::decode(&self.out).into_owned()
     }
 }
 
@@ -263,7 +302,7 @@ pub struct ReadBuiltin {
     exact_chars: Option<String>,
     /// Give up after TIMEOUT seconds (status above 128); with 0, only
     /// report whether input is waiting
-    #[arg(short = 't', value_name = "TIMEOUT")]
+    #[arg(short = 't', value_name = "TIMEOUT", allow_hyphen_values = true)]
     timeout: Option<String>,
     /// Read from file descriptor FD instead of standard input
     #[arg(short = 'u', value_name = "FD")]
@@ -334,11 +373,7 @@ impl Builtin for ReadBuiltin {
             .timeout
             .as_deref()
             .map(|t| {
-                t.parse::<f64>()
-                    .ok()
-                    .filter(|t| t.is_finite() && *t >= 0.0)
-                    .map(Duration::from_secs_f64)
-                    .ok_or_else(|| anyhow!("read: {t}: invalid timeout specification"))
+                parse_timeout(t).ok_or_else(|| anyhow!("read: {t}: invalid timeout specification"))
             })
             .transpose()?;
         if timeout == Some(Duration::ZERO) {
@@ -349,16 +384,16 @@ impl Builtin for ReadBuiltin {
             });
         }
 
-        if let Some(prompt) = &self.prompt {
+        if let Some(prompt) = self.prompt.as_ref().filter(|_| fd_is_tty(fd)) {
             eprint!("{prompt}");
             let _ = std::io::stderr().flush();
         }
 
         let echo_guard = self.silent.then(EchoGuard::disable);
         let mut reader = LineReader::new((!exact).then_some(delim), self.raw, max_chars);
-        let end = reader
-            .read(fd, timeout.map(|t| Instant::now() + t))
-            .map_err(|e| anyhow!("read: {}", strerror(e)))?;
+        let end = reader.read(fd, timeout.and_then(|t| Instant::now().checked_add(t)));
+        shell.die_if_signalled();
+        let end = end.map_err(|e| anyhow!("read: {}", strerror(e)))?;
         let line = reader.text();
         if echo_guard.is_some_and(|g| g.is_active()) {
             shell.outln("")?;
@@ -400,7 +435,9 @@ impl Builtin for ReadBuiltin {
         };
         let fields = match self.names.as_slice() {
             [] => vec![("REPLY", whole(&line))],
-            [first, ..] if exact => vec![(first.as_str(), whole(&line))],
+            [first, rest @ ..] if exact => std::iter::once((first.as_str(), whole(&line)))
+                .chain(rest.iter().map(|name| (name.as_str(), String::new())))
+                .collect(),
             names => names
                 .iter()
                 .map(String::as_str)
@@ -414,4 +451,16 @@ impl Builtin for ReadBuiltin {
         }
         Ok(status)
     }
+}
+
+/// `read -t`'s seconds, which bash takes only as plain decimals (`2`,
+/// `0.5`); one too long to wait out is waited for without end.
+fn parse_timeout(text: &str) -> Option<Duration> {
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
+    if whole.len() + fraction.len() == 0 || !digits(whole) || !digits(fraction) {
+        return None;
+    }
+    let seconds: f64 = text.parse().ok()?;
+    Some(Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX))
 }

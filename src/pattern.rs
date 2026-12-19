@@ -79,6 +79,52 @@ pub fn ext_match(pattern: &str, text: &str, nocase: bool) -> Option<bool> {
     Some(m.ends(&nodes, 0)[t.len()])
 }
 
+/// The leftmost non-empty match of extended pattern `pattern` in `text`
+/// from byte `from`, the longest there, as byte offsets; with `anchored`,
+/// the longest match at `from`, empty or not. `None` if there is none;
+/// `Err` if the pattern is not well formed.
+///
+/// One matcher serves every start, so what a group matches from a
+/// position is worked out once, not again for each start before it.
+pub fn ext_search(
+    pattern: &str,
+    text: &str,
+    from: usize,
+    anchored: bool,
+) -> Result<Option<(usize, usize)>, ()> {
+    let p: Vec<char> = pattern.chars().collect();
+    let (nodes, end) = parse(&p, 0, false).ok_or(())?;
+    if end != p.len() {
+        return Err(());
+    }
+    let offsets: Vec<usize> = text
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain([text.len()])
+        .collect();
+    let t: Vec<char> = text.chars().collect();
+    let m = Matcher {
+        p: &p,
+        t: &t,
+        nocase: false,
+        groups: RefCell::default(),
+    };
+    let first = offsets.partition_point(|&o| o < from);
+    let last = if anchored {
+        first
+    } else {
+        t.len().saturating_sub(1)
+    };
+    for start in first..=last {
+        if let Some(end) = m.ends(&nodes, start).iter().rposition(|&on| on)
+            && (end > start || anchored)
+        {
+            return Ok(Some((offsets[start], offsets[end])));
+        }
+    }
+    Ok(None)
+}
+
 /// Parses `p` from `i` until its end, or with `in_group`, until the `|` or
 /// `)` that ends one alternative. Returns the nodes and where it stopped.
 fn parse(p: &[char], mut i: usize, in_group: bool) -> Option<(Vec<Node>, usize)> {

@@ -381,39 +381,75 @@ pub fn load(env: &Env) -> (Config, Option<String>) {
         }
         Err(e) => return (Config::default(), Some(format!("{}: {e}", path.display()))),
     };
-    let (mut config, mut problems) = parse(text);
+    let (mut config, mut problems) = parse(&text);
     problems.extend(config.repair_colors());
     let note =
         (!problems.is_empty()).then(|| format!("{}: {}", path.display(), problems.join("; ")));
     (config, note)
 }
 
-/// `text` as settings, and what was wrong with it. A value that does not
-/// fit drops its line, so the rest still applies.
-fn parse(mut text: String) -> (Config, Vec<String>) {
+/// `text` as settings, and what was wrong with it. A setting that does not
+/// fit is left out, so the rest still apply.
+fn parse(text: &str) -> (Config, Vec<String>) {
+    let mut table = match text.parse::<toml::Table>() {
+        Ok(table) => table,
+        // Not TOML at all: nothing in it is usable.
+        Err(e) => {
+            let line = e
+                .span()
+                .map(|span| text[..span.start].matches('\n').count() + 1);
+            let at = line.map_or_else(String::new, |n| format!(" (line {n})"));
+            return (
+                Config::default(),
+                vec![format!("{}{at}", e.message().trim_end())],
+            );
+        }
+    };
     let mut problems = Vec::new();
-    let lines = text.lines().count();
-    loop {
-        let e = match toml::from_str::<Config>(&text) {
-            Ok(config) => return (config, problems),
-            Err(e) => e,
-        };
-        let line_start = e
-            .span()
-            .map(|span| text[..span.start].rfind('\n').map_or(0, |i| i + 1));
-        let line = line_start.map(|start| text[..start].matches('\n').count() + 1);
-        problems.push(format!(
-            "{}{}",
-            e.message().trim_end(),
-            line.map_or_else(String::new, |n| format!(" (line {n})"))
-        ));
-        // Not TOML at all, or no line to blame: nothing in it is usable.
-        let well_formed = toml::from_str::<toml::Table>(&text).is_ok();
-        match line_start {
-            Some(start) if well_formed && problems.len() <= lines => text.insert(start, '#'),
-            _ => return (Config::default(), problems),
+    drop_unfit(&mut table, &mut Vec::new(), &mut problems);
+    match Config::deserialize(toml::Value::Table(table)) {
+        Ok(config) => (config, problems),
+        Err(e) => {
+            problems.push(e.message().trim_end().to_owned());
+            (Config::default(), problems)
         }
     }
+}
+
+/// Removes from `table`, found at `path` in the file, each setting that
+/// would not fit on its own, saying why.
+fn drop_unfit(table: &mut toml::Table, path: &mut Vec<String>, problems: &mut Vec<String>) {
+    let keys: Vec<String> = table.keys().cloned().collect();
+    for key in keys {
+        path.push(key.clone());
+        let value = &table[&key];
+        // A table is tried empty first: an unknown one goes whole.
+        let alone = if value.is_table() {
+            toml::Value::Table(toml::Table::new())
+        } else {
+            value.clone()
+        };
+        match fits(path, alone) {
+            Err(e) => {
+                problems.push(format!("{}: {}", path.join("."), e.message().trim_end()));
+                table.remove(&key);
+            }
+            Ok(()) => {
+                if let Some(toml::Value::Table(inner)) = table.get_mut(&key) {
+                    drop_unfit(inner, path, problems);
+                }
+            }
+        }
+        path.pop();
+    }
+}
+
+/// Whether a file holding only `value` at `path` gives a [`Config`].
+fn fits(path: &[String], value: toml::Value) -> Result<(), toml::de::Error> {
+    let file = path.iter().rev().fold(value, |inner, key| {
+        toml::Value::Table(std::iter::once((key.clone(), inner)).collect())
+    });
+    Config::deserialize(file).map(drop)
 }
 
 impl Config {

@@ -326,7 +326,7 @@ fn shell_escape(s: &str) -> String {
     if s.is_empty() {
         return "''".to_owned();
     }
-    if s.chars().any(char::is_control) {
+    if crate::env::needs_ansi_c(s) {
         return crate::env::quote_for_input(s);
     }
     let mut out = String::with_capacity(s.len() + 4);
@@ -437,7 +437,7 @@ impl Output {
             }
         };
         self.text
-            .extend_from_slice(pad(&text, width, left).as_bytes());
+            .extend_from_slice(&crate::bytes::encode(&pad(&text, width, left)));
     }
 }
 
@@ -556,8 +556,13 @@ fn print(
         }
     }
     if let Some(name) = var {
+        // A value ends at a NUL, as in bash.
+        let mut text = out.text;
+        if let Some(nul) = text.iter().position(|&b| b == 0) {
+            text.truncate(nul);
+        }
         shell
-            .assign_target(&name, bytes_to_text(out.text))
+            .assign_target(&name, bytes_to_text(text))
             .map_err(|e| anyhow::anyhow!("printf: {e}"))?;
     } else {
         shell.out_bytes(&out.text)?;

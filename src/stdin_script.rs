@@ -61,8 +61,13 @@ pub fn run(shell: &mut Shell) -> ! {
     // The line `src` starts on, for `$LINENO` and error messages.
     let mut first_line = 1;
     while let Some(line) = reader.line() {
-        src.push_str(&String::from_utf8_lossy(&line));
-        let parsed = crate::parser::parse_with_aliases_at(&src, shell.env.aliases(), first_line);
+        src.push_str(&crate::bytes::decode(&line));
+        let parsed = crate::parser::parse_with_aliases_at(
+            &src,
+            shell.env.aliases(),
+            shell.braceexpand,
+            first_line,
+        );
         let program = match parsed {
             Err(e) if e.incomplete => continue,
             Err(error) => {

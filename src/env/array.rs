@@ -193,7 +193,7 @@ impl Array {
 /// characters, as a `$'...'` string.
 #[must_use]
 pub fn double_quote(s: &str) -> String {
-    if s.chars().any(char::is_control) {
+    if needs_ansi_c(s) {
         return ansi_c_quote(s);
     }
     let mut out = String::with_capacity(s.len() + 2);
@@ -212,11 +212,19 @@ pub fn double_quote(s: &str) -> String {
 /// or when it holds control characters, as a `$'...'` string.
 #[must_use]
 pub fn quote_for_input(s: &str) -> String {
-    if s.chars().any(char::is_control) {
+    if needs_ansi_c(s) {
         ansi_c_quote(s)
     } else {
         crate::expand::shell_quote_always(s)
     }
+}
+
+/// Whether `s` can be read back only from a `$'...'` string: it holds a
+/// control character, or a byte that is no character.
+#[must_use]
+pub fn needs_ansi_c(s: &str) -> bool {
+    s.chars()
+        .any(|c| c.is_control() || crate::bytes::raw_byte(c).is_some())
 }
 
 /// `s` as a `$'...'` string.
@@ -239,6 +247,9 @@ fn ansi_c_quote(s: &str) -> String {
             }
             c if c.is_control() => {
                 let _ = write!(out, "\\{:03o}", u32::from(c));
+            }
+            c if let Some(b) = crate::bytes::raw_byte(c) => {
+                let _ = write!(out, "\\{b:03o}");
             }
             c => out.push(c),
         }

@@ -65,8 +65,8 @@ pub enum RedirectKind {
     /// `>&N` or `<&N`: duplicate descriptor `N` onto [`Redirect::fd`]
     /// (`2>&1`), or close it when `N` is `-`.
     Dup,
-    /// `&>file`: stdout + stderr
-    Both,
+    /// `&>file`, or with `append`, `&>>file`: stdout and stderr.
+    Both { append: bool },
     /// `<<DELIM` here-document body. `quoted` is true when any part of the
     /// delimiter was quoted, which turns off expansion of the body.
     HereDoc { raw_body: String, quoted: bool },

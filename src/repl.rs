@@ -24,7 +24,7 @@ use crate::signal::take_interrupted;
 pub mod banner;
 pub mod config;
 pub mod git;
-mod helper;
+pub(crate) mod helper;
 pub mod highlight;
 pub mod histexpand;
 pub(crate) mod manpage;
@@ -288,7 +288,7 @@ fn read_plain_line(prompt: &str) -> rustyline::Result<String> {
             Err(e) => return Err(ReadlineError::Io(e.into())),
         }
     }
-    Ok(String::from_utf8_lossy(&line).into_owned())
+    Ok(crate::bytes::decode_owned(line))
 }
 
 /// A prompt as the line editor takes it: what it measures and what it shows.
@@ -485,7 +485,7 @@ fn source_env_file(shell: &mut Shell) {
         return;
     };
     match shell.expand_raw_text(&raw) {
-        Ok(path) if !path.is_empty() => source_if_exists(shell, std::path::Path::new(&path)),
+        Ok(path) if !path.is_empty() => source_if_exists(shell, &crate::bytes::path(&path)),
         Ok(_) => {}
         Err(e) => emit(format!("ENV: {e}")),
     }
@@ -524,7 +524,7 @@ fn read_program(
     let mut buf = join_backslash_continuations(shell, "", first_line, rl, ps2)?;
     buf.push('\n');
     loop {
-        match crate::parser::parse_with_aliases(&buf, Rc::clone(&aliases)) {
+        match crate::parser::parse_with_aliases(&buf, Rc::clone(&aliases), shell.braceexpand) {
             Ok(program) => return Some((buf, Ok(program))),
             Err(e) if e.incomplete => {
                 let next_line = match read_more(shell, rl, &buf, ps2) {

@@ -293,7 +293,8 @@ impl Printer {
                 RedirectKind::ReadWrite => format!("{}<>", fd_prefix(0)),
                 RedirectKind::Dup if r.fd == 0 => format!("{}<&", fd_prefix(0)),
                 RedirectKind::Dup => format!("{}>&", fd_prefix(1)),
-                RedirectKind::Both => "&>".to_owned(),
+                RedirectKind::Both { append: false } => "&>".to_owned(),
+                RedirectKind::Both { append: true } => "&>>".to_owned(),
                 RedirectKind::HereString => format!("{}<<<", fd_prefix(0)),
                 RedirectKind::HereDoc { raw_body, quoted } => {
                     let delim = heredoc_delimiter(raw_body);

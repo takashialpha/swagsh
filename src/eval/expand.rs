@@ -287,7 +287,7 @@ impl Shell {
                         _ => result.push_str(&self.expand_word_to_string_inner(part, false)?),
                     }
                 }
-                Ok(result)
+                Ok(crate::bytes::normalize(result))
             }
             _ => self.expand_word_to_string_inner(word, false),
         }
@@ -359,12 +359,16 @@ impl Shell {
                 close_raw(write_fd);
                 let mut output = Vec::new();
                 let mut buf = [0u8; 512];
+                let mut failed = None;
                 loop {
                     match read_raw(read_fd, &mut buf) {
                         Ok(0) => break,
                         Ok(n) => output.extend_from_slice(&buf[..n]),
                         Err(e) if e == Errno::INTR => {}
-                        Err(e) => return Err(e.into()),
+                        Err(e) => {
+                            failed = Some(e);
+                            break;
+                        }
                     }
                 }
                 close_raw(read_fd);
@@ -374,6 +378,10 @@ impl Shell {
                         other => break other,
                     }
                 };
+                // Reaped before the error is passed on, so no zombie is left.
+                if let Some(e) = failed {
+                    return Err(e.into());
+                }
                 if let Ok(Some((_, status))) = waited {
                     self.cmdsub_status = crate::jobs::decode_wait_status(status);
                     // As in bash, `$?` is the substitution's status from here on.
@@ -381,7 +389,13 @@ impl Shell {
                         self.last_status = status;
                     }
                 }
-                Ok(String::from_utf8_lossy(&output)
+                if output.contains(&0) {
+                    crate::errfmt::emit(
+                        "warning: command substitution: ignored null byte in input",
+                    );
+                    output.retain(|&b| b != 0);
+                }
+                Ok(crate::bytes::decode(&output)
                     .trim_end_matches('\n')
                     .to_owned())
             }
@@ -425,6 +439,7 @@ impl Shell {
                     high
                 });
                 self.proc_subs.push(ours);
+                self.forked(child);
                 self.last_bg_pid = Some(child);
                 Ok(format!("/dev/fd/{ours}"))
             }
@@ -435,7 +450,10 @@ impl Shell {
     ///
     /// Returns an error if expanding `body`'s embedded references fails.
     pub fn expand_heredoc_body(&mut self, body: &str) -> Result<String> {
-        let mut result = self.expand_raw_text(body)?;
+        let outer = std::mem::replace(&mut self.in_heredoc_body, true);
+        let result = self.expand_raw_text(body);
+        self.in_heredoc_body = outer;
+        let mut result = result?;
         if !result.ends_with('\n') {
             result.push('\n');
         }
@@ -623,7 +641,7 @@ impl<'a> Fields<'a> {
     fn finish(&mut self, force: bool) {
         let pattern = self.pattern.take();
         if force || self.quoted || !self.cur.is_empty() {
-            let field = std::mem::take(&mut self.cur);
+            let field = crate::bytes::normalize(std::mem::take(&mut self.cur));
             let pattern = pattern.as_deref().unwrap_or(&field);
             let globbed = self.glob && !self.globbing.noglob && has_glob_syntax(pattern);
             let matches = if globbed {

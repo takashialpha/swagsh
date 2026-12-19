@@ -217,7 +217,7 @@ fn apply_set_flags<'a>(shell: &mut Shell, args: &'a [&'a str]) -> Result<(&'a [&
                     .find(|o| o.name == name)
                     .ok_or_else(|| anyhow::anyhow!("set: {name}: invalid option name"))?;
                 match option.letter {
-                    Some(letter) => set_option(shell, letter, enable)?,
+                    Some(letter) => set_option(shell, letter, enable),
                     None => set_named_option(shell, name, enable),
                 }
                 continue;
@@ -227,7 +227,7 @@ fn apply_set_flags<'a>(shell: &mut Shell, args: &'a [&'a str]) -> Result<(&'a [&
                     "set: {arg}: invalid option\nset: usage: set [-aBbCEefHhmnTuvx] [-o option] [--] [arg ...]"
                 );
             }
-            set_option(shell, c, enable)?;
+            set_option(shell, c, enable);
         }
         i += 1;
     }
@@ -341,11 +341,10 @@ const OPTIONS: &[ShellOption] = &[
     },
 ];
 
-fn set_option(shell: &mut Shell, letter: char, enable: bool) -> Result<()> {
+fn set_option(shell: &mut Shell, letter: char, enable: bool) {
     match letter {
-        'B' | 'h' if !enable => {
-            anyhow::bail!("set: +{letter}: this option cannot be turned off");
-        }
+        'B' => shell.braceexpand = enable,
+        'h' => shell.hashall = enable,
         'a' => shell.env.allexport = enable,
         'b' => shell.notify = enable,
         'H' => shell.histexpand = enable,
@@ -361,7 +360,6 @@ fn set_option(shell: &mut Shell, letter: char, enable: bool) -> Result<()> {
         'x' => shell.xtrace = enable,
         _ => {}
     }
-    Ok(())
 }
 
 /// Sets an option that has only a long name.
@@ -382,7 +380,7 @@ pub fn restore_options(shell: &mut Shell, flags: &str) {
     for letter in OPTIONS.iter().filter_map(|o| o.letter) {
         let enable = flags.contains(letter);
         if current.contains(letter) != enable {
-            let _ = set_option(shell, letter, enable);
+            set_option(shell, letter, enable);
         }
     }
 }

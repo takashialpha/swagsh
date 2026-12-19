@@ -81,7 +81,11 @@ pub struct GlobOptions {
 /// `dotglob` is on.
 #[must_use]
 pub fn glob_expand(pattern: &str, opts: GlobOptions) -> Vec<String> {
-    let components: Vec<&str> = pattern.split('/').filter(|c| !c.is_empty()).collect();
+    let mut components: Vec<&str> = pattern.split('/').filter(|c| !c.is_empty()).collect();
+    // `**/**` reaches no further than `**`, only with each path many times.
+    if opts.globstar {
+        components.dedup_by(|a, b| *a == "**" && *b == "**");
+    }
     let dirs_only = pattern.ends_with('/');
     let mut paths = vec![if pattern.starts_with('/') {
         "/".to_owned()
@@ -105,13 +109,13 @@ pub fn glob_expand(pattern: &str, opts: GlobOptions) -> Vec<String> {
                 continue;
             }
             let dir = if base.is_empty() { "." } else { base.as_str() };
-            let Ok(entries) = std::fs::read_dir(dir) else {
+            let Ok(entries) = std::fs::read_dir(crate::bytes::path(dir)) else {
                 continue;
             };
             let show_hidden =
                 opts.dotglob || component.starts_with('.') || component.starts_with("\\.");
             for entry in entries.filter_map(Result::ok) {
-                let name = entry.file_name().to_string_lossy().into_owned();
+                let name = crate::bytes::from_os_owned(entry.file_name());
                 if (show_hidden || !name.starts_with('.'))
                     && glob_match_case(component, &name, opts.nocase)
                 {
@@ -122,6 +126,9 @@ pub fn glob_expand(pattern: &str, opts: GlobOptions) -> Vec<String> {
                 }
             }
         }
+        // A path reached two ways (`*/**/x`) would multiply what follows.
+        let mut seen = std::collections::HashSet::new();
+        next.retain(|path| seen.insert(path.clone()));
         paths = next;
         if paths.is_empty() {
             break;
@@ -146,11 +153,11 @@ fn globstar(base: &str, files: bool, opts: GlobOptions, out: &mut Vec<String>) {
         out.push(base.to_owned());
     }
     let dir = if base.is_empty() { "." } else { base };
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(entries) = std::fs::read_dir(crate::bytes::path(dir)) else {
         return;
     };
     for entry in entries.filter_map(Result::ok) {
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let name = crate::bytes::from_os_owned(entry.file_name());
         if name.starts_with('.') && !opts.dotglob {
             continue;
         }
@@ -178,7 +185,7 @@ fn join_path(base: &str, name: &str) -> String {
 }
 
 fn path_exists(path: &str, as_dir: bool) -> bool {
-    let path = std::path::Path::new(path);
+    let path = &*crate::bytes::path(path);
     if as_dir {
         path.is_dir()
     } else {
@@ -478,7 +485,10 @@ pub fn unescape_format(s: &str) -> Vec<u8> {
 }
 
 fn push_char(out: &mut Vec<u8>, c: char) {
-    out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+    match crate::bytes::raw_byte(c) {
+        Some(b) => out.push(b),
+        None => out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes()),
+    }
 }
 
 /// Up to `max` octal digits from `chars`, as a byte, starting from `value`.
@@ -560,11 +570,11 @@ fn unescape_with(s: &str, escapes: Escapes) -> (Vec<u8>, bool) {
     (out, false)
 }
 
-/// Text from `bytes`, any that are not UTF-8 as U+FFFD: a variable cannot
-/// hold a byte that is no character.
+/// Text from `bytes`, any that are not UTF-8 kept as their stand-ins (see
+/// [`crate::bytes`]).
 #[must_use]
 pub fn bytes_to_text(bytes: Vec<u8>) -> String {
-    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    crate::bytes::decode_owned(bytes)
 }
 
 /// Decodes the inside of a `$'...'` string: the escapes of C, plus `\e`
@@ -594,6 +604,13 @@ pub fn ansi_c_unescape(s: &str) -> String {
             'v' => out.push(0x0b),
             '\\' | '\'' | '"' | '?' => push_char(&mut out, e),
             'c' => match chars.next() {
+                // `\c?` is DEL, the one control character past `\c_`.
+                Some('?') => out.push(0x7f),
+                // `\c\\` is one control character, its backslash doubled.
+                Some('\\') => {
+                    chars.next_if_eq(&'\\');
+                    out.push(0x1c);
+                }
                 Some(x) => out.push(u8::try_from(u32::from(x) & 0x1f).unwrap_or(0)),
                 None => out.extend_from_slice(b"\\c"),
             },
@@ -791,7 +808,9 @@ pub fn find_unnested(s: &str, stop: impl Fn(char) -> bool) -> Option<usize> {
             // Quoted text neither stops the search nor nests.
             _ if dquote => {}
             _ if depth == 0 && stop(c) => return Some(i),
-            '{' | '(' | '[' => depth += 1,
+            '{' | '(' => depth += 1,
+            // An unclosed `[` is a plain character: `${x//[/-}`.
+            '[' if s[i + 1..].contains(']') => depth += 1,
             '}' | ')' | ']' => depth = depth.saturating_sub(1),
             _ => {}
         }
@@ -992,6 +1011,10 @@ pub fn replace_matches(
     anchor: Anchor,
     mut rep: impl FnMut(&str) -> String,
 ) -> String {
+    // bash's: an extended pattern never matches an empty value.
+    if val.is_empty() && crate::pattern::has_extglob(pat) {
+        return String::new();
+    }
     match anchor {
         Anchor::Start => Matcher::new(pat, false).anchored(val, true).map_or_else(
             || val.to_owned(),
@@ -1145,6 +1168,12 @@ impl<'a> Matcher<'a> {
                 text.char_indices().map(|(i, c)| (i + c.len_utf8(), c)),
                 longest,
             ),
+            Self::Ext(pat, false) if longest => {
+                match crate::pattern::ext_search(pat, text, 0, true) {
+                    Ok(found) => found.map(|(_, end)| end),
+                    Err(()) => Self::Glob(Glob::new(pat, false)).anchored(text, true),
+                }
+            }
             Self::Ext(pat, from_end) => {
                 let bounds = text.char_indices().map(|(i, _)| i).chain([text.len()]);
                 let fits =
@@ -1166,18 +1195,23 @@ impl<'a> Matcher<'a> {
             let start = from + val[from..].find(pat)?;
             return Some((start, start + pat.len()));
         }
-        let first = match self {
-            Self::Glob(glob) => glob.first_literal(),
-            _ => None,
-        };
-        val[from..]
-            .char_indices()
-            .filter(|&(_, c)| first.is_none_or(|f| f == c))
-            .find_map(|(i, _)| {
-                let start = from + i;
-                let len = self.anchored(&val[start..], true).filter(|&len| len > 0)?;
-                Some((start, start + len))
-            })
+        if let Self::Glob(glob) = self
+            && !glob.from_end
+        {
+            return glob.search(val, from);
+        }
+        if let Self::Ext(pat, false) = *self {
+            match crate::pattern::ext_search(pat, val, from, false) {
+                Ok(found) => return found,
+                // Not well formed: an ordinary pattern after all.
+                Err(()) => return Glob::new(pat, false).search(val, from),
+            }
+        }
+        val[from..].char_indices().find_map(|(i, _)| {
+            let start = from + i;
+            let len = self.anchored(&val[start..], true).filter(|&len| len > 0)?;
+            Some((start, start + len))
+        })
     }
 }
 
@@ -1229,10 +1263,67 @@ impl Glob {
         }
     }
 
-    fn first_literal(&self) -> Option<char> {
-        match self.toks.first() {
-            Some(&GlobTok::Char(c)) if !self.from_end => Some(c),
-            _ => None,
+    /// The leftmost non-empty match in `val` from byte `from`, the longest
+    /// there, in one pass: a match is started at every character, and each
+    /// state keeps the earliest start that reaches it, so the text is not
+    /// read again for every start.
+    fn search(&self, val: &str, from: usize) -> Option<(usize, usize)> {
+        let n = self.toks.len();
+        let mut cur: Vec<Option<usize>> = vec![None; n + 1];
+        let mut next = vec![None; n + 1];
+        let mut best: Option<(usize, usize)> = None;
+        for (i, c) in val[from..].char_indices() {
+            let at = from + i;
+            if best.is_none() && cur[0].is_none() {
+                cur[0] = Some(at);
+                self.skip_stars_from(&mut cur);
+            }
+            next.fill(None);
+            for (i, tok) in self.toks.iter().enumerate() {
+                let Some(start) = cur[i] else { continue };
+                let to = match *tok {
+                    GlobTok::Star => i,
+                    GlobTok::Any => i + 1,
+                    GlobTok::Char(p) if p == c => i + 1,
+                    GlobTok::Class(at)
+                        if match_bracket(&self.chars, at, c).is_some_and(|(m, _)| m) =>
+                    {
+                        i + 1
+                    }
+                    _ => continue,
+                };
+                next[to] = Some(next[to].map_or(start, |s: usize| s.min(start)));
+            }
+            self.skip_stars_from(&mut next);
+            std::mem::swap(&mut cur, &mut next);
+            if let Some(start) = cur[n]
+                && best.is_none_or(|(b, _)| start <= b)
+            {
+                best = Some((start, at + c.len_utf8()));
+            }
+            // Only a match starting no later than the best can still win.
+            if let Some((b, _)) = best {
+                for state in &mut cur {
+                    if state.is_some_and(|s| s > b) {
+                        *state = None;
+                    }
+                }
+                if cur.iter().all(Option::is_none) {
+                    break;
+                }
+            }
+        }
+        best
+    }
+
+    /// [`Self::skip_stars`] for the states of [`Self::search`].
+    fn skip_stars_from(&self, states: &mut [Option<usize>]) {
+        for (i, tok) in self.toks.iter().enumerate() {
+            if let Some(start) = states[i]
+                && matches!(tok, GlobTok::Star)
+            {
+                states[i + 1] = Some(states[i + 1].map_or(start, |s| s.min(start)));
+            }
         }
     }
 

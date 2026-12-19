@@ -420,6 +420,18 @@ fn declare_named(
     assign: Option<ExpandedAssign>,
     scope: Scope,
 ) -> Result<()> {
+    // `local -n arr=$1` run as `f arr`: as in bash, a warning, and `arr`
+    // stays the variable it was.
+    if flags.add.contains(Attrs::NAMEREF)
+        && let Some(ExpandedAssign {
+            value: ExpandedValue::Scalar(target),
+            ..
+        }) = &assign
+        && target == name
+    {
+        emit(format!("warning: {name}: circular name reference"));
+        return Ok(());
+    }
     if scope == Scope::Local || (scope == Scope::Auto && !flags.global) {
         shell.env.make_local(name)?;
     }

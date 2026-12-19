@@ -15,5 +15,6 @@ pub fn strerror(err: impl std::fmt::Display) -> String {
 /// interpreter catches is reported here.
 pub fn emit(err: impl std::fmt::Display) {
     let name = crate::paint::paint("swagsh:", crate::paint::ERROR, crate::paint::stderr());
-    eprintln!("{name} {}", strerror(err));
+    let text = format!("{name} {}\n", strerror(err));
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), &crate::bytes::encode(&text));
 }

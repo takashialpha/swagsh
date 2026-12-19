@@ -73,7 +73,7 @@ fn echo(shell: &mut Shell, args: &[&str]) -> Result<ExitStatus> {
     let (mut output, stopped_early) = if interpret_escapes {
         unescape(&output)
     } else {
-        (output.into_bytes(), false)
+        (crate::bytes::encode(&output).into_owned(), false)
     };
     if !no_newline && !stopped_early {
         output.push(b'\n');

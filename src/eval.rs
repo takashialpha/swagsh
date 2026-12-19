@@ -201,6 +201,10 @@ pub struct Shell {
     /// `set -b`: announce a background job's completion or stop as soon as
     /// it happens, not before the next prompt.
     pub notify: bool,
+    /// `set -h`: remember where commands were found.
+    pub hashall: bool,
+    /// `set -B`: brace expansion.
+    pub braceexpand: bool,
     /// `set -m`: job control. On by default only for interactive shells.
     /// Pipelines get their own process group and the terminal, and `fg`/`bg`
     /// work.
@@ -216,6 +220,11 @@ pub struct Shell {
     /// `trap` actions by signal number, with `0` for `EXIT`. An empty action
     /// means the signal is ignored.
     pub traps: std::collections::BTreeMap<i32, String>,
+    /// In a subshell, the traps of the shell it was forked from, which
+    /// `trap` lists until one is set here: so `saved=$(trap)` works.
+    pub parent_traps: std::collections::BTreeMap<i32, String>,
+    /// A here-document body is being expanded.
+    in_heredoc_body: bool,
     /// The assignment arguments of the declaration command about to run
     /// (`declare a=(x y)`), which reach it as markers; see
     /// [`Shell::declaration`].
@@ -410,7 +419,7 @@ impl Shell {
             interactive,
             arg0: std::env::args_os()
                 .next()
-                .map_or_else(String::new, |a| a.to_string_lossy().into_owned()),
+                .map_or_else(String::new, crate::bytes::from_os_owned),
             stdin_input: false,
             started_at: crate::sys::epoch_seconds(),
             sane_termios,
@@ -422,6 +431,8 @@ impl Shell {
             xtrace: false,
             nounset: false,
             noclobber: false,
+            hashall: true,
+            braceexpand: true,
             noglob: false,
             noexec: false,
             verbose: false,
@@ -441,6 +452,8 @@ impl Shell {
             history_changed: false,
             dir_stack: Vec::new(),
             traps: std::collections::BTreeMap::new(),
+            parent_traps: std::collections::BTreeMap::new(),
+            in_heredoc_body: false,
             in_trap: false,
             shell_pid: std::process::id(),
             decl_assigns: Vec::new(),
@@ -555,6 +568,33 @@ impl Shell {
     /// Exits the shell with `code`, running the `EXIT` trap first if one is
     /// set. The exit status stays `code` unless the trap itself calls
     /// `exit`.
+    /// Runs the `EXIT` trap and dies of the signal [`fatal_action`] caught,
+    /// if it caught one.
+    ///
+    /// [`fatal_action`]: crate::signal::fatal_action
+    pub fn die_if_signalled(&mut self) {
+        let Some(sig) = crate::signal::take_fatal_signal() else {
+            return;
+        };
+        if let Some(action) = self.traps.remove(&0)
+            && !action.is_empty()
+        {
+            self.last_status = ExitStatus(128 + sig);
+            if let Err(e) = self.run_source(&action, "trap: ") {
+                emit(e);
+            }
+        }
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+        crate::sys::give_back_read_ahead();
+        // SAFETY: the shell is single-threaded; the default disposition
+        // installs no handler.
+        let _ = unsafe { sigaction_raw(sig, SigHandler::Default) };
+        if let Some(signal) = Signal::from_named_raw(sig) {
+            let _ = rustix::process::kill_process(getpid(), signal);
+        }
+        std::process::exit(128 + sig);
+    }
+
     pub fn exit(&mut self, code: i32) -> ! {
         self.run_pending_traps();
         if let Some(action) = self.traps.remove(&0)
@@ -571,6 +611,7 @@ impl Shell {
     /// Runs the action of every trapped signal that arrived since the last
     /// check. `$?` is the same afterwards as before.
     pub fn run_pending_traps(&mut self) {
+        self.die_if_signalled();
         if self.in_trap {
             return;
         }
@@ -626,14 +667,31 @@ impl Shell {
     /// In a forked subshell: POSIX resets every trap that is not ignoring
     /// its signal back to the default.
     pub fn reset_traps_for_subshell(&mut self) {
+        self.parent_traps.clone_from(&self.traps);
+        let (errtrace, functrace) = (self.errtrace, self.functrace);
         self.traps.retain(|&sig, action| {
-            if action.is_empty() {
+            // Inherited as they are into functions, under `set -E`/`-T`.
+            let kept = (sig == TRAP_ERR && errtrace)
+                || ((sig == TRAP_DEBUG || sig == TRAP_RETURN) && functrace);
+            if action.is_empty() || kept {
                 return true;
             }
             // SAFETY: the subshell is single-threaded.
             let _ = unsafe { sigaction_raw(sig, SigHandler::Default) };
             false
         });
+        crate::signal::set_chld_trapped(false);
+        // Caught only for the parent's `EXIT` trap, which this has not.
+        for sig in [Signal::HUP, Signal::INT, Signal::TERM] {
+            let sig = sig.as_raw();
+            if !self.interactive
+                && !self.traps.contains_key(&sig)
+                && !self.was_ignored_on_entry(sig)
+            {
+                // SAFETY: the subshell is single-threaded.
+                let _ = unsafe { sigaction_raw(sig, SigHandler::Default) };
+            }
+        }
         self.interactive = false;
         self.monitor = false;
         self.subshell += 1;
@@ -657,14 +715,14 @@ impl Shell {
             ('b', self.notify),
             ('e', self.errexit),
             ('f', self.noglob),
-            ('h', true),
+            ('h', self.hashall),
             ('i', self.interactive),
             ('m', self.monitor),
             ('n', self.noexec),
             ('u', self.nounset),
             ('v', self.verbose),
             ('x', self.xtrace),
-            ('B', true),
+            ('B', self.braceexpand),
             ('C', self.noclobber),
             ('E', self.errtrace),
             ('H', self.histexpand),
@@ -686,7 +744,7 @@ impl Shell {
     ///
     /// Returns a [`WriteError`] if the write fails.
     pub fn out(&mut self, text: &str) -> Result<()> {
-        self.out_bytes(text.as_bytes())
+        self.out_bytes(&crate::bytes::encode(text))
     }
 
     /// [`Shell::out`] for bytes that need not be text (`printf '\xff'`).
@@ -768,7 +826,7 @@ impl Shell {
         let mut status = ExitStatus::SUCCESS;
         let mut echoed = 0;
         loop {
-            let next = parser.next_command(Some(self.env.aliases()));
+            let next = parser.next_command(Some(self.env.aliases()), self.braceexpand);
             if self.verbose {
                 let end = parser.consumed_offset().max(echoed);
                 eprint!("{}", &src[echoed..end]);
@@ -829,7 +887,9 @@ impl Shell {
     /// Returns an error if running `cmd` fails, and to unwind `break`,
     /// `continue`, `return` and interrupts.
     pub fn run_command(&mut self, cmd: &Command) -> Result<ExitStatus> {
-        if self.interactive && take_interrupted() {
+        // A hangup unwinds to the prompt loop too, which saves the history
+        // and exits: a loop of builtins would otherwise never notice it.
+        if self.interactive && (take_interrupted() || crate::signal::hung_up()) {
             return Err(Error::new(Interrupted));
         }
         self.run_pending_traps();
@@ -903,7 +963,7 @@ impl Shell {
                 if self.interactive
                     && self.shopt.autocd
                     && words.len() == 1
-                    && std::path::Path::new(&words[0]).is_dir() =>
+                    && crate::bytes::path(&words[0]).is_dir() =>
             {
                 eprintln!("cd -- {}", words[0]);
                 builtins::lookup_builtin("cd").map_or(Ok(ExitStatus::FAILURE), |cd| {
@@ -1193,7 +1253,7 @@ impl Shell {
             .iter()
             .filter(|r| r.fd_var.is_none())
             .flat_map(|r| match r.kind {
-                RedirectKind::Both => [1, 2].as_slice(),
+                RedirectKind::Both { .. } => [1, 2].as_slice(),
                 _ => std::slice::from_ref(&r.fd),
             })
             .copied()

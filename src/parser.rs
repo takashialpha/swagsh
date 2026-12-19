@@ -67,14 +67,22 @@ pub type Aliases = crate::env::AliasMap;
 struct Nest<'a> {
     depth: usize,
     aliases: Option<&'a Rc<Aliases>>,
+    braces: bool,
 }
 
 impl Nest<'_> {
     const fn deeper(self) -> Self {
         Self {
             depth: self.depth + 1,
-            aliases: self.aliases,
+            ..self
         }
+    }
+
+    /// A parser for the body of a `$(...)` or backticks within.
+    fn parser<'s>(&self, src: &'s str) -> Parser<'s> {
+        let mut parser = Parser::new_at_depth(src, self.depth + 1, self.aliases.cloned());
+        parser.braces = self.braces;
+        parser
     }
 }
 
@@ -115,6 +123,8 @@ pub struct Parser<'src> {
     /// The token after an alias whose value ends in a blank, which POSIX
     /// says is checked for alias expansion too.
     alias_next: Option<usize>,
+    /// Brace expansion, which `set +B` turns off.
+    braces: bool,
 }
 
 /// Bounds the recursion through `parse_command`, which every nested compound
@@ -152,6 +162,7 @@ impl<'src> Parser<'src> {
             aliases,
             alias_spans: Vec::new(),
             alias_next: None,
+            braces: true,
         };
         parser.fill();
         parser
@@ -413,8 +424,13 @@ impl<'src> Parser<'src> {
     /// # Errors
     ///
     /// Returns an error if that command is malformed.
-    pub fn next_command(&mut self, aliases: Option<Rc<Aliases>>) -> ParseResult<Option<Program>> {
+    pub fn next_command(
+        &mut self,
+        aliases: Option<Rc<Aliases>>,
+        braces: bool,
+    ) -> ParseResult<Option<Program>> {
         self.aliases = aliases;
+        self.braces = braces;
         self.discard_consumed();
         while matches!(self.peek(), Token::Newline) {
             self.advance();
@@ -752,7 +768,7 @@ impl<'src> Parser<'src> {
 
     /// Parses `raw` into the words its brace expansion makes, onto `words`.
     pub(super) fn push_words(&self, raw: String, words: &mut Vec<Word>) -> ParseResult<()> {
-        if !raw.contains('{') {
+        if !self.braces || !raw.contains('{') {
             words.push(self.parse_word_str(raw)?);
             return Ok(());
         }
@@ -860,6 +876,7 @@ impl<'src> Parser<'src> {
         let nest = Nest {
             depth: self.depth,
             aliases: self.aliases.as_ref(),
+            braces: self.braces,
         };
         let mut parts = decompose_word(&raw, nest, false)?;
         if parts.len() == 1
@@ -892,7 +909,8 @@ impl<'src> Parser<'src> {
                     RedirKind::ReadWrite => (RedirectKind::ReadWrite, 0),
                     RedirKind::OutFd => (RedirectKind::Dup, 1),
                     RedirKind::InFd => (RedirectKind::Dup, 0),
-                    RedirKind::BothOut => (RedirectKind::Both, 1),
+                    RedirKind::BothOut => (RedirectKind::Both { append: false }, 1),
+                    RedirKind::BothAppend => (RedirectKind::Both { append: true }, 1),
                 };
 
                 Ok(Redirect {
@@ -966,12 +984,10 @@ fn parse_dollar(
                 return Ok(Some(Word::Arith(rest[..rest.len() - 2].to_owned())));
             }
             let inner = &fragment[2..fragment.len() - 1];
-            let prog = Parser::new_at_depth(inner, nest.depth + 1, nest.aliases.cloned())
-                .parse()
-                .map_err(|e| ParseError {
-                    msg: format!("in command substitution: {}", e.msg),
-                    ..e
-                })?;
+            let prog = nest.parser(inner).parse().map_err(|e| ParseError {
+                msg: format!("in command substitution: {}", e.msg),
+                ..e
+            })?;
             Ok(Some(Word::CmdSub(Box::new(prog.into_command()))))
         }
         Some('{') => {
@@ -1141,7 +1157,9 @@ fn push_quoted(parts: &mut Vec<Word>, text: &str) {
     if let Some(Word::Quoted(prev)) = parts.last_mut()
         && let Word::Literal(prev) = prev.as_mut()
     {
+        // `$'\xc3'$'\xa9'` is `é`.
         prev.push_str(text);
+        *prev = crate::bytes::normalize(std::mem::take(prev));
     } else {
         parts.push(Word::Quoted(Box::new(Word::Literal(text.to_owned()))));
     }
@@ -1227,7 +1245,7 @@ fn read_backtick(
             _ => inner.push(c),
         }
     }
-    let program = Parser::new_at_depth(&inner, nest.depth + 1, nest.aliases.cloned()).parse()?;
+    let program = nest.parser(&inner).parse()?;
     Ok(Word::CmdSub(Box::new(program.into_command())))
 }
 
@@ -1304,7 +1322,12 @@ pub(crate) fn parse_word(
         marked = mark_single_quotes(raw);
         &marked
     };
-    let mut parts = decompose_word(raw, Nest { depth: 0, aliases }, in_dquotes)?;
+    let nest = Nest {
+        depth: 0,
+        aliases,
+        braces: true,
+    };
+    let mut parts = decompose_word(raw, nest, in_dquotes)?;
     Ok(if parts.len() == 1 {
         parts.remove(0)
     } else {
@@ -1448,8 +1471,9 @@ pub fn parse(src: &str) -> ParseResult<Program> {
 /// # Errors
 ///
 /// Returns an error if `src` fails to lex or parse.
-pub fn parse_with_aliases(src: &str, aliases: Rc<Aliases>) -> ParseResult<Program> {
+pub fn parse_with_aliases(src: &str, aliases: Rc<Aliases>, braces: bool) -> ParseResult<Program> {
     let mut parser = Parser::with_aliases(src, Some(aliases));
+    parser.braces = braces;
     parser.lexer.hold_unterminated_heredocs();
     parser.parse()
 }
@@ -1460,9 +1484,15 @@ pub fn parse_with_aliases(src: &str, aliases: Rc<Aliases>) -> ParseResult<Progra
 /// # Errors
 ///
 /// Returns the first syntax error.
-pub fn parse_with_aliases_at(src: &str, aliases: Rc<Aliases>, line: usize) -> ParseResult<Program> {
+pub fn parse_with_aliases_at(
+    src: &str,
+    aliases: Rc<Aliases>,
+    braces: bool,
+    line: usize,
+) -> ParseResult<Program> {
     let lexer = Lexer::new(src).starting_at_line(line);
     let mut parser = Parser::with_lexer(lexer, 0, Some(aliases));
+    parser.braces = braces;
     parser.lexer.hold_unterminated_heredocs();
     parser.parse()
 }

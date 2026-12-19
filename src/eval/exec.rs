@@ -152,7 +152,9 @@ impl Shell {
                     let value = self.expand_var_in(var, false)?;
                     let fd = value
                         .parse::<RawFd>()
-                        .map_err(|_| anyhow!("{var}: not a file descriptor"))?;
+                        .ok()
+                        .filter(|&fd| fd >= 0)
+                        .ok_or_else(|| anyhow!("{var}: ambiguous redirect"))?;
                     close_if_open(fd);
                     return Ok(());
                 }
@@ -174,7 +176,9 @@ impl Shell {
                 let text = self.here_text(r)?;
                 here_pipe(&text)?
             }
-            RedirectKind::Both => bail!("{var}: this redirection cannot pick its own descriptor"),
+            RedirectKind::Both { .. } => {
+                bail!("{var}: this redirection cannot pick its own descriptor")
+            }
         };
         let new = crate::sys::dup_at_least(opened, 10);
         close_raw(opened);
@@ -236,6 +240,7 @@ impl Shell {
         background: bool,
     ) -> Result<(Pid, Vec<Pid>, Option<RawFd>)> {
         let n = pipeline.commands.len();
+        self.reap_exited();
         let mut pgid: Option<Pid> = None;
         let mut pids = Vec::with_capacity(count);
         let mut prev_read: Option<RawFd> = None;
@@ -319,9 +324,10 @@ impl Shell {
         Ok(status)
     }
 
-    /// Forks one pipeline stage.
+    /// Forks one pipeline stage. Reaps nothing: a stage before it that has
+    /// already exited is no job's yet, nor waited for, so its status would
+    /// be lost.
     fn fork_command(&mut self, cmd: &Command, stage: &Stage) -> Result<Pid> {
-        self.reap_exited();
         // SAFETY: no other thread runs (`fork` joins one left running).
         match unsafe { fork()? } {
             Fork::Child => {
@@ -362,7 +368,10 @@ impl Shell {
                 let status = self.exec_in_child(cmd);
                 self.exit(status);
             }
-            Fork::ParentOf(child) => Ok(child),
+            Fork::ParentOf(child) => {
+                self.forked(child);
+                Ok(child)
+            }
         }
     }
 
@@ -476,6 +485,7 @@ impl Shell {
                 }
             }
             Fork::ParentOf(child) => {
+                self.forked(child);
                 if self.monitor {
                     let _ = setpgid(Some(child), Some(child));
                     let _ = tcsetpgrp(std::io::stdin(), child);
@@ -508,9 +518,9 @@ impl Shell {
         }
         let argv: Vec<CString> = words
             .iter()
-            .map(|w| CString::new(w.as_str()))
+            .map(|w| c_string(w))
             .collect::<Result<_, _>>()?;
-        let resolved = resolved.map(CString::new).transpose()?;
+        let resolved = resolved.map(c_string).transpose()?;
         let errno = execvp_path(&argv, None, false, resolved.as_ref());
         Err(ExecFailure::new(&words[0], errno).into())
     }
@@ -522,13 +532,16 @@ impl Shell {
         if name.contains('/') {
             return None;
         }
-        if let Some(path) = self.env.hashed_command(name)
+        if self.hashall
+            && let Some(path) = self.env.hashed_command(name)
             && is_executable(path)
         {
             return Some(path.to_owned());
         }
         let found = search_path(name, &self.env.get("PATH").unwrap_or_default())?;
-        self.env.hash_command(name, found.clone());
+        if self.hashall {
+            self.env.hash_command(name, found.clone());
+        }
         Some(found)
     }
 
@@ -579,9 +592,9 @@ impl Shell {
 
         let exec_argv: Vec<CString> = words
             .iter()
-            .map(|w| CString::new(w.as_str()))
+            .map(|w| c_string(w))
             .collect::<Result<_, _>>()?;
-        let display_cstring = display_name.map(CString::new).transpose()?;
+        let display_cstring = display_name.map(|n| c_string(&n)).transpose()?;
         // What the shell ignores for itself is not the program's to inherit;
         // it is ignored again if the exec fails.
         let ignored = self.ignored_for_job_control();
@@ -699,9 +712,10 @@ impl Shell {
             .find(|j| j.pids.contains(&pid))
             .map(|j| j.id)
         else {
-            // Bounded: a process substitution's child, say, is never
-            // waited for by pid.
-            if self.reaped.len() >= 64 {
+            // Bounded: a process substitution's child, say, is rarely
+            // waited for by pid. A pipeline's stages are reaped no sooner
+            // than it ends, so this many would never be lost from one.
+            if self.reaped.len() >= 4096 {
                 self.reaped.remove(0);
             }
             self.reaped.push(waited);
@@ -713,6 +727,12 @@ impl Shell {
             Waited::Trapped(_) => {}
         }
         Some(id)
+    }
+
+    /// Forgets what was reaped of an earlier child with `child`'s pid, the
+    /// system having reused it: the new one's status is not that.
+    pub(super) fn forked(&mut self, child: Pid) {
+        self.reaped.retain(|w| waited_pid(*w) != Some(child));
     }
 
     /// A child other than the one being waited for changed state: announce
@@ -787,11 +807,12 @@ impl Shell {
                     )));
                 }
                 if status.stopped() {
-                    if let Some(job) = self.jobs.by_pgid_mut(pid) {
+                    // Any process of the job: its leader may have exited.
+                    if let Some(job) = self.jobs.by_pid_mut(pid) {
                         job.state = JobState::Stopped;
                         job.stop_announced = true;
                     }
-                    if let Some(job) = self.jobs.iter().find(|j| j.pgid == pid) {
+                    if let Some(job) = self.jobs.iter().find(|j| j.pids.contains(&pid)) {
                         eprintln!(
                             "\n{}",
                             self.jobs.describe(job, false, crate::paint::stderr())
@@ -802,7 +823,10 @@ impl Shell {
                 Ok(None)
             }
             Ok(None) => Ok(None),
-            Err(e) if e == Errno::INTR => Ok(None),
+            Err(e) if e == Errno::INTR => {
+                self.die_if_signalled();
+                Ok(None)
+            }
             Err(e) => Err(e.into()),
         }
     }
@@ -848,11 +872,13 @@ impl Shell {
                             .map_err(|e| anyhow!("{target}: {}", strerror(e)))?;
                     }
                 }
-                RedirectKind::Both => {
-                    let fd = if self.noclobber {
+                RedirectKind::Both { append } => {
+                    let fd = if *append {
+                        self.open_target(&r.target, |p| open_write(p, true))?
+                    } else if self.noclobber {
                         self.open_target(&r.target, open_write_noclobber)?
                     } else {
-                        open_write(&self.word_to_path(&r.target)?, false)?
+                        self.open_target(&r.target, |p| open_write(p, false))?
                     };
                     dup2_raw(fd, 1)?;
                     dup2_raw(fd, 2)?;
@@ -876,12 +902,15 @@ impl Shell {
         open: impl FnOnce(&std::path::Path) -> Result<RawFd>,
     ) -> Result<RawFd> {
         let path = self.word_to_path(word)?;
-        open(&path).map_err(|e| anyhow!("{}: {}", path.display(), strerror(e)))
+        open(&path).map_err(|e| {
+            let name = crate::bytes::from_os(path.as_os_str());
+            anyhow!("{name}: {}", strerror(e))
+        })
     }
 
     fn word_to_path(&mut self, word: &Word) -> Result<PathBuf> {
         match <[String; 1]>::try_from(self.expand_words(std::slice::from_ref(word))?) {
-            Ok([path]) => Ok(PathBuf::from(path)),
+            Ok([path]) => Ok(crate::bytes::path(&path).into_owned()),
             Err(_) => Err(anyhow!(
                 "{}: ambiguous redirect",
                 crate::unparse::word(word)
@@ -893,7 +922,7 @@ impl Shell {
 /// A pipe holding `content`, its read end returned.
 fn here_pipe(content: &str) -> Result<RawFd> {
     let (read_fd, write_fd) = raw_pipe()?;
-    let bytes = content.as_bytes();
+    let bytes = &*crate::bytes::encode(content);
     // Written ahead only when the pipe takes it all: nothing reads it yet.
     if bytes.len() <= crate::sys::pipe_capacity(write_fd, bytes.len()) {
         write_all(write_fd, bytes);
@@ -981,6 +1010,11 @@ fn describe_word(word: &Word) -> String {
         Word::Quoted(inner) => describe_word(inner),
         Word::Assign(assign) => format!("{}=...", assign.name),
     }
+}
+
+/// `word` as an argument to a program: the bytes it stands for.
+fn c_string(word: &str) -> Result<CString, std::ffi::NulError> {
+    CString::new(crate::bytes::encode(word).into_owned())
 }
 
 /// `display_argv0` is what the program sees as `argv[0]` (`exec -a`/`-l`);
@@ -1103,7 +1137,8 @@ fn looks_binary(path: &CStr) -> bool {
 /// A regular file with an execute bit set.
 fn is_executable(path: &str) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    std::fs::metadata(crate::bytes::path(path))
+        .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 
 /// A command that could not be executed, with the status POSIX gives it:
@@ -1123,7 +1158,7 @@ impl ExecFailure {
                 "command not found"
             };
             (format!("{name}: {what}"), 127)
-        } else if errno == Errno::ACCESS && std::path::Path::new(name).is_dir() {
+        } else if errno == Errno::ACCESS && crate::bytes::path(name).is_dir() {
             (format!("{name}: Is a directory"), 126)
         } else if errno == Errno::NOEXEC {
             (

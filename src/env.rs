@@ -8,7 +8,7 @@ use crate::ast::Command;
 
 mod array;
 
-pub use array::{Array, Key, double_quote, quote_for_input};
+pub use array::{Array, Key, double_quote, needs_ansi_c, quote_for_input};
 
 /// Alias names and their values.
 pub type AliasMap = HashMap<String, String>;
@@ -160,14 +160,11 @@ impl std::error::Error for ReadonlyError {}
 impl Env {
     #[must_use]
     pub fn from_process() -> Self {
-        // Lossy: a variable that is not UTF-8 shows here with U+FFFD, while
-        // the process environment programs inherit keeps its bytes until
-        // the shell assigns it.
         let raw: Vec<(String, String)> = std::env::vars_os()
             .map(|(k, v)| {
                 (
-                    k.to_string_lossy().into_owned(),
-                    v.to_string_lossy().into_owned(),
+                    crate::bytes::from_os_owned(k),
+                    crate::bytes::from_os_owned(v),
                 )
             })
             .collect();
@@ -200,7 +197,7 @@ impl Env {
         if vars.get("PWD").is_some_and(|pwd| names_cwd(pwd)) {
             exported.insert("PWD".into());
         } else if let Ok(cwd) = std::env::current_dir() {
-            let s = cwd.to_string_lossy().into_owned();
+            let s = crate::bytes::from_os_owned(cwd.into_os_string());
             exported.insert("PWD".into());
             vars.insert("PWD".into(), s);
         }
@@ -1217,7 +1214,7 @@ fn base_name(target: &str) -> &str {
 /// the current directory.
 fn names_cwd(pwd: &str) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let path = std::path::Path::new(pwd);
+    let path = &*crate::bytes::path(pwd);
     let plain = path.is_absolute() && !pwd.split('/').any(|part| part == "." || part == "..");
     plain
         && match (std::fs::metadata(path), std::fs::metadata(".")) {

@@ -156,11 +156,13 @@ impl Shell {
     fn expand_assign_value(&mut self, word: &Word) -> Result<String> {
         let (head, rest) = match word {
             Word::Literal(s) => (s.as_str(), &[][..]),
-            Word::Compound(parts) => match parts.split_first() {
-                Some((Word::Literal(s), rest)) => (s.as_str(), rest),
-                _ => return self.expand_word_to_string_inner(word, false),
-            },
-            _ => return self.expand_word_to_string_inner(word, false),
+            Word::Compound(parts) if let Some((Word::Literal(s), rest)) = parts.split_first() => {
+                (s.as_str(), rest)
+            }
+            _ => {
+                let value = self.expand_word_to_string_inner(word, false)?;
+                return Ok(crate::bytes::normalize(value));
+            }
         };
         let mut out = String::with_capacity(head.len());
         if head.contains('~') {
@@ -176,7 +178,7 @@ impl Shell {
         for part in rest {
             out.push_str(&self.expand_word_to_string_inner(part, false)?);
         }
-        Ok(out)
+        Ok(crate::bytes::normalize(out))
     }
 
     /// Expands and performs an assignment word, returning how `set -x`

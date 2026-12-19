@@ -27,7 +27,7 @@ fn normalize_logical(base: &str, target: &str) -> Result<String, std::io::Error>
                 // As in bash, `..` only leaves a directory: `file/..` fails.
                 if !stack.is_empty() {
                     let dir = format!("/{}", stack.join("/"));
-                    if !std::fs::metadata(&dir)?.is_dir() {
+                    if !std::fs::metadata(crate::bytes::path(&dir))?.is_dir() {
                         return Err(std::io::Error::from_raw_os_error(ENOTDIR));
                     }
                 }
@@ -46,15 +46,20 @@ const ENOTDIR: i32 = 20;
 fn logical_pwd(shell: &Shell) -> String {
     use std::os::unix::fs::MetadataExt as _;
     let same = |pwd: &str| {
-        let (Ok(a), Ok(b)) = (std::fs::metadata(pwd), std::fs::metadata(".")) else {
+        let (Ok(a), Ok(b)) = (
+            std::fs::metadata(crate::bytes::path(pwd)),
+            std::fs::metadata("."),
+        ) else {
             return false;
         };
         a.dev() == b.dev() && a.ino() == b.ino()
     };
     match shell.env.get("PWD") {
         Some(pwd) if pwd.starts_with('/') && same(&pwd) => pwd,
-        _ => std::env::current_dir()
-            .map_or_else(|_| String::new(), |p| p.to_string_lossy().into_owned()),
+        _ => std::env::current_dir().map_or_else(
+            |_| String::new(),
+            |p| crate::bytes::from_os_owned(p.into_os_string()),
+        ),
     }
 }
 
@@ -133,7 +138,7 @@ fn search_cdpath(shell: &Shell, dir: &str) -> (String, bool) {
         } else {
             format!("{}/{dir}", entry.trim_end_matches('/'))
         };
-        if std::path::Path::new(&candidate).is_dir() {
+        if crate::bytes::path(&candidate).is_dir() {
             return (candidate, !entry.is_empty());
         }
     }
@@ -151,20 +156,31 @@ pub(super) fn change_dir(
     physical: bool,
 ) -> Result<Option<String>> {
     let old_pwd = logical_pwd(shell);
-    let dest = if physical {
-        target.to_owned()
+    let failed = |e: std::io::Error| anyhow!("cd: {target}: {}", strerror(e));
+    let logical = if physical {
+        std::env::set_current_dir(crate::bytes::path(target)).map_err(failed)?;
+        None
     } else {
-        normalize_logical(&old_pwd, target).map_err(|e| anyhow!("cd: {target}: {}", strerror(e)))?
+        match normalize_logical(&old_pwd, target)
+            .and_then(|dest| std::env::set_current_dir(crate::bytes::path(&dest)).map(|()| dest))
+        {
+            Ok(dest) => Some(dest),
+            // As in bash, the path as given, symlinks resolved, when the
+            // logical one is not there (`link/../dir`).
+            Err(e) => {
+                std::env::set_current_dir(crate::bytes::path(target)).map_err(|_| failed(e))?;
+                None
+            }
+        }
     };
-    std::env::set_current_dir(&dest).map_err(|e| anyhow!("cd: {target}: {}", strerror(e)))?;
     shell.env.export("OLDPWD", old_pwd);
-    let new_pwd = if physical {
+    let new_pwd = if let Some(dest) = logical {
+        dest
+    } else {
         match std::env::current_dir() {
-            Ok(p) => p.to_string_lossy().into_owned(),
+            Ok(p) => crate::bytes::from_os_owned(p.into_os_string()),
             Err(_) => return Ok(None),
         }
-    } else {
-        dest
     };
     shell.env.export("PWD", &new_pwd);
     Ok(Some(new_pwd))
@@ -230,6 +246,9 @@ pub struct DirsBuiltin {
     /// One entry per line, numbered
     #[arg(short = 'v')]
     verbose: bool,
+    /// +N/-N shows only that entry, counted from the left or the right
+    #[arg(allow_hyphen_values = true, value_name = "N")]
+    index: Option<String>,
 }
 
 impl Builtin for DirsBuiltin {
@@ -248,6 +267,16 @@ impl Builtin for DirsBuiltin {
                 }
             })
             .collect();
+        if let Some(spec) = self.index.as_deref() {
+            let entry = stack_index(spec, entries.len())
+                .and_then(|i| entries.get(i))
+                .ok_or_else(|| {
+                    let n = spec.strip_prefix('+').unwrap_or(spec);
+                    anyhow!("dirs: {n}: directory stack index out of range")
+                })?;
+            shell.outln(entry)?;
+            return Ok(ExitStatus::SUCCESS);
+        }
         if self.verbose {
             for (i, d) in entries.iter().enumerate() {
                 shell.outln(&format!("{i:2}  {d}"))?;
@@ -270,6 +299,9 @@ impl Builtin for DirsBuiltin {
     allow_hyphen_values = true
 )]
 pub struct PushdBuiltin {
+    /// Change only the stack, not the directory: a DIR goes second
+    #[arg(short = 'n')]
+    no_cd: bool,
     /// A directory, or +N/-N to rotate that stack entry to the top; with
     /// neither, swap the top two
     target: Option<String>,
@@ -301,6 +333,11 @@ impl Builtin for PushdBuiltin {
                 } else {
                     expand_tilde(dir, &shell.env).into_owned()
                 };
+                if self.no_cd {
+                    shell.dir_stack.insert(0, dir);
+                    print_dirs(shell)?;
+                    return Ok(ExitStatus::SUCCESS);
+                }
                 change_dir(shell, &dir, false).map_err(|e| anyhow!("pushd: {e}"))?;
                 shell.dir_stack.insert(0, stack[0].clone());
                 print_dirs(shell)?;
@@ -321,6 +358,9 @@ impl Builtin for PushdBuiltin {
     allow_hyphen_values = true
 )]
 pub struct PopdBuiltin {
+    /// Change only the stack, not the directory
+    #[arg(short = 'n')]
+    no_cd: bool,
     /// +N/-N removes that stack entry instead of the top
     target: Option<String>,
 }
@@ -336,7 +376,9 @@ impl Builtin for PopdBuiltin {
             Some(spec) => stack_index(spec, stack.len())
                 .ok_or_else(|| anyhow!("popd: {spec}: directory stack index out of range"))?,
         };
-        if i == 0 {
+        if i == 0 && self.no_cd {
+            shell.dir_stack.remove(0);
+        } else if i == 0 {
             let next = shell.dir_stack.remove(0);
             if let Err(e) = change_dir(shell, &next, false) {
                 shell.dir_stack.insert(0, next);
@@ -371,12 +413,15 @@ impl Builtin for PwdBuiltin {
 
     fn run(self, shell: &mut Shell) -> Result<ExitStatus> {
         let physical = self.physical && !self.logical;
-        if !physical && let Some(pwd) = shell.env.get("PWD").filter(|p| !p.is_empty()) {
-            shell.outln(&pwd)?;
-            return Ok(ExitStatus::SUCCESS);
+        if !physical {
+            let pwd = logical_pwd(shell);
+            if !pwd.is_empty() {
+                shell.outln(&pwd)?;
+                return Ok(ExitStatus::SUCCESS);
+            }
         }
         let cwd = std::env::current_dir().map_err(|e| anyhow!("pwd: {}", strerror(e)))?;
-        shell.outln(&cwd.display().to_string())?;
+        shell.outln(&crate::bytes::from_os(cwd.as_os_str()))?;
         Ok(ExitStatus::SUCCESS)
     }
 }

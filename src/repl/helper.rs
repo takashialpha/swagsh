@@ -88,7 +88,7 @@ impl Names {
             };
             for entry in entries.flatten() {
                 if is_executable(&entry.path()) {
-                    programs.push(entry.file_name().to_string_lossy().into_owned());
+                    programs.push(crate::bytes::from_os_owned(entry.file_name()));
                 }
             }
         }
@@ -102,7 +102,7 @@ impl Names {
 impl Lookup for Names {
     fn command_exists(&self, name: &str) -> bool {
         if name.contains('/') {
-            let path = Path::new(name);
+            let path = &*crate::bytes::path(name);
             return is_executable(path) || (self.autocd && path.is_dir());
         }
         crate::builtins::lookup_builtin(name).is_some()
@@ -119,7 +119,7 @@ impl Lookup for Names {
                 .programs
                 .binary_search_by(|p| p.as_str().cmp(name))
                 .is_ok()
-            || (self.autocd && Path::new(name).is_dir())
+            || (self.autocd && crate::bytes::path(name).is_dir())
     }
 
     fn home(&self) -> Option<&str> {
@@ -351,12 +351,15 @@ fn matching<T>(mut items: Vec<T>, word: &str, case: Case, name: impl Fn(&T) -> &
 }
 
 /// The characters a completed word escapes with a backslash.
-const SPECIAL: &str = " \t\\'\"$`&;|<>()*?[]!#{}~";
+const SPECIAL: &str = " \t\\'\"$`&;|<>()*?[]!{}";
 
-fn escape(name: &str) -> String {
+/// `name` as a word, or with `!word_start`, the end of one: special
+/// characters escaped, and `~` and `#` too where they would mean home or a
+/// comment, at the word's start.
+fn escape(name: &str, word_start: bool) -> String {
     let mut out = String::with_capacity(name.len());
-    for c in name.chars() {
-        if SPECIAL.contains(c) {
+    for (i, c) in name.chars().enumerate() {
+        if SPECIAL.contains(c) || (word_start && i == 0 && matches!(c, '~' | '#')) {
             out.push('\\');
         }
         out.push(c);
@@ -404,7 +407,7 @@ impl Names {
             .into_iter()
             .map(|name| Pair {
                 display: name.to_owned(),
-                replacement: format!("{} ", escape(name)),
+                replacement: format!("{} ", escape(name, true)),
             })
             .collect()
     }
@@ -553,8 +556,10 @@ impl Names {
                 continue;
             }
             let path = match (word.strip_prefix("~/"), &self.home) {
-                (Some(rest), Some(home)) => Path::new(home).join(rest),
-                _ => PathBuf::from(&word),
+                (Some(rest), Some(home)) => {
+                    crate::bytes::path(home).join(&*crate::bytes::path(rest))
+                }
+                _ => crate::bytes::path(&word).into_owned(),
             };
             if after_cd && !path.is_dir() || word.contains('/') && !path.exists() {
                 return false;
@@ -632,12 +637,12 @@ impl Names {
             }];
         }
         let (dir_part, prefix) = split_dir(word);
-        self.entries(&self.expand_dir(dir_part), &unescape(prefix), dirs_only)
+        self.entries(&self.expand_dir(dir_part), &unquote(prefix), dirs_only)
             .into_iter()
             .map(|(name, is_dir)| Pair {
                 replacement: format!(
                     "{dir_part}{}{}",
-                    escape(&name),
+                    escape(&name, dir_part.is_empty()),
                     if is_dir { "/" } else { " " }
                 ),
                 display: if is_dir { format!("{name}/") } else { name },
@@ -650,7 +655,7 @@ impl Names {
     /// after a file.
     fn quoted_files(&self, quote: char, inner: &str, dirs_only: bool) -> Vec<Pair> {
         let (dir_part, prefix) = split_dir(inner);
-        self.entries(Path::new(dir_part), prefix, dirs_only)
+        self.entries(&crate::bytes::path(dir_part), prefix, dirs_only)
             .into_iter()
             .map(|(name, is_dir)| {
                 let quoted = if quote == '"' {
@@ -690,7 +695,7 @@ impl Names {
         let mut found: Vec<(String, bool)> = entries
             .flatten()
             .filter_map(|entry| {
-                let name = entry.file_name().to_string_lossy().into_owned();
+                let name = crate::bytes::from_os_owned(entry.file_name());
                 if name.starts_with('.') && !prefix.starts_with('.') {
                     return None;
                 }
@@ -717,7 +722,7 @@ impl Names {
     /// The directory a typed path's directory part names: with a leading `~`
     /// and `$NAME` expanded.
     fn expand_dir(&self, dir_part: &str) -> PathBuf {
-        let mut text = unescape(dir_part);
+        let mut text = unquote(dir_part);
         if let Some(rest) = text.strip_prefix('~')
             && (rest.is_empty() || rest.starts_with('/'))
             && let Some(home) = &self.home
@@ -739,7 +744,7 @@ impl Names {
                 text = format!("{value}{after}");
             }
         }
-        PathBuf::from(text)
+        crate::bytes::path(&text).into_owned()
     }
 }
 
@@ -748,6 +753,28 @@ impl Names {
 fn split_dir(word: &str) -> (&str, &str) {
     word.rfind('/')
         .map_or(("", word), |i| (&word[..=i], &word[i + 1..]))
+}
+
+/// `word` with its quotes and backslashes taken away, as the shell would:
+/// `'dir one'/` is `dir one/`.
+fn unquote(word: &str) -> String {
+    let mut out = String::with_capacity(word.len());
+    let mut quote = None;
+    let mut chars = word.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '\\') => out.extend(chars.next()),
+            (Some('"'), '\\') => match chars.next() {
+                Some(e @ ('"' | '\\' | '$' | '`')) => out.push(e),
+                Some(e) => out.extend(['\\', e]),
+                None => out.push('\\'),
+            },
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn unescape(word: &str) -> String {
@@ -761,6 +788,23 @@ fn unescape(word: &str) -> String {
         }
     }
     out
+}
+
+/// Where a path starts in `word`, when it follows an unescaped `=` or `:`
+/// in a word that is not itself a path (`a/b:c` is one file's name).
+fn value_start(word: &str) -> Option<usize> {
+    let mut at = None;
+    let mut escaped = false;
+    for (i, c) in word.char_indices() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '=' | ':' => at = Some(i + 1),
+            '/' if at.is_none() => return None,
+            _ => {}
+        }
+    }
+    at
 }
 
 /// The commands whose arguments are variable names.
@@ -785,11 +829,19 @@ impl Names {
                 && only.display == word[i + 1..]
                 && self
                     .variable(&only.display)
-                    .is_some_and(|value| !value.is_empty() && Path::new(value).is_dir())
+                    .is_some_and(|value| !value.is_empty() && crate::bytes::path(value).is_dir())
             {
                 only.replacement.push('/');
             }
             return (start + i, pairs);
+        }
+        // `VAR=pa`, `--file=pa`, `PATH=/bin:/us`: as in bash, the path is
+        // what follows the last `=` or `:`.
+        if quote.is_none()
+            && let Some(i) = value_start(word)
+        {
+            let dirs_only = false;
+            return (start + i, self.files(&word[i..], dirs_only));
         }
         // The scan of what comes before, with a word standing in for this
         // one, tells whether it is a command and which command it is for.

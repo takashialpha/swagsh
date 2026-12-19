@@ -242,14 +242,16 @@ impl State<'_> {
             return Err("bad modifier".to_owned());
         };
         i += 1;
-        let path = std::path::Path::new(value);
+        let path = &*crate::bytes::path(value);
         let result = match m {
-            'h' => path
-                .parent()
-                .map_or_else(|| value.to_owned(), |p| p.to_string_lossy().into_owned()),
-            't' => path
-                .file_name()
-                .map_or_else(|| value.to_owned(), |n| n.to_string_lossy().into_owned()),
+            'h' => path.parent().map_or_else(
+                || value.to_owned(),
+                |p| crate::bytes::from_os(p.as_os_str()).into_owned(),
+            ),
+            't' => path.file_name().map_or_else(
+                || value.to_owned(),
+                |n| crate::bytes::from_os(n).into_owned(),
+            ),
             'r' => match value.rfind('.') {
                 Some(dot) if !value[dot..].contains('/') => value[..dot].to_owned(),
                 _ => value.to_owned(),

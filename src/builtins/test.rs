@@ -330,7 +330,7 @@ pub fn unary_test(shell: &mut Shell, op: &str, operand: &str) -> Option<bool> {
 
 /// A test on the file at `path`, if `op` names one.
 fn file_test(op: &str, path: &str) -> Option<bool> {
-    let p = std::path::Path::new(path);
+    let p = &*crate::bytes::path(path);
     let meta = || std::fs::metadata(p);
     Some(match op {
         "-e" | "-a" => p.exists(),
@@ -359,7 +359,11 @@ fn file_test(op: &str, path: &str) -> Option<bool> {
 
 /// `a -nt b`, `a -ot b` or `a -ef b`, if `op` is one of those.
 pub fn file_compare(a: &str, op: &str, b: &str) -> Option<bool> {
-    let modified = |p: &str| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let modified = |p: &str| {
+        std::fs::metadata(crate::bytes::path(p))
+            .and_then(|m| m.modified())
+            .ok()
+    };
     Some(match op {
         // A file that exists is newer than one that does not.
         "-nt" => match (modified(a), modified(b)) {
@@ -370,7 +374,10 @@ pub fn file_compare(a: &str, op: &str, b: &str) -> Option<bool> {
             (Some(x), Some(y)) => x < y,
             (x, y) => x.is_none() && y.is_some(),
         },
-        "-ef" => match (std::fs::metadata(a), std::fs::metadata(b)) {
+        "-ef" => match (
+            std::fs::metadata(crate::bytes::path(a)),
+            std::fs::metadata(crate::bytes::path(b)),
+        ) {
             (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
             _ => false,
         },

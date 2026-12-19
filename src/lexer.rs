@@ -130,6 +130,7 @@ pub enum RedirKind {
     OutFd,
     InFd,
     BothOut,
+    BothAppend,
 }
 
 impl fmt::Display for Token {
@@ -194,10 +195,11 @@ pub struct Lexer<'src> {
     bodies_due: bool,
     heredoc_bodies: Vec<String>,
     /// Where here-doc bodies were read: the offset just past the newline
-    /// before them, the offset and line just past them. After a
-    /// [`Lexer::rewind`] the newline is lexed again with nothing pending,
-    /// and the body must be skipped rather than read as commands.
-    read_bodies: Vec<(usize, usize, usize)>,
+    /// before them, then the offset and line just past each. After a
+    /// [`Lexer::rewind`] the newline is lexed again with only the here-docs
+    /// after the rewind point pending, the last of those bodies: the ones
+    /// before must be skipped rather than read as commands.
+    read_bodies: Vec<(usize, Vec<(usize, usize)>)>,
     /// A here-doc body running into the end of input is reported through
     /// [`Lexer::heredoc_ran_out`] instead of with a warning.
     hold_unterminated: bool,
@@ -264,24 +266,33 @@ impl<'src> Lexer<'src> {
         if !std::mem::take(&mut self.bodies_due) {
             return;
         }
-        if self.pending_heredocs.is_empty() {
-            if let Some(&(_, end, line)) = self.read_bodies.iter().find(|r| r.0 == self.pos) {
+        let again = self.pending_heredocs.len();
+        if let Some((_, ends)) = self.read_bodies.iter().find(|r| r.0 == self.pos) {
+            let skipped = ends.len().saturating_sub(again);
+            if let Some(&(end, line)) = skipped.checked_sub(1).and_then(|i| ends.get(i)) {
                 self.pos = end;
                 self.line = line;
                 self.col = 1;
             }
+            self.read_pending_heredocs();
             return;
         }
         let start = self.pos;
-        self.read_pending_heredocs();
-        self.read_bodies.push((start, self.pos, self.line));
+        let ends = self.read_pending_heredocs();
+        self.read_bodies.push((start, ends));
     }
 
-    fn read_pending_heredocs(&mut self) {
-        for (delim, strip_tabs) in std::mem::take(&mut self.pending_heredocs) {
+    /// Reads the pending here-docs' bodies: where each ends, and the line
+    /// after it.
+    fn read_pending_heredocs(&mut self) -> Vec<(usize, usize)> {
+        let pending = std::mem::take(&mut self.pending_heredocs);
+        let mut ends = Vec::with_capacity(pending.len());
+        for (delim, strip_tabs) in pending {
             let body = self.read_heredoc_body(&delim, strip_tabs);
             self.heredoc_bodies.push(body);
+            ends.push((self.pos, self.line));
         }
+        ends
     }
 
     /// Byte offset of the next unread character.
@@ -730,7 +741,12 @@ impl<'src> Lexer<'src> {
             },
             Some(b'&') if self.peek() == Some(b'>') => {
                 self.advance();
-                RedirKind::BothOut
+                if self.peek() == Some(b'>') {
+                    self.advance();
+                    RedirKind::BothAppend
+                } else {
+                    RedirKind::BothOut
+                }
             }
             _ => return Err(self.err("internal error: lex_redir called on a non-redirection")),
         };
@@ -973,7 +989,7 @@ impl<'src> Lexer<'src> {
                 Some(_) => {}
             }
         }
-        let raw = String::from_utf8_lossy(&self.src[start..self.pos - 1]);
+        let raw = crate::bytes::decode(&self.src[start..self.pos - 1]);
         let from = buf.len() + 1;
         buf.push(QUOTE_START);
         buf.push_str(&crate::expand::ansi_c_unescape(&raw));

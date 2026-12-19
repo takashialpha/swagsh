@@ -872,7 +872,6 @@ mod set_options {
         let sh = run("set -E -T -B -h -o posix -o errtrace -o functrace; f=$-");
         assert!(sh.errtrace && sh.functrace && sh.posix);
         assert_eq!(sh.env.get("f").as_deref(), Some("hBET"));
-        assert_eq!(var("(set +B); s=$?", "s"), "2");
     }
 
     #[test]
@@ -1201,8 +1200,8 @@ mod bash_details {
             "a=$(ulimit -Sn hard; echo $?); alias x1=y; b=$(alias -p); alias =x 2>/dev/null; c=$?; \
              alias 'p/q=r' 2>/dev/null; d=$?; e=$(type -P cd; echo $?)$(type -P sh); \
              f=$(cd /tmp; cd /; pushd - >/dev/null; pwd); false & p=$!; wait $p; wait $p; g=$?; \
-             fn1() { echo from-child; }; export -f fn1; h=$(sh -c 'env' | grep -c '^BASH_FUNC_fn1%%=() {'); \
-             export -nf fn1; i=$(sh -c 'env' | grep -c BASH_FUNC_fn1)",
+             fn1() { echo from-child; }; export -f fn1; h=$(env | grep -c '^BASH_FUNC_fn1%%=() {'); \
+             export -nf fn1; i=$(env | grep -c BASH_FUNC_fn1)",
         );
         let e = sh.env.get("e").unwrap_or_default();
         assert!(e.starts_with('1') && e.ends_with("/sh"), "{e}");
@@ -1289,6 +1288,183 @@ mod bash_details {
     fn wait_outlasts_a_stop() {
         let sh = run("sleep 0.5 & p=$!; kill -STOP $p; (sleep 0.3; kill -CONT $p) & wait $p; a=$?");
         all(&sh, &[("a", "0")]);
+    }
+
+    #[test]
+    fn negative_descriptors_are_errors() {
+        let sh = run(
+            "x=-1; { echo hi >&$x; } 2>/dev/null; a=$?; v=-1; { : {v}>&-; } 2>/dev/null; b=$?; \
+             { exec {w}>&$x; } 2>/dev/null; c=$?",
+        );
+        all(&sh, &[("a", "1"), ("b", "1"), ("c", "1")]);
+    }
+
+    #[test]
+    fn read_timeouts_and_counts() {
+        let sh = run(
+            "{ read -t 1e20 x; a=$?; read -t -1 x; b=$?; } </dev/null 2>/dev/null; \
+             read -t 99999999999999999 c </dev/null; c=$?; \
+             read -N 3 d e <<< 'a\\bc'; read -n 3 f <<< 'a\\bcd'; \
+             read -N 4 g <<< $'ab\\\ncd'; p=$(echo z | read -p PROMPT q 2>&1)",
+        );
+        all(
+            &sh,
+            &[
+                ("a", "1"),
+                ("b", "1"),
+                ("c", "1"),
+                ("d", "abc"),
+                ("e", ""),
+                ("f", "abc"),
+                ("g", "abcd"),
+                ("p", ""),
+            ],
+        );
+    }
+
+    #[test]
+    fn waiting_for_pipeline_stages() {
+        let mut long = String::from("s=$(echo ok");
+        for _ in 0..300 {
+            long.push_str(" | cat");
+        }
+        long.push(')');
+        let sh = run(&format!(
+            "true | true | true | (sleep 0.3; exit 7) & wait $!; a=$?; {long}; \
+             {{ wait -- -1; b=$?; wait %9; c=$?; }} 2>/dev/null"
+        ));
+        all(&sh, &[("a", "7"), ("s", "ok"), ("b", "1"), ("c", "127")]);
+    }
+
+    #[test]
+    fn replacement_and_substring_details() {
+        let sh = run(
+            "x=abc; a=\"${x/b/\"don't\"}\"; y=\"it's\"; b=\"${y//\"'\"/\"'\\\\''\"}\"; \
+             unset z; c=\"[${z:0:-1}]\"",
+        );
+        all(&sh, &[("a", "adon'tc"), ("b", "it'\\''s"), ("c", "[]")]);
+    }
+
+    #[test]
+    fn hashall_and_braceexpand_options() {
+        let sh = run("set +h +B\na={x,y}; f=$-; set -hB\nb={x,y}; g=$-");
+        all(
+            &sh,
+            &[("a", "{x,y}"), ("b", "{x,y}"), ("f", ""), ("g", "hB")],
+        );
+        let sh = run("set +B\nset -B\nc=$(echo {p,q})");
+        all(&sh, &[("c", "p q")]);
+    }
+
+    #[test]
+    fn subshells_list_their_parents_traps() {
+        let sh = run("trap 'echo bye' EXIT; s=$(trap); t=$(trap 'echo x' USR1; trap); trap - EXIT");
+        all(
+            &sh,
+            &[
+                ("s", "trap -- 'echo bye' EXIT"),
+                ("t", "trap -- 'echo x' SIGUSR1"),
+            ],
+        );
+    }
+
+    #[test]
+    fn cd_falls_back_to_the_physical_path_and_pwd_checks_pwd() {
+        let dir = TempDir::new("cd-physical");
+        let d = dir.path().display();
+        let sh = run(&format!(
+            "a=$(mkdir -p {d}/r/a {d}/r/sub; ln -s {d}/r/a {d}/sl; cd {d}/sl/../sub && pwd -P); \
+             b=$(cd /tmp; PWD=/usr; pwd)"
+        ));
+        all(&sh, &[("a", &format!("{d}/r/sub")), ("b", "/tmp")]);
+    }
+
+    #[test]
+    fn more_builtin_options() {
+        let sh = run(
+            "a=$(command -v cd nope true; echo $?); b=$(umask 022; umask -p; umask -p -S); \
+             c=$(pushd -n /tmp >/dev/null; pushd -n /usr >/dev/null; dirs +1; dirs -0; popd -n >/dev/null; dirs -p | wc -l)",
+        );
+        all(
+            &sh,
+            &[
+                ("a", "cd\ntrue\n0"),
+                ("b", "umask 0022\numask -S u=rwx,g=rx,o=rx"),
+                ("c", "/usr\n/tmp\n2"),
+            ],
+        );
+    }
+
+    #[test]
+    fn replacement_and_pattern_details() {
+        let sh = run(
+            "shopt -s extglob; x='a b'; a=\"${x// /$'\\n'}\"; e=; b=\"[${e//?(a)/X}]\"; \
+             y='a[b'; c=\"${y//[/X}\"; w=a.b; d=\"${w/./\\.}\"; z='a*b'; f=\"${z//'*'/X}\"; \
+             g=$(printf %s $'\\c?' | od -An -tx1); set -- p q; IFS=:; h=$(cat <<EOF\n$*\nEOF\n); unset IFS",
+        );
+        all(
+            &sh,
+            &[
+                ("a", "a\nb"),
+                ("b", "[]"),
+                ("c", "aXb"),
+                ("d", "a.b"),
+                ("f", "aXb"),
+                ("g", " 7f"),
+                ("h", "p q"),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_reference_to_its_own_name_is_the_outer_variable() {
+        let sh =
+            run("f() { local -n arr=$1; arr=(x y); }; arr=(1); f arr 2>/dev/null; a=\"${arr[*]}\"");
+        all(&sh, &[("a", "x y")]);
+    }
+
+    #[test]
+    fn heredoc_bodies_after_a_rewind() {
+        let sh = run("s=$(cat <<A; [[ b ]] && cat <<B\none\nA\ntwo\nB\n)");
+        all(&sh, &[("s", "one\ntwo")]);
+    }
+
+    #[test]
+    fn nul_bytes_as_in_bash() {
+        let sh = run(
+            "a=$(printf 'a\\0b' 2>/dev/null); a=${#a}; b=$(printf 'c\\0d\\n' | { read -r y; echo ${#y}; }); \
+             printf -v z 'e\\0f'; c=${#z}; d=$(printf 'g\\0h\\0' | { mapfile -t m; echo ${#m[0]}; })",
+        );
+        all(&sh, &[("a", "2"), ("b", "2"), ("c", "1"), ("d", "1")]);
+    }
+
+    #[test]
+    fn patterns_search_in_linear_time() {
+        let started = std::time::Instant::now();
+        let sh = run(
+            "shopt -s extglob; x=$(printf '%.0sxya' {1..8000}); a=${x//a*b/}; a=${#a}; \
+             y=$(printf '%.0sbc' {1..1000}); b=${y//+(b)/c}; b=${#b}",
+        );
+        all(&sh, &[("a", "24000"), ("b", "2000")]);
+        // Quadratic, it took several seconds even optimized.
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn saved_descriptors_survive_redirects_of_their_number() {
+        let dir = TempDir::new("saved-fds");
+        let d = dir.path().display();
+        let sh = run(&format!(
+            "a=$(echo x >/dev/null 10>{d}/f; echo visible); b=$({{ {{ exec 10>/dev/null; }} 2>/dev/null; echo e >&2; }} 2>&1); \
+             c=$(echo both &>>{d}/g; echo again &>>{d}/g; cat {d}/g)"
+        ));
+        all(&sh, &[("a", "visible"), ("b", "e"), ("c", "both\nagain")]);
+    }
+
+    #[test]
+    fn errtrace_reaches_subshells() {
+        let sh = run("n=$(set -E; trap 'echo e' ERR; (false); true); n=$(echo \"$n\" | wc -l)");
+        all(&sh, &[("n", "2")]);
     }
 
     #[test]
@@ -1490,7 +1666,8 @@ mod config_file {
         let config_dir = dir.path().join("swagsh");
         assert!(std::fs::create_dir(&config_dir).is_ok());
         let text = "[prompt]\ndirectory = \"no-such-color\"\n[prompt.git]\nenabled = false\n\
-                    status = true\n[history]\nsize = \"many\"\nignore_dups = false\nbogus = 1\n";
+                    status = true\n[history]\nsize = [\n  1,\n  2,\n]\nignore_dups = false\nbogus = 1\n\
+                    [nope]\nx = 1\n";
         assert!(std::fs::write(config_dir.join("config.toml"), text).is_ok());
         let sh = run(&format!("XDG_CONFIG_HOME={}", dir.path().display()));
         let (config, note) = crate::repl::config::load(&sh.env);
@@ -1500,7 +1677,7 @@ mod config_file {
         assert_eq!(config.history.size, defaults.history.size);
         assert_eq!(config.prompt.directory, defaults.prompt.directory);
         let note = note.unwrap_or_default();
-        for problem in ["line 7", "line 9", "prompt.directory"] {
+        for problem in ["history.size", "history.bogus", "nope", "prompt.directory"] {
             assert!(note.contains(problem), "{problem} not in {note}");
         }
     }
@@ -1777,5 +1954,118 @@ mod manpage {
         let found = crate::repl::manpage::subcommands("tool", &path, None);
         assert_eq!(found, vec![("sub".to_owned(), String::new())]);
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
+}
+
+mod bytes_not_utf8 {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    use super::*;
+
+    #[test]
+    fn are_kept_through_variables_files_and_programs() {
+        let dir = TempDir::new("bytes");
+        let d = dir.path().display();
+        let sh = run(&format!(
+            r#"x=$'a\xffb'; n=${{#x}}; mid=$(printf %s "${{x:1:1}}" | od -An -tx1)
+            s=$(printf 'c\xfed'); sn=${{#s}}
+            e=$'\xc3'$'\xa9'; en=${{#e}}; [[ $e == é ]] && eq=1
+            printf 'r\xfd\n' | {{ read l; printf %s "$l" > {d}/read.out; }}
+            echo "$x" > {d}/$'f\xfc'; for f in {d}/f*; do [ -e "$f" ] && found=${{f##*/}}; done
+            mkdir {d}/$'d\xfb' && here=$(cd {d}/$'d\xfb' && pwd | od -An -tx1 | tr -d ' \n')
+            q=$(printf %q "$x"); dq=$(declare -p x)
+            export V=$'\xfa'; env=$(env | grep -a '^V=' | od -An -tx1 | tr -d ' \n'); unset V"#
+        ));
+        let values = [
+            ("n", "3"),
+            ("mid", " ff"),
+            ("sn", "3"),
+            ("en", "1"),
+            ("eq", "1"),
+            ("q", "$'a\\377b'"),
+            ("dq", "declare -- x=$'a\\377b'"),
+            ("env", "563dfa0a"),
+        ];
+        for (name, want) in values {
+            assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
+        }
+        assert!(sh.env.get("here").is_some_and(|h| h.ends_with("2f64fb0a")));
+        assert_eq!(
+            std::fs::read(dir.path().join("read.out")).ok(),
+            Some(b"r\xfd".to_vec())
+        );
+        let file = std::ffi::OsStr::from_bytes(b"f\xfc");
+        assert_eq!(
+            std::fs::read(dir.path().join(file)).ok(),
+            Some(b"a\xffb\n".to_vec())
+        );
+        assert!(
+            sh.env
+                .get("found")
+                .is_some_and(|f| *crate::bytes::encode(&f) == b"f\xfc"[..])
+        );
+    }
+}
+
+mod completion {
+    use rustyline::completion::Completer;
+    use rustyline::history::DefaultHistory;
+
+    use super::*;
+
+    /// The replacements Tab offers at the end of `line`, and where they go.
+    fn complete(sh: &Shell, line: &str) -> (usize, Vec<String>) {
+        let helper = crate::repl::helper::ShellHelper::new(&crate::repl::config::Config::default());
+        helper.refresh(sh);
+        let history = DefaultHistory::new();
+        let ctx = rustyline::Context::new(&history);
+        let (start, pairs) = helper.complete(line, line.len(), &ctx).unwrap_or_default();
+        (start, pairs.into_iter().map(|p| p.replacement).collect())
+    }
+
+    #[test]
+    fn paths_quoted_escaped_and_after_assignments() {
+        let dir = TempDir::new("completion");
+        let d = dir.path().display().to_string();
+        for f in [
+            "my file.txt",
+            "it's.txt",
+            "dir one/",
+            "dir one/inner.rs",
+            "plain/",
+            "tilde~x",
+            "#hash",
+        ] {
+            let path = dir.path().join(f);
+            let made = if f.ends_with('/') {
+                std::fs::create_dir_all(&path)
+            } else {
+                std::fs::write(&path, "")
+            };
+            assert!(made.is_ok());
+        }
+        let sh = run(&format!("D={d}; ZQXV_COMPLETION=1"));
+        let cases: &[(String, usize, &str)] = &[
+            (format!("ls {d}/my"), 3, "/my\\ file.txt "),
+            (format!("ls '{d}/it"), 3, "/it'\\''s.txt' "),
+            (format!("ls \"{d}/dir one/in"), 3, "/dir one/inner.rs\" "),
+            (format!("ls '{d}/dir one'/in"), 3, "'/inner.rs "),
+            (format!("ls {d}/ti"), 3, "/tilde~x "),
+            (format!("ls {d}/#"), 3, "/#hash "),
+            (format!("X={d}/my"), 2, "/my\\ file.txt "),
+            (format!("cmd --file={d}/pl"), 11, "/plain/"),
+            (format!("P=/usr:{d}/pl"), 7, "/plain/"),
+        ];
+        for (line, start, end) in cases {
+            let (at, found) = complete(&sh, line);
+            assert_eq!(at, *start, "{line}");
+            assert!(
+                matches!(found.as_slice(), [only] if only.ends_with(end)),
+                "{line}: {found:?}"
+            );
+        }
+        assert_eq!(complete(&sh, "cd $D/di").1.len(), 1);
+        assert!(complete(&sh, "ec").1.contains(&"echo ".to_owned()));
+        assert_eq!(complete(&sh, "unset ZQXV_").1, ["ZQXV_COMPLETION"]);
     }
 }
