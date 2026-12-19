@@ -1,22 +1,16 @@
-//! Bytes that are not UTF-8, carried through the shell's text unchanged.
+//! Bytes that are not UTF-8, kept through the shell's `String`s.
 //!
-//! The shell keeps words and values as `String`s, but a file name, an
-//! argument or a program's output may hold any bytes. Each byte that is no
-//! part of a UTF-8 character becomes one character of a range no text
-//! uses, U+10FF80 to U+10FFFF (the last of Plane 16's private use area),
-//! where it comes in, and the byte again where it goes out: to a file, a
-//! program, its arguments, environment or a path. So `$(printf '\xff')`
-//! is one character, as in bash, and writing it writes `0xff`.
-//!
-//! A real U+10FF80 to U+10FFFF read as UTF-8 would go out as a single byte;
-//! no text is known to use them.
+//! Each becomes one character of U+10FF80..=U+10FFFF (private use, which
+//! no text is known to use) where it comes in, and the byte again where it
+//! goes out (output, arguments, environment, paths). So `$(printf '\xff')`
+//! is one character, as in bash.
 
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
-/// The character byte `0x80 + n` becomes; [`raw_byte`] reads it back.
+/// Byte `b` (from 0x80) is held as character `BASE + b`.
 const BASE: u32 = 0x10_FF00;
 
 /// The character standing for `byte`, one that is not UTF-8 on its own.

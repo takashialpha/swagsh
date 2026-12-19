@@ -24,6 +24,10 @@ just fuzz-all             # every target, 60s each
 just fuzz-build           # compile them only (what CI checks)
 ```
 
+CI builds the targets on every push. The fuzz workflow runs each one for
+10 minutes on a pull request, 30 minutes weekly, or as long as asked when
+started by hand, and keeps the corpus between runs.
+
 ## Targets
 
 | Target | Exercises | Why it's a good target |

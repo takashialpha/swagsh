@@ -353,9 +353,8 @@ fn matching<T>(mut items: Vec<T>, word: &str, case: Case, name: impl Fn(&T) -> &
 /// The characters a completed word escapes with a backslash.
 const SPECIAL: &str = " \t\\'\"$`&;|<>()*?[]!{}";
 
-/// `name` as a word, or with `!word_start`, the end of one: special
-/// characters escaped, and `~` and `#` too where they would mean home or a
-/// comment, at the word's start.
+/// `name` with special characters escaped; `~` and `#` only at a
+/// `word_start`, where they mean home or a comment.
 fn escape(name: &str, word_start: bool) -> String {
     let mut out = String::with_capacity(name.len());
     for (i, c) in name.chars().enumerate() {

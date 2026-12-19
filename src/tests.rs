@@ -1396,7 +1396,17 @@ mod bash_details {
     fn more_builtin_options() {
         let sh = run(
             "a=$(command -v cd nope true; echo $?); b=$(umask 022; umask -p; umask -p -S); \
-             c=$(pushd -n /tmp >/dev/null; pushd -n /usr >/dev/null; dirs +1; dirs -0; popd -n >/dev/null; dirs -p | wc -l)",
+             c=$(pushd -n /tmp >/dev/null; pushd -n /usr >/dev/null; dirs +1; dirs -0; popd -n >/dev/null; dirs -p | wc -l); \
+             d=$(PATH=/nowhere; command -p -v sh; echo $PATH)",
+        );
+        // `command -p` searches the C library's standard path, as bash does.
+        let sh_dir = crate::sys::standard_path()
+            .split(':')
+            .find(|dir| Path::new(dir).join("sh").exists())
+            .map(str::to_owned);
+        assert_eq!(
+            sh.env.get("d"),
+            sh_dir.map(|dir| format!("{dir}/sh\n/nowhere"))
         );
         all(
             &sh,

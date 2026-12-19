@@ -73,14 +73,12 @@ struct LineReader {
     chars: usize,
     /// Continuation bytes the character being read still needs.
     pending: usize,
-    /// The last byte was a backslash escaping the next (without `-r`), so
-    /// it counts toward no `-n` limit.
+    /// The last byte was an escaping backslash, which `-n` does not count.
     escaped: bool,
-    /// What a NUL byte that is not the delimiter does.
     nul: Nul,
 }
 
-/// What a NUL byte in a line does, which no shell value can hold.
+/// What a NUL byte that is not the delimiter does: no value can hold one.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Nul {
     /// It is left out (`read`).
@@ -122,7 +120,6 @@ impl LineReader {
                 self.escaped = false;
                 continue;
             }
-            // A shell value cannot hold NUL: bash leaves it out.
             if b == 0 && self.nul == Nul::Ends {
                 self.nul = Nul::Ended;
             }

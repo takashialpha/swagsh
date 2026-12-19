@@ -79,13 +79,10 @@ pub fn ext_match(pattern: &str, text: &str, nocase: bool) -> Option<bool> {
     Some(m.ends(&nodes, 0)[t.len()])
 }
 
-/// The leftmost non-empty match of extended pattern `pattern` in `text`
-/// from byte `from`, the longest there, as byte offsets; with `anchored`,
-/// the longest match at `from`, empty or not. `None` if there is none;
-/// `Err` if the pattern is not well formed.
-///
-/// One matcher serves every start, so what a group matches from a
-/// position is worked out once, not again for each start before it.
+/// The leftmost-longest non-empty match of `pattern` in `text` from byte
+/// `from`; with `anchored`, the longest at `from`, empty or not. `Err` if
+/// the pattern is not well formed. One matcher serves every start, so a
+/// group's matches from a position are worked out once.
 pub fn ext_search(
     pattern: &str,
     text: &str,

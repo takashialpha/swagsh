@@ -357,9 +357,8 @@ impl Shell {
                 }
                 self.reset_traps_for_subshell();
                 if ignores_interrupts {
-                    // POSIX: with no job control to stop them, `^C` and `^\`
-                    // reach background commands too, which ignore them. Set
-                    // after the reset above, which would undo it.
+                    // POSIX: with no job control, background commands ignore
+                    // `^C` and `^\`. After the reset above, which would undo it.
                     // SAFETY: in the child, single-threaded.
                     unsafe {
                         let _ = sigaction(Signal::INT, SigHandler::Ignore);

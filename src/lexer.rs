@@ -4,9 +4,8 @@ use std::fmt;
 const UTF8_CONT_START: u8 = 0x80;
 const UTF8_CONT_END: u8 = 0xBF;
 
-// Sentinels used to communicate single-quote boundaries to decompose_word.
-// The same characters in the source are written backslash-escaped (see
-// `is_marker`), so they never read as markers.
+// Where a lexed word's single-quoted text starts and ends, for the
+// parser. In the source these characters are escaped (`is_marker`).
 pub const QUOTE_START: char = '\x01';
 pub const QUOTE_END: char = '\x02';
 /// Marks a process substitution in a lexed word: followed by `<` or `>`,
@@ -24,9 +23,7 @@ pub const fn is_marker(b: u8) -> bool {
 /// Every syntactic atom the shell lexer can emit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Token {
-    // Words & literals
     Word(String),
-    // Operators
     Pipe,
     /// `|&`: a pipe that takes standard error too.
     PipeAnd,
@@ -44,9 +41,7 @@ pub enum Token {
     LBrace,
     RBrace,
     Bang,
-    // Redirections
     Redir(RedirToken),
-    // Here-documents & here-strings
     HereDoc {
         body: String,
         quoted: bool,
@@ -64,7 +59,6 @@ pub enum Token {
     ArithCmd(String),
     /// `name=(items)` or `name+=(items)`.
     ArrayAssign(Box<ArrayLiteral>),
-    // Reserved words
     If,
     Then,
     Else,
@@ -79,7 +73,6 @@ pub enum Token {
     Case,
     Esac,
     Function,
-    // Structural
     Newline,
     Eof,
 }
@@ -555,9 +548,8 @@ impl<'src> Lexer<'src> {
                     self.lex_single_quoted(&mut delim)?;
                     quoted = true;
                 }
-                // POSIX: if any part of the delimiter is quoted, the body is not expanded.
-                // Taken as text, nothing expanded: inside the quotes a
-                // backslash only escapes `"`, `\\`, `$` and `` ` ``.
+                // A quoted delimiter leaves the body unexpanded; inside the
+                // quotes a backslash only escapes `"`, `\\`, `$` and `` ` ``.
                 Some(b'"') => {
                     self.advance();
                     loop {

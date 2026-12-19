@@ -118,10 +118,6 @@ impl Builtin for TypeBuiltin {
     }
 }
 
-/// A guaranteed-to-find-the-standard-utilities `PATH`, used by `command -p`
-/// instead of the shell's own possibly-tampered-with `$PATH`.
-const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-
 #[derive(Parser)]
 #[command(
     name = "command",
@@ -168,7 +164,7 @@ impl Builtin for CommandBuiltin {
 
         let old_path = self.default_path.then(|| {
             let old = shell.env.get("PATH");
-            shell.env.set("PATH", DEFAULT_PATH);
+            shell.env.set("PATH", crate::sys::standard_path());
             old
         });
         let result = if describe {

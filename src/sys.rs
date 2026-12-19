@@ -185,6 +185,22 @@ pub fn kill(pid: c_int, signum: c_int) -> Result<(), Errno> {
     Ok(())
 }
 
+/// The `PATH` that finds the standard utilities (`confstr(_CS_PATH)`), as
+/// `command -p` uses; `/bin:/usr/bin` if the C library has none.
+#[must_use]
+pub fn standard_path() -> String {
+    let mut buf = [0u8; 256];
+    // SAFETY: `buf` is writable for its whole length, which is passed; the
+    // result is NUL-terminated within it, or truncated when longer.
+    let len = unsafe { libc::confstr(libc::_CS_PATH, buf.as_mut_ptr().cast(), buf.len()) };
+    match CStr::from_bytes_until_nul(&buf) {
+        Ok(path) if len > 0 && len <= buf.len() && !path.is_empty() => {
+            crate::bytes::decode(path.to_bytes()).into_owned()
+        }
+        _ => "/bin:/usr/bin".to_owned(),
+    }
+}
+
 /// The C library's description of signal `signum` (`strsignal(3)`), such
 /// as `Terminated`.
 #[must_use]
