@@ -9,8 +9,15 @@ use libfuzzer_sys::fuzz_target;
 // `arbitrary` instead of a single `&str`), `parse_param_op` (parses
 // `${var#pat}`/`${var:-word}`/... apart), and `strip_prefix`/`strip_suffix`
 // (the `#`/`##`/`%`/`%%` operators themselves).
+//
+// Matching extended patterns costs more than linear time, by design: the
+// lengths are capped so that a slow input stands out (`just fuzz` fails
+// one that takes a minute) instead of every long one being slow.
 fuzz_target!(|input: (String, String)| {
     let (a, b) = input;
+    if a.chars().count() > 256 || b.chars().count() > 256 {
+        return;
+    }
 
     let _ = swagsh::expand::glob_match(&a, &b);
     let _ = swagsh::expand::parse_param_op(&a);

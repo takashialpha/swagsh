@@ -300,7 +300,7 @@ fn test_integer(s: &str) -> Result<i64, String> {
     {
         return Ok(n);
     }
-    Err(format!("{s}: integer expected"))
+    Err(format!("{s}: integer expression expected"))
 }
 
 /// The comparison `-eq`, `-ne`, `-lt`, `-le`, `-gt` or `-ge` stands for.

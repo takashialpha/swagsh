@@ -182,6 +182,8 @@ fn lock<T>(shared: &Shared<T>) -> MutexGuard<'_, T> {
 pub struct ShellHelper {
     names: Shared<Names>,
     request: Shared<Option<Request>>,
+    /// The line being edited and its cursor, as last drawn.
+    editing: Mutex<(String, usize)>,
     /// `None` with highlighting off.
     styles: Option<Styles>,
     suggestions: Suggestions,
@@ -217,6 +219,7 @@ impl ShellHelper {
                 ..Names::default()
             })),
             request: Shared::default(),
+            editing: Mutex::default(),
             styles,
             suggestions: Suggestions {
                 enabled: config.suggestions.enabled,
@@ -259,6 +262,16 @@ impl ShellHelper {
     /// prompt; empty at the first prompt.
     pub fn set_context(&self, text: &str) {
         text.clone_into(&mut lock(&self.names).context);
+    }
+
+    /// The line being edited and its cursor, as last drawn: what was typed
+    /// when the editor gave up on input it could not read.
+    #[must_use]
+    pub fn editing(&self) -> (String, usize) {
+        self.editing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// What a key asked for while the line was read, if anything.
@@ -367,14 +380,30 @@ fn matching<T>(mut items: Vec<T>, word: &str, case: Case, name: impl Fn(&T) -> &
 const SPECIAL: &str = " \t\\'\"$`&;|<>()*?[]!{}";
 
 /// `name` with special characters escaped; `~` and `#` only at a
-/// `word_start`, where they mean home or a comment.
+/// `word_start`, where they mean home or a comment. A control character
+/// or a byte that is not UTF-8 is written `$'\n'` or `$'\xff'`, as bash
+/// does: a newline left as it is would end the command there.
 fn escape(name: &str, word_start: bool) -> String {
+    use std::fmt::Write as _;
     let mut out = String::with_capacity(name.len());
     for (i, c) in name.chars().enumerate() {
-        if SPECIAL.contains(c) || (word_start && i == 0 && matches!(c, '~' | '#')) {
-            out.push('\\');
+        if let Some(byte) = crate::bytes::raw_byte(c) {
+            let _ = write!(out, "$'\\x{byte:02x}'");
+            continue;
         }
-        out.push(c);
+        match c {
+            '\n' => out.push_str("$'\\n'"),
+            '\t' => out.push_str("$'\\t'"),
+            c if c.is_ascii_control() => {
+                let _ = write!(out, "$'\\x{:02x}'", u32::from(c));
+            }
+            c => {
+                if SPECIAL.contains(c) || (word_start && i == 0 && matches!(c, '~' | '#')) {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
+        }
     }
     out
 }
@@ -1040,6 +1069,8 @@ impl Hinter for ShellHelper {
     type Hint = String;
 
     fn hint(&self, line: &str, pos: usize, ctx: &Context<'_>) -> Option<String> {
+        // The editor asks for a hint each time it draws the line.
+        *self.editing.lock().unwrap_or_else(PoisonError::into_inner) = (line.to_owned(), pos);
         let s = &self.suggestions;
         if !s.enabled || line.is_empty() || pos < line.len() {
             return None;

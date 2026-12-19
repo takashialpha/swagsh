@@ -218,10 +218,10 @@ impl Shell {
         let mut show_menu = true;
         let result = loop {
             if show_menu {
-                eprint!("{menu}");
+                crate::errfmt::eprint_bytes(&menu);
             }
             let ps3 = self.env.get("PS3").unwrap_or_else(|| "#? ".to_owned());
-            eprint!("{ps3}");
+            crate::errfmt::eprint_bytes(&ps3);
             let (line, found) = match crate::builtins::read_line(0) {
                 Ok(read) => read,
                 Err(e) => break Err(e.into()),

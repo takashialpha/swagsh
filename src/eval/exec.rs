@@ -378,6 +378,12 @@ impl Shell {
     fn exec_in_child(&mut self, cmd: &Command) -> i32 {
         match cmd {
             Command::Simple(sc) => self.exec_simple_in_child(sc),
+            // Already a process of its own: forking again would leave `$!`
+            // naming a parent that a signal does not stop the body with.
+            Command::Group(gc) if gc.subshell => match self.run_list(&gc.body) {
+                Ok(s) => s.0,
+                Err(e) => child_error_status(e),
+            },
             other => match self.run_command(other) {
                 Ok(s) => s.0,
                 Err(e) => child_error_status(e),
@@ -658,6 +664,9 @@ impl Shell {
             match self.wait_once(if any { None } else { Some(pid) })? {
                 Some((w, _)) if waited_pid(w).is_some_and(|p| p != pid) => self.background_event(w),
                 Some((Waited::Exited(_, status), signal)) => {
+                    // A stage of a job: the job is done once all of them are,
+                    // even if it stopped in between.
+                    self.jobs.mark_pid_done(pid, status);
                     // The terminal sent `^C` to the child's group alone: the
                     // shell takes it as its own, to stop the loop or list
                     // the child ran in, as bash does.
@@ -808,11 +817,14 @@ impl Shell {
                 }
                 if status.stopped() {
                     // Any process of the job: its leader may have exited.
-                    if let Some(job) = self.jobs.by_pid_mut(pid) {
+                    // Announced once, not for each process that stops.
+                    let first = self.jobs.by_pid_mut(pid).is_some_and(|job| {
+                        let first = job.state != JobState::Stopped;
                         job.state = JobState::Stopped;
                         job.stop_announced = true;
-                    }
-                    if let Some(job) = self.jobs.iter().find(|j| j.pids.contains(&pid)) {
+                        first
+                    });
+                    if first && let Some(job) = self.jobs.iter().find(|j| j.pids.contains(&pid)) {
                         eprintln!(
                             "\n{}",
                             self.jobs.describe(job, false, crate::paint::stderr())
@@ -1009,6 +1021,7 @@ fn describe_word(word: &Word) -> String {
         Word::Compound(parts) => parts.iter().map(describe_word).collect(),
         Word::Quoted(inner) => describe_word(inner),
         Word::Assign(assign) => format!("{}=...", assign.name),
+        Word::Braced { plain, .. } => describe_word(plain),
     }
 }
 
@@ -1079,7 +1092,7 @@ fn execvp_path(
     let mut last_err = Errno::NOENT;
     for dir in std::env::split_paths(&path_var) {
         let mut full = dir;
-        full.push(std::str::from_utf8(name_bytes).unwrap_or(""));
+        full.push(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(name_bytes));
         if let Ok(candidate) = CString::new(full.as_os_str().as_encoded_bytes()) {
             if display_argv0.is_none() {
                 argv_ptrs[0] = candidate.as_ptr().cast::<u8>();

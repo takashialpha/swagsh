@@ -832,12 +832,13 @@ impl Shell {
         let mut status = ExitStatus::SUCCESS;
         let mut echoed = 0;
         loop {
-            let next = parser.next_command(Some(self.env.aliases()), self.braceexpand);
+            let next = parser.next_command(Some(self.env.aliases()));
+            // What was read before `set -v` is not echoed once it is on.
+            let end = parser.consumed_offset().max(echoed);
             if self.verbose {
-                let end = parser.consumed_offset().max(echoed);
-                eprint!("{}", &src[echoed..end]);
-                echoed = end;
+                crate::errfmt::eprint_bytes(&src[echoed..end]);
             }
+            echoed = end;
             match next {
                 Ok(Some(program)) => status = self.run_discarding(&program)?,
                 Ok(None) => return Ok(status),
@@ -995,7 +996,7 @@ impl Shell {
         if !trace.is_empty() {
             let line = trace.join(" ");
             let ps4 = self.xtrace_prefix();
-            eprintln!("{ps4}{line}");
+            crate::errfmt::eprint_bytes(&format!("{ps4}{line}\n"));
         }
     }
 

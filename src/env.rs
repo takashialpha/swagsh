@@ -411,8 +411,9 @@ impl Env {
         value: String,
         old: Option<&str>,
     ) -> Result<String, AssignError> {
+        // Bytes appended can finish a character the old value began.
         let join = |value: String| match old {
-            Some(old) => format!("{old}{value}"),
+            Some(old) => crate::bytes::normalize(format!("{old}{value}")),
             None => value,
         };
         if self.attrs.is_empty() {

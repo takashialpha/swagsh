@@ -84,7 +84,7 @@ pub fn run_interactive(mut shell: Shell, cli: &Cli) -> Result<()> {
                     continue;
                 };
                 if shell.verbose {
-                    eprint!("{full_text}");
+                    crate::errfmt::eprint_bytes(&full_text);
                 }
                 // One history entry for the whole command, however many lines it took.
                 let entry = if settings.history.ignore_space {
@@ -371,6 +371,18 @@ fn read_line(
                 shell.jobs.mark_stop_announced(id);
             }
         }
+        // A byte that is not UTF-8, such as Alt on a terminal sending 8-bit
+        // Meta: the editor gives up on the line, which is taken up again.
+        if let Err(ReadlineError::Io(e)) = &input
+            && e.kind() == std::io::ErrorKind::InvalidData
+            && let Some(helper) = rl.helper()
+        {
+            let (line, pos) = helper.editing();
+            let _ = menu::erase(&prompt.1, &line);
+            eprint!("\x07");
+            initial = Some((line, pos));
+            continue;
+        }
         let request = rl.helper().and_then(helper::ShellHelper::take_request);
         let (Ok(_), Some(request)) = (&input, request) else {
             return input;
@@ -541,7 +553,7 @@ fn read_program(
     let mut buf = join_backslash_continuations(shell, "", first_line, rl, ps2)?;
     buf.push('\n');
     loop {
-        match crate::parser::parse_with_aliases(&buf, Rc::clone(&aliases), shell.braceexpand) {
+        match crate::parser::parse_with_aliases(&buf, Rc::clone(&aliases)) {
             Ok(program) => return Some((buf, Ok(program))),
             Err(e) if e.incomplete => {
                 let next_line = match read_more(shell, rl, &buf, ps2) {

@@ -80,15 +80,9 @@ pub fn ext_match(pattern: &str, text: &str, nocase: bool) -> Option<bool> {
 }
 
 /// The leftmost-longest non-empty match of `pattern` in `text` from byte
-/// `from`; with `anchored`, the longest at `from`, empty or not. `Err` if
-/// the pattern is not well formed. One matcher serves every start, so a
+/// `from`. `Err` if the pattern is not well formed. One matcher serves every start, so a
 /// group's matches from a position are worked out once.
-pub fn ext_search(
-    pattern: &str,
-    text: &str,
-    from: usize,
-    anchored: bool,
-) -> Result<Option<(usize, usize)>, ()> {
+pub fn ext_search(pattern: &str, text: &str, from: usize) -> Result<Option<(usize, usize)>, ()> {
     let p: Vec<char> = pattern.chars().collect();
     let (nodes, end) = parse(&p, 0, false).ok_or(())?;
     if end != p.len() {
@@ -107,19 +101,61 @@ pub fn ext_search(
         groups: RefCell::default(),
     };
     let first = offsets.partition_point(|&o| o < from);
-    let last = if anchored {
-        first
-    } else {
-        t.len().saturating_sub(1)
-    };
-    for start in first..=last {
+    for start in first..t.len() {
         if let Some(end) = m.ends(&nodes, start).iter().rposition(|&on| on)
-            && (end > start || anchored)
+            && end > start
         {
             return Ok(Some((offsets[start], offsets[end])));
         }
     }
     Ok(None)
+}
+
+/// Where the longest match of `pattern` (or with `!longest`, the shortest)
+/// anchored at the start of `text` ends, or with `from_end`, where the one
+/// anchored at its end starts. `Err` if the pattern is not well formed.
+/// One matcher serves every candidate, so a group's matches from a
+/// position are worked out once, not once per candidate.
+pub fn ext_anchored(
+    pattern: &str,
+    text: &str,
+    from_end: bool,
+    longest: bool,
+) -> Result<Option<usize>, ()> {
+    let p: Vec<char> = pattern.chars().collect();
+    let (nodes, end) = parse(&p, 0, false).ok_or(())?;
+    if end != p.len() {
+        return Err(());
+    }
+    let offsets: Vec<usize> = text
+        .char_indices()
+        .map(|(i, _)| i)
+        .chain([text.len()])
+        .collect();
+    let t: Vec<char> = text.chars().collect();
+    let m = Matcher {
+        p: &p,
+        t: &t,
+        nocase: false,
+        groups: RefCell::default(),
+    };
+    let n = t.len();
+    let found = if from_end {
+        let fits = |&start: &usize| m.ends(&nodes, start)[n];
+        if longest {
+            (0..=n).find(fits)
+        } else {
+            (0..=n).rev().find(fits)
+        }
+    } else {
+        let ends = m.ends(&nodes, 0);
+        if longest {
+            ends.iter().rposition(|&on| on)
+        } else {
+            ends.iter().position(|&on| on)
+        }
+    };
+    Ok(found.map(|i| offsets[i]))
 }
 
 /// Parses `p` from `i` until its end, or with `in_group`, until the `|` or

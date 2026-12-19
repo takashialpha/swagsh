@@ -13,6 +13,12 @@ pub fn strerror(err: impl std::fmt::Display) -> String {
 
 /// Prints `swagsh: <message>`, through [`strerror`]: every error the
 /// interpreter catches is reported here.
+/// Writes `text` to standard error, with each byte that is not UTF-8 as
+/// it was.
+pub fn eprint_bytes(text: &str) {
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), &crate::bytes::encode(text));
+}
+
 pub fn emit(err: impl std::fmt::Display) {
     let name = crate::paint::paint("swagsh:", crate::paint::ERROR, crate::paint::stderr());
     let text = format!("{name} {}\n", strerror(err));

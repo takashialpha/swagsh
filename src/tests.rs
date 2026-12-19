@@ -661,6 +661,19 @@ mod patterns {
             "shopt -s extglob; x=$(printf 'a%.0s' {1..40}); [[ ${x}b == +(+(a)|+(a|aa))c ]]; s=$?";
         assert_eq!(var(src, "s"), "1");
     }
+
+    /// `#`, `##`, `%` and `%%` once tried a whole match per candidate
+    /// length, which took minutes on a fuzz input like this.
+    #[test]
+    fn extglob_strips_stay_fast() {
+        let sh = run(
+            "shopt -s extglob; x=$(printf 'a%.0s' {1..200}); p='*(*(*(a)))c'
+            a=${x#$p}${x##$p}${x%$p}${x%%$p}; a=${#a}
+            y=aabaab; b=${y#*(a)b}.${y##*(a)b}.${y%a*(b)}.${y%%a*(b)}.${y%%!(b)}",
+        );
+        assert_eq!(sh.env.get("a").as_deref(), Some("800"));
+        assert_eq!(sh.env.get("b").as_deref(), Some("aab.aab.aaba.aaba."));
+    }
 }
 
 mod cd {
@@ -1241,6 +1254,24 @@ mod bash_details {
     }
 
     #[test]
+    fn term_with_an_exit_trap_does_not_wait_for_a_substitution() {
+        let start = std::time::Instant::now();
+        let sh = run(
+            "out=$( (trap 'echo bye' EXIT; x=$(sleep 5); echo after) & sleep 0.3; kill -TERM $!; \
+             wait $!; echo $?)",
+        );
+        all(&sh, &[("out", "bye\n143")]);
+        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+    }
+
+    #[test]
+    fn a_stopped_pipeline_keeps_its_finished_stages() {
+        let sh =
+            run("w=$(set -m; true | sh -c 'kill -STOP $$'; kill %1; wait %1; echo $?) 2>/dev/null");
+        all(&sh, &[("w", "143")]);
+    }
+
+    #[test]
     fn killing_a_stopped_job_continues_it() {
         let sh = run("sleep 30 & kill -STOP $!; sleep 0.2; kill %1; wait $!; a=$?");
         all(&sh, &[("a", "143")]);
@@ -1363,6 +1394,9 @@ mod bash_details {
         );
         let sh = run("set +B\nset -B\nc=$(echo {p,q})");
         all(&sh, &[("c", "p q")]);
+        // Applied when a command runs, not when it is read.
+        let sh = run("f() { echo {x,y}; }; set +B; d=$(echo {p,q}; f); set -B; e=$(f)");
+        all(&sh, &[("d", "{p,q}\n{x,y}"), ("e", "x y")]);
     }
 
     #[test]
@@ -1421,7 +1455,7 @@ mod bash_details {
     #[test]
     fn replacement_and_pattern_details() {
         let sh = run(
-            "shopt -s extglob; x='a b'; a=\"${x// /$'\\n'}\"; e=; b=\"[${e//?(a)/X}]\"; \
+            "shopt -s extglob; x='a b'; a=\"${x// /$'\\n'}\"; e=; b=\"[${e//?(a)/X}${e//*(a)/S}${e/%?(a)/E}]\"; \
              y='a[b'; c=\"${y//[/X}\"; w=a.b; d=\"${w/./\\.}\"; z='a*b'; f=\"${z//'*'/X}\"; \
              g=$(printf %s $'\\c?' | od -An -tx1); set -- p q; IFS=:; h=$(cat <<EOF\n$*\nEOF\n); unset IFS",
         );
@@ -1429,7 +1463,7 @@ mod bash_details {
             &sh,
             &[
                 ("a", "a\nb"),
-                ("b", "[]"),
+                ("b", "[SE]"),
                 ("c", "aXb"),
                 ("d", "a.b"),
                 ("f", "aXb"),
@@ -1693,13 +1727,15 @@ mod config_file {
         assert!(std::fs::create_dir(&config_dir).is_ok());
         let text = "[prompt]\ndirectory = \"no-such-color\"\n[prompt.git]\nenabled = false\n\
                     status = true\n[history]\nsize = [\n  1,\n  2,\n]\nignore_dups = false\nbogus = 1\n\
-                    [nope]\nx = 1\n[completion]\nnever_ask = [\"mytool\"]\n";
+                    [nope]\nx = 1\n[completion]\nnever_ask = [\"mytool\", 3]\nhelp = \"no\"\n";
         assert!(std::fs::write(config_dir.join("config.toml"), text).is_ok());
         let sh = run(&format!("XDG_CONFIG_HOME={}", dir.path().display()));
         let (config, note) = crate::repl::config::load(&sh.env);
         assert!(config.prompt.git.status && !config.prompt.git.enabled);
         assert!(!config.history.ignore_dups);
+        // What lets Tab run programs fails closed.
         assert_eq!(config.completion.never_ask, ["mytool"]);
+        assert!(!config.completion.help);
         let defaults = crate::repl::config::Config::default();
         assert_eq!(config.history.size, defaults.history.size);
         assert_eq!(config.prompt.directory, defaults.prompt.directory);
@@ -1707,6 +1743,20 @@ mod config_file {
         for problem in ["history.size", "history.bogus", "nope", "prompt.directory"] {
             assert!(note.contains(problem), "{problem} not in {note}");
         }
+    }
+
+    #[test]
+    fn a_line_that_is_not_toml_is_left_out() {
+        let dir = TempDir::new("config-syntax");
+        let config_dir = dir.path().join("swagsh");
+        assert!(std::fs::create_dir(&config_dir).is_ok());
+        let text = "[history]\nignore_dups = false\nthis is not toml\nsize = 7\n";
+        assert!(std::fs::write(config_dir.join("config.toml"), text).is_ok());
+        let sh = run(&format!("XDG_CONFIG_HOME={}", dir.path().display()));
+        let (config, note) = crate::repl::config::load(&sh.env);
+        assert!(!config.history.ignore_dups);
+        assert_eq!(config.history.size, 7);
+        assert!(note.is_some_and(|n| n.contains("line 3")));
     }
 }
 
@@ -1983,6 +2033,29 @@ mod manpage {
         assert_eq!(found, vec![("sub".to_owned(), String::new())]);
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
+
+    #[test]
+    fn a_pipe_held_past_the_kill_is_given_up() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if !super::has_program("setsid") {
+            return;
+        }
+        let dir = super::TempDir::new("whatis-setsid");
+        let bin = dir.path().join("bin");
+        let man1 = dir.path().join("share/man/man1");
+        assert!(std::fs::create_dir_all(&bin).is_ok() && std::fs::create_dir_all(&man1).is_ok());
+        assert!(std::fs::write(man1.join("tool-sub.1"), "").is_ok());
+        let whatis = bin.join("whatis");
+        // Out of the group the timeout kills, still holding the pipe.
+        let script = "#!/bin/sh\nsetsid sleep 6 &\necho 'tool-sub (1) - It'\n";
+        assert!(std::fs::write(&whatis, script).is_ok());
+        assert!(std::fs::set_permissions(&whatis, std::fs::Permissions::from_mode(0o755)).is_ok());
+        let start = std::time::Instant::now();
+        let path = bin.display().to_string();
+        let found = crate::repl::manpage::subcommands("tool", &path, None);
+        assert_eq!(found, vec![("sub".to_owned(), String::new())]);
+        assert!(start.elapsed() < std::time::Duration::from_secs(4));
+    }
 }
 
 mod usage {
@@ -2105,6 +2178,32 @@ mod bytes_not_utf8 {
     use std::os::unix::ffi::OsStrExt as _;
 
     use super::*;
+
+    #[test]
+    fn are_counted_split_and_matched_as_bash_does() {
+        let sh = run(r#"hex() { od -An -tx1 | tr -d ' \n'; }
+            a=$(printf '\xffabcdef\n' | { read -rn1 c; read -r r; printf '%s|%s' "$c" "$r" | hex; })
+            b=$(printf '\xc3abc\n' | { read -rn2 c; printf %s "$c" | hex; })
+            d=$(printf 'a\xffb' | { read -rd $'\xff' x; printf %s "$x"; })
+            m=$(mapfile -d $'\xff' arr < <(printf 'p\xffq\xf4r'); printf %s "${arr[0]}" | hex)
+            x=$'\xc3'; x+=$'\xa9'; n=${#x}
+            [[ $'\xff' == [[:print:]] ]] && p=1
+            u=$($'nope\xff' 2>/dev/null; echo $?)
+            t=$( (set -x; : $'\xff') 2>&1 | hex)"#);
+        let values = [
+            ("a", "ff7c616263646566"),
+            ("b", "c36162"),
+            ("d", "a"),
+            ("m", "70ff"),
+            ("n", "1"),
+            ("u", "127"),
+            ("t", "2b203a20ff0a"),
+        ];
+        for (name, want) in values {
+            assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
+        }
+        assert!(sh.env.get("p").is_none());
+    }
 
     #[test]
     fn are_kept_through_variables_files_and_programs() {

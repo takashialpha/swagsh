@@ -306,6 +306,14 @@ impl Shell {
         while let Some(c) = raw[i..].chars().next() {
             let next = i + c.len_utf8();
             match c {
+                // Within `"..."` a backslash escapes only what it does there.
+                '\\' if dquote
+                    && let Some(escaped) = raw[next..].chars().next()
+                    && !"$`\"\\\n".contains(escaped) =>
+                {
+                    pending.extend([QUOTE_START, '\\', escaped, QUOTE_END]);
+                    i = next + escaped.len_utf8();
+                }
                 '\\' if raw[next..].starts_with('&') => {
                     pending.extend([QUOTE_START, '&', QUOTE_END]);
                     i = next + 1;

@@ -26,7 +26,8 @@ impl LineReader {
     }
 
     /// The next line, with its newline, or `None` at the end of input.
-    fn line(&self) -> Option<Vec<u8>> {
+    /// `interrupted` runs each time a signal cuts the wait short.
+    fn line(&self, interrupted: &mut dyn FnMut()) -> Option<Vec<u8>> {
         crate::sys::give_back_read_ahead();
         let mut line = Vec::new();
         let mut buf = [0u8; 128];
@@ -35,7 +36,10 @@ impl LineReader {
             let n = match read(std::io::stdin(), &mut buf[..block]) {
                 Ok(0) => break,
                 Ok(n) => n,
-                Err(Errno::INTR) => continue,
+                Err(Errno::INTR) => {
+                    interrupted();
+                    continue;
+                }
                 Err(_) => break,
             };
             if let Some(end) = buf[..n].iter().position(|&b| b == b'\n') {
@@ -60,14 +64,10 @@ pub fn run(shell: &mut Shell) -> ! {
     let mut src = String::new();
     // The line `src` starts on, for `$LINENO` and error messages.
     let mut first_line = 1;
-    while let Some(line) = reader.line() {
+    // A fatal signal ends the shell now, not at the next line.
+    while let Some(line) = reader.line(&mut || shell.die_if_signalled()) {
         src.push_str(&crate::bytes::decode(&line));
-        let parsed = crate::parser::parse_with_aliases_at(
-            &src,
-            shell.env.aliases(),
-            shell.braceexpand,
-            first_line,
-        );
+        let parsed = crate::parser::parse_with_aliases_at(&src, shell.env.aliases(), first_line);
         let program = match parsed {
             Err(e) if e.incomplete => continue,
             Err(error) => {
@@ -77,7 +77,7 @@ pub fn run(shell: &mut Shell) -> ! {
             Ok(program) => program,
         };
         if shell.verbose {
-            eprint!("{src}");
+            crate::errfmt::eprint_bytes(&src);
         }
         first_line += src.matches('\n').count();
         src.clear();

@@ -703,7 +703,7 @@ impl Builtin for MapfileBuiltin {
         }
         let delim = match self.delim.as_deref() {
             Some("") => 0,
-            Some(d) => d.bytes().next().unwrap_or(b'\n'),
+            Some(d) => crate::bytes::encode(d).first().copied().unwrap_or(b'\n'),
             None => b'\n',
         };
         let fd = self.fd.unwrap_or(0);
@@ -717,12 +717,8 @@ impl Builtin for MapfileBuiltin {
                 break;
             }
             if found && !self.trim {
-                // A lone non-ASCII byte is invalid UTF-8.
-                line.push(if delim.is_ascii() {
-                    char::from(delim)
-                } else {
-                    char::REPLACEMENT_CHARACTER
-                });
+                line.push_str(&crate::bytes::decode(&[delim]));
+                line = crate::bytes::normalize(line);
             }
             if skip > 0 {
                 skip -= 1;

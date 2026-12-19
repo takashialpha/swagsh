@@ -207,12 +207,19 @@ what a POSIX script does. These few can:
 - Associative arrays list their keys in sorted order.
 - `BASH_VERSION` is unset; scripts can check `SWAGSH_VERSION` instead.
 - `shopt` takes the options `shopt` lists, and rejects the rest by name.
-- `$-` lists only the options swagsh has, so never bash's `h` or `B`.
+- `$-` lists only the options swagsh has.
 - `printf '%a'` prints the same number in a different hexadecimal form:
   `0x1p+0` for 1, as C's `printf` does, where bash prints `0x8p-3`.
 - `declare -f` and `type` print functions in swagsh's own style (`${name}`
-  for `$name`, single quotes where nothing expands). It reads back as the
-  same function.
+  for `$name`, single quotes where nothing expands, brace expansions
+  already expanded). It reads back as the same function.
+
+### Known limitations
+
+- On `^C`, a script ends at once. bash first waits for the command
+  running in the foreground, and ends only if that command died of the
+  `^C` too: a program that catches it (an editor, a REPL) does not take
+  the script down with it in bash, but does in swagsh.
 
 ---
 
@@ -222,8 +229,9 @@ An interactive shell reads `~/.config/swagsh/config.toml`
 (`$XDG_CONFIG_HOME/swagsh/config.toml` if that is set). The first one to
 start writes it, with every setting at its default and a comment on what
 each does. Any section or key can be deleted to go back to its default. A
-mistake in the file is reported at startup, and the defaults are used
-instead. Scripts never read it.
+mistake in the file is reported at startup, and only the settings it
+touches keep their defaults; a value that would let Tab run programs is
+turned off instead. Scripts never read it.
 
 ```toml
 [banner]

@@ -400,21 +400,29 @@ pub fn load(env: &Env) -> (Config, Option<String>) {
 /// `text` as settings, and what was wrong with it. A setting that does not
 /// fit is left out, so the rest still apply.
 fn parse(text: &str) -> (Config, Vec<String>) {
-    let mut table = match text.parse::<toml::Table>() {
-        Ok(table) => table,
-        // Not TOML at all: nothing in it is usable.
-        Err(e) => {
-            let line = e
-                .span()
-                .map(|span| text[..span.start].matches('\n').count() + 1);
-            let at = line.map_or_else(String::new, |n| format!(" (line {n})"));
-            return (
-                Config::default(),
-                vec![format!("{}{at}", e.message().trim_end())],
-            );
+    let mut problems = Vec::new();
+    // A line that is not TOML is left out, and the rest read again.
+    let mut text = text.to_owned();
+    let mut table = loop {
+        match text.parse::<toml::Table>() {
+            Ok(table) => break table,
+            Err(e) => {
+                let message = e.message().trim_end().to_owned();
+                let Some(start) = e.span().map(|span| span.start.min(text.len())) else {
+                    problems.push(message);
+                    return (Config::default(), problems);
+                };
+                let line = text[..start].matches('\n').count();
+                problems.push(format!("{message} (line {})", line + 1));
+                let from = text[..start].rfind('\n').map_or(0, |i| i + 1);
+                let to = text[start..].find('\n').map_or(text.len(), |i| start + i);
+                if from == to || problems.len() > 20 {
+                    return (Config::default(), problems);
+                }
+                text.replace_range(from..to, "");
+            }
         }
     };
-    let mut problems = Vec::new();
     drop_unfit(&mut table, &mut Vec::new(), &mut problems);
     match Config::deserialize(toml::Value::Table(table)) {
         Ok(config) => (config, problems),
@@ -441,7 +449,25 @@ fn drop_unfit(table: &mut toml::Table, path: &mut Vec<String>, problems: &mut Ve
         match fits(path, alone) {
             Err(e) => {
                 problems.push(format!("{}: {}", path.join("."), e.message().trim_end()));
-                table.remove(&key);
+                match table.remove(&key) {
+                    // A list keeps what fits of it.
+                    Some(toml::Value::Array(items)) => {
+                        let kept: Vec<toml::Value> = items
+                            .into_iter()
+                            .filter(|item| {
+                                fits(path, toml::Value::Array(vec![item.clone()])).is_ok()
+                            })
+                            .collect();
+                        if !kept.is_empty() {
+                            table.insert(key.clone(), toml::Value::Array(kept));
+                        }
+                    }
+                    // Whether Tab may run programs: off when unclear.
+                    Some(_) if *path == ["completion", "help"] => {
+                        table.insert(key.clone(), toml::Value::Boolean(false));
+                    }
+                    _ => {}
+                }
             }
             Ok(()) => {
                 if let Some(toml::Value::Table(inner)) = table.get_mut(&key) {

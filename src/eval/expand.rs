@@ -233,6 +233,15 @@ impl Shell {
                 let path = self.expand_proc_sub(cmd, *output)?;
                 fields.push_quoted(&path);
             }
+            Word::Braced { words, .. } if self.braceexpand => {
+                for (i, word) in words.iter().enumerate() {
+                    if i > 0 {
+                        fields.finish(false);
+                    }
+                    self.expand_into_fields(word, in_quotes, fields)?;
+                }
+            }
+            Word::Braced { plain, .. } => self.expand_into_fields(plain, in_quotes, fields)?,
             Word::CmdSub(_) | Word::Arith(_) => {
                 let value = self.expand_word_to_string_inner(word, in_quotes)?;
                 if in_quotes {
@@ -304,6 +313,8 @@ impl Shell {
             Word::Arith(expr) => self.eval_arith_expr(expr),
             Word::CmdSub(cmd) => self.expand_cmd_sub(cmd),
             Word::ProcSub { cmd, output } => self.expand_proc_sub(cmd, *output),
+            // Only in lists of words, which are not expanded to one string.
+            Word::Braced { plain, .. } => self.expand_word_to_string_inner(plain, in_quotes),
             Word::Compound(parts) => {
                 let mut result = String::new();
                 for part in parts {
@@ -364,7 +375,9 @@ impl Shell {
                     match read_raw(read_fd, &mut buf) {
                         Ok(0) => break,
                         Ok(n) => output.extend_from_slice(&buf[..n]),
-                        Err(e) if e == Errno::INTR => {}
+                        // `TERM` ends the shell now, as in bash, not when
+                        // the command is done.
+                        Err(e) if e == Errno::INTR => self.die_if_signalled(),
                         Err(e) => {
                             failed = Some(e);
                             break;

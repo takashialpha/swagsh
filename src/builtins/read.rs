@@ -132,13 +132,22 @@ impl LineReader {
                 continue;
             }
             self.escaped = false;
+            // Counted as the C library decodes: a lead byte waits for its
+            // continuation bytes, and the first byte that is not one ends
+            // the character with it; a byte that cannot start one is one.
             if self.pending > 0 {
-                self.pending -= 1;
+                if (0x80..=0xbf).contains(&b) {
+                    self.pending -= 1;
+                } else {
+                    self.pending = 0;
+                }
             } else {
                 self.pending = match b {
-                    0xf0.. => 3,
-                    0xe0.. => 2,
-                    0xc0.. => 1,
+                    0xc2..=0xdf => 1,
+                    0xe0..=0xef => 2,
+                    0xf0..=0xf7 => 3,
+                    0xf8..=0xfb => 4,
+                    0xfc..=0xfd => 5,
                     _ => 0,
                 };
             }
@@ -343,10 +352,9 @@ impl Builtin for ReadBuiltin {
 
     fn run(self, shell: &mut Shell) -> Result<ExitStatus> {
         // `-d ''` is NUL, as in bash.
-        let delim = self
-            .delim
-            .as_deref()
-            .map_or(b'\n', |d| d.bytes().next().unwrap_or(0));
+        let delim = self.delim.as_deref().map_or(b'\n', |d| {
+            crate::bytes::encode(d).first().copied().unwrap_or(0)
+        });
         let count = |n: &Option<String>| {
             n.as_deref()
                 .map(|n| {
@@ -382,7 +390,7 @@ impl Builtin for ReadBuiltin {
         }
 
         if let Some(prompt) = self.prompt.as_ref().filter(|_| fd_is_tty(fd)) {
-            eprint!("{prompt}");
+            crate::errfmt::eprint_bytes(prompt);
             let _ = std::io::stderr().flush();
         }
 

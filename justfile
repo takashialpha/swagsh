@@ -75,7 +75,7 @@ fuzz target seconds="60":
     # musl, which ASan rejects: pin the host's. Brace expansion can reach its
     # 64 MiB cap, near libFuzzer's 2 GiB default under ASan: allow 4 GiB.
     host=$(rustc +nightly -vV | sed -n 's/^host: //p')
-    cargo +nightly fuzz run --target "$host" {{ target }} -- -max_total_time={{ seconds }} -rss_limit_mb=4096
+    cargo +nightly fuzz run --target "$host" {{ target }} -- -max_total_time={{ seconds }} -rss_limit_mb=4096 -timeout=60
 
 # fuzz every target for SECONDS each
 fuzz-all seconds="60":
@@ -85,7 +85,7 @@ fuzz-all seconds="60":
     host=$(rustc +nightly -vV | sed -n 's/^host: //p')
     for t in $(cargo fuzz list --fuzz-dir fuzz); do
         echo "== $t =="
-        cargo +nightly fuzz run --target "$host" "$t" -- -max_total_time={{ seconds }} -rss_limit_mb=4096
+        cargo +nightly fuzz run --target "$host" "$t" -- -max_total_time={{ seconds }} -rss_limit_mb=4096 -timeout=60
     done
 
 # throw away everything built, including what cargo does not own

@@ -95,6 +95,20 @@ pub fn choose(request: &Request<'_>) -> io::Result<Outcome> {
     Ok(outcome)
 }
 
+/// Takes away `line` after `prompt`, which the editor has just drawn and
+/// left with the cursor below, to draw them again in the same place.
+///
+/// # Errors
+///
+/// Returns an error if the terminal cannot be written.
+pub fn erase(prompt: &str, line: &str) -> io::Result<()> {
+    let shown = format!("{prompt}{line}");
+    let up = Rows::of(&shown, shown.len(), screen().0).wrapped_end + 1;
+    let mut out = io::stderr();
+    write!(out, "\r\x1b[{up}A\x1b[J")?;
+    out.flush()
+}
+
 struct Menu<'a> {
     request: &'a Request<'a>,
     /// The line with what every candidate starts with filled in, and the
@@ -376,7 +390,7 @@ impl Layout {
         let screen = screen.max(2);
         let widest = candidates
             .iter()
-            .map(|c| c.display().width())
+            .map(|c| printable(c.display()).width())
             .max()
             .unwrap_or(0);
         let width = (widest + 2).min(screen - 1);
@@ -401,9 +415,9 @@ impl Layout {
             let room = if self.columns == 1 {
                 self.screen - 1
             } else {
-                self.width - 2
+                self.width.saturating_sub(2).max(1)
             };
-            let text = cut(candidate.display(), room);
+            let text = cut(&printable(candidate.display()), room);
             let pad = " ".repeat(self.width.min(self.screen - 1).saturating_sub(text.width()));
             let (name, what) = split_description(candidate, &text);
             if selected == Some(i) {
@@ -416,6 +430,31 @@ impl Layout {
         }
         out
     }
+}
+
+/// `text` safe to print: a file name can hold a newline or an escape
+/// sequence, shown as `^J` and `^[` as bash does, and bytes that are not
+/// UTF-8, shown as `\xff`.
+#[must_use]
+pub fn printable(text: &str) -> std::borrow::Cow<'_, str> {
+    let plain = |c: char| !c.is_control() && crate::bytes::raw_byte(c).is_none();
+    if text.chars().all(plain) {
+        return text.into();
+    }
+    let mut out = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        if let Some(byte) = crate::bytes::raw_byte(c) {
+            let _ = write!(out, "\\x{byte:02x}");
+        } else if c.is_ascii_control() {
+            out.push('^');
+            out.push(char::from(u8::try_from(c).unwrap_or(b'?') ^ 0x40));
+        } else if c.is_control() {
+            let _ = write!(out, "\\u{:04x}", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    out.into()
 }
 
 /// `text` cut to `room` columns, ending in `…` if cut.
@@ -494,15 +533,21 @@ fn read_key(size: (usize, usize)) -> io::Result<Key> {
             return Ok(Key::Resized);
         }
     }
-    let mut buf = [0u8; 16];
-    let n = loop {
-        match rustix::io::read(io::stdin(), &mut buf) {
-            Ok(0) => return Ok(Key::Interrupt),
-            Ok(n) => break n,
-            Err(rustix::io::Errno::INTR) => {}
-            Err(e) => return Err(e.into()),
+    let mut buf = vec![0u8; 64];
+    let mut n = read_some(&mut buf)?;
+    if n == 0 {
+        return Ok(Key::Interrupt);
+    }
+    // Typed text can arrive cut inside a character: read the rest of it.
+    while buf[0] >= b' ' && std::str::from_utf8(&buf[..n]).is_err_and(|e| e.error_len().is_none()) {
+        if n == buf.len() {
+            buf.push(0);
         }
-    };
+        match read_some(&mut buf[n..=n])? {
+            0 => break,
+            more => n += more,
+        }
+    }
     Ok(match &buf[..n] {
         b"\t" | b"\x0e" | b"\x1b[B" | b"\x1bOB" => Key::Next,
         b"\x1b[Z" | b"\x10" | b"\x1b[A" | b"\x1bOA" => Key::Previous,
@@ -512,11 +557,24 @@ fn read_key(size: (usize, usize)) -> io::Result<Key> {
         b"\x1b" => Key::Escape,
         b"\x7f" | b"\x08" => Key::Backspace,
         b"\x03" => Key::Interrupt,
+        // Bytes that are not UTF-8 are kept, as the shell keeps them.
         typed if typed[0] >= b' ' && typed[0] != 0x7f => {
-            std::str::from_utf8(typed).map_or(Key::Other, |s| Key::Text(s.to_owned()))
+            Key::Text(crate::bytes::decode(typed).into_owned())
         }
         _ => Key::Other,
     })
+}
+
+/// Reads what there is from the terminal into `buf`, at least a byte;
+/// 0 at the end of input.
+fn read_some(buf: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match rustix::io::read(io::stdin(), &mut *buf) {
+            Ok(n) => return Ok(n),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 /// The terminal, sending each key as it is pressed while this lives.

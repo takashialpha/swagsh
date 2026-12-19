@@ -50,7 +50,7 @@ impl Cli {
             (None, self.positionals.clone())
         } else {
             (
-                Some(std::path::PathBuf::from(&self.positionals[0])),
+                Some(crate::bytes::path(&self.positionals[0]).into_owned()),
                 self.positionals[1..].to_vec(),
             )
         }

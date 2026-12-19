@@ -22,6 +22,10 @@ pub enum Word {
     /// An assignment, before a command or as an argument of `declare` and
     /// the other declaration commands.
     Assign(Box<Assign>),
+    /// A word that brace expansion makes several of, with the word as
+    /// written for when `set +B` has turned brace expansion off. Only in
+    /// lists of words, never inside another word.
+    Braced { words: Vec<Self>, plain: Box<Self> },
 }
 
 /// `name=value`, `name+=value`, `name[index]=value` or `name=(items)`.

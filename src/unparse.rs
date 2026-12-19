@@ -251,7 +251,7 @@ impl Printer {
         let mut assigning = true;
         let mut named = false;
         let mut words = Vec::with_capacity(sc.words.len());
-        for w in &sc.words {
+        for w in sc.words.iter().flat_map(expanded) {
             let mut text = word(w);
             if !matches!(w, Word::Assign(_)) {
                 // A plain word shaped like an assignment, where one is read,
@@ -345,7 +345,18 @@ fn heredoc_delimiter(body: &str) -> String {
 }
 
 /// A word as source text.
+/// The words brace expansion makes of `w`: `w` itself if none.
+fn expanded(w: &Word) -> &[Word] {
+    match w {
+        Word::Braced { words, .. } => words,
+        _ => std::slice::from_ref(w),
+    }
+}
+
 pub(crate) fn word(w: &Word) -> String {
+    if let Word::Braced { words, .. } = w {
+        return words.iter().map(word).collect::<Vec<_>>().join(" ");
+    }
     let text = WordPrinter::print(w, Extra::Nothing);
     // `name[` with no `]` to close it reads on past the end of the word,
     // as the subscript of an assignment if a `]=` comes later on the line.

@@ -404,6 +404,10 @@ fn bracket_char(p: &[char], i: usize) -> Option<(char, usize)> {
 }
 
 fn char_in_class(class: &str, c: char) -> bool {
+    // A byte that is not UTF-8 is in no class.
+    if crate::bytes::raw_byte(c).is_some() {
+        return false;
+    }
     match class {
         "alpha" => c.is_alphabetic(),
         "digit" => c.is_ascii_digit(),
@@ -1011,8 +1015,13 @@ pub fn replace_matches(
     anchor: Anchor,
     mut rep: impl FnMut(&str) -> String,
 ) -> String {
-    // bash's: an extended pattern never matches an empty value.
-    if val.is_empty() && crate::pattern::has_extglob(pat) {
+    // bash's: in an empty value an extended pattern matches only at the
+    // end, or when it starts with `*`.
+    if val.is_empty()
+        && anchor != Anchor::End
+        && !pat.starts_with('*')
+        && crate::pattern::has_extglob(pat)
+    {
         return String::new();
     }
     match anchor {
@@ -1138,7 +1147,7 @@ enum Matcher<'a> {
     /// No special characters: plain string search.
     Literal(&'a str, bool),
     Glob(Glob),
-    /// Extended patterns, tried one candidate length at a time.
+    /// Extended patterns.
     Ext(&'a str, bool),
 }
 
@@ -1168,22 +1177,12 @@ impl<'a> Matcher<'a> {
                 text.char_indices().map(|(i, c)| (i + c.len_utf8(), c)),
                 longest,
             ),
-            Self::Ext(pat, false) if longest => {
-                match crate::pattern::ext_search(pat, text, 0, true) {
-                    Ok(found) => found.map(|(_, end)| end),
-                    Err(()) => Self::Glob(Glob::new(pat, false)).anchored(text, true),
-                }
-            }
             Self::Ext(pat, from_end) => {
-                let bounds = text.char_indices().map(|(i, _)| i).chain([text.len()]);
-                let fits =
-                    |&b: &usize| glob_match(pat, if from_end { &text[b..] } else { &text[..b] });
-                // Longest first: the end furthest out, or the start furthest in.
-                let mut bounds: Vec<usize> = bounds.collect();
-                if longest != from_end {
-                    bounds.reverse();
+                match crate::pattern::ext_anchored(pat, text, from_end, longest) {
+                    Ok(found) => found,
+                    // Not well formed: an ordinary pattern after all.
+                    Err(()) => Self::Glob(Glob::new(pat, from_end)).anchored(text, longest),
                 }
-                bounds.into_iter().find(fits)
             }
         }
     }
@@ -1201,7 +1200,7 @@ impl<'a> Matcher<'a> {
             return glob.search(val, from);
         }
         if let Self::Ext(pat, false) = *self {
-            match crate::pattern::ext_search(pat, val, from, false) {
+            match crate::pattern::ext_search(pat, val, from) {
                 Ok(found) => return found,
                 // Not well formed: an ordinary pattern after all.
                 Err(()) => return Glob::new(pat, false).search(val, from),

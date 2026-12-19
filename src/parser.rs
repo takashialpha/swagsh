@@ -67,7 +67,6 @@ pub type Aliases = crate::env::AliasMap;
 struct Nest<'a> {
     depth: usize,
     aliases: Option<&'a Rc<Aliases>>,
-    braces: bool,
 }
 
 impl Nest<'_> {
@@ -80,9 +79,7 @@ impl Nest<'_> {
 
     /// A parser for the body of a `$(...)` or backticks within.
     fn parser<'s>(&self, src: &'s str) -> Parser<'s> {
-        let mut parser = Parser::new_at_depth(src, self.depth + 1, self.aliases.cloned());
-        parser.braces = self.braces;
-        parser
+        Parser::new_at_depth(src, self.depth + 1, self.aliases.cloned())
     }
 }
 
@@ -123,8 +120,6 @@ pub struct Parser<'src> {
     /// The token after an alias whose value ends in a blank, which POSIX
     /// says is checked for alias expansion too.
     alias_next: Option<usize>,
-    /// Brace expansion, which `set +B` turns off.
-    braces: bool,
 }
 
 /// Bounds the recursion through `parse_command`, which every nested compound
@@ -162,7 +157,6 @@ impl<'src> Parser<'src> {
             aliases,
             alias_spans: Vec::new(),
             alias_next: None,
-            braces: true,
         };
         parser.fill();
         parser
@@ -424,13 +418,8 @@ impl<'src> Parser<'src> {
     /// # Errors
     ///
     /// Returns an error if that command is malformed.
-    pub fn next_command(
-        &mut self,
-        aliases: Option<Rc<Aliases>>,
-        braces: bool,
-    ) -> ParseResult<Option<Program>> {
+    pub fn next_command(&mut self, aliases: Option<Rc<Aliases>>) -> ParseResult<Option<Program>> {
         self.aliases = aliases;
-        self.braces = braces;
         self.discard_consumed();
         while matches!(self.peek(), Token::Newline) {
             self.advance();
@@ -766,17 +755,28 @@ impl<'src> Parser<'src> {
         })
     }
 
-    /// Parses `raw` into the words its brace expansion makes, onto `words`.
+    /// Parses `raw` onto `words`, with the words its brace expansion makes
+    /// if it makes any: whether they are used is up to `set -B` when the
+    /// command runs.
     pub(super) fn push_words(&self, raw: String, words: &mut Vec<Word>) -> ParseResult<()> {
-        if !self.braces || !raw.contains('{') {
+        if !raw.contains('{') {
             words.push(self.parse_word_str(raw)?);
             return Ok(());
         }
         let expanded = crate::brace::expand(&raw)
             .ok_or_else(|| self.err("brace expansion makes too many words"))?;
-        for raw in expanded {
+        if expanded.len() == 1 && expanded[0] == raw {
             words.push(self.parse_word_str(raw)?);
+            return Ok(());
         }
+        let braced = expanded
+            .into_iter()
+            .map(|raw| self.parse_word_str(raw))
+            .collect::<ParseResult<_>>()?;
+        words.push(Word::Braced {
+            words: braced,
+            plain: Box::new(self.parse_word_str(raw)?),
+        });
         Ok(())
     }
 
@@ -876,7 +876,6 @@ impl<'src> Parser<'src> {
         let nest = Nest {
             depth: self.depth,
             aliases: self.aliases.as_ref(),
-            braces: self.braces,
         };
         let mut parts = decompose_word(&raw, nest, false)?;
         if parts.len() == 1
@@ -1322,11 +1321,7 @@ pub(crate) fn parse_word(
         marked = mark_single_quotes(raw);
         &marked
     };
-    let nest = Nest {
-        depth: 0,
-        aliases,
-        braces: true,
-    };
+    let nest = Nest { depth: 0, aliases };
     let mut parts = decompose_word(raw, nest, in_dquotes)?;
     Ok(if parts.len() == 1 {
         parts.remove(0)
@@ -1471,9 +1466,8 @@ pub fn parse(src: &str) -> ParseResult<Program> {
 /// # Errors
 ///
 /// Returns an error if `src` fails to lex or parse.
-pub fn parse_with_aliases(src: &str, aliases: Rc<Aliases>, braces: bool) -> ParseResult<Program> {
+pub fn parse_with_aliases(src: &str, aliases: Rc<Aliases>) -> ParseResult<Program> {
     let mut parser = Parser::with_aliases(src, Some(aliases));
-    parser.braces = braces;
     parser.lexer.hold_unterminated_heredocs();
     parser.parse()
 }
@@ -1484,15 +1478,9 @@ pub fn parse_with_aliases(src: &str, aliases: Rc<Aliases>, braces: bool) -> Pars
 /// # Errors
 ///
 /// Returns the first syntax error.
-pub fn parse_with_aliases_at(
-    src: &str,
-    aliases: Rc<Aliases>,
-    braces: bool,
-    line: usize,
-) -> ParseResult<Program> {
+pub fn parse_with_aliases_at(src: &str, aliases: Rc<Aliases>, line: usize) -> ParseResult<Program> {
     let lexer = Lexer::new(src).starting_at_line(line);
     let mut parser = Parser::with_lexer(lexer, 0, Some(aliases));
-    parser.braces = braces;
     parser.lexer.hold_unterminated_heredocs();
     parser.parse()
 }

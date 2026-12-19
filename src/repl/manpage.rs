@@ -6,7 +6,6 @@
 //! `.TP` or `.PP`, an `.IP "tag"`, or mdoc's `.It Fl l`, then the text
 //! saying what it does.
 
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -38,32 +37,60 @@ pub(super) fn output_of(command: &mut Command) -> Option<Vec<u8>> {
         .spawn()
         .ok()?;
     let group = rustix::process::Pid::from_child(&child);
-    let mut stdout = child.stdout.take()?;
-    // Read alongside the wait, so a full pipe cannot stall the child.
-    let reader = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        stdout.read_to_end(&mut out).map(|_| out)
-    });
+    let stdout = child.stdout.take()?;
     let deadline = Instant::now() + HELPER_TIME;
+    // Read to the end of the pipe, polling so the deadline holds: a process
+    // that left the group can keep the pipe open past the kill.
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 8192];
     let mut status = None;
-    while Instant::now() < deadline {
-        if status.is_none() {
+    if read_until(&stdout, &mut out, &mut chunk, deadline) {
+        while status.is_none() && Instant::now() < deadline {
             status = child.try_wait().ok().flatten();
+            if status.is_none() {
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
-        if status.is_some() && reader.is_finished() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(5));
     }
-    if status.is_none() || !reader.is_finished() {
+    if status.is_none() {
         let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
         let _ = child.wait();
-        // Its pipe is closed now; the shell forks only with no thread left.
-        let _ = reader.join();
         return None;
     }
-    let out = reader.join().ok()?.ok()?;
     status.is_some_and(|s| s.success()).then_some(out)
+}
+
+/// Reads `pipe` into `out` until its end, or `false` at `deadline`.
+fn read_until(
+    pipe: &std::process::ChildStdout,
+    out: &mut Vec<u8>,
+    chunk: &mut [u8],
+    deadline: Instant,
+) -> bool {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::io::Errno;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return false;
+        }
+        let wait = Timespec {
+            tv_sec: i64::try_from(left.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: i64::from(left.subsec_nanos()),
+        };
+        let mut fds = [PollFd::new(pipe, PollFlags::IN)];
+        match poll(&mut fds, Some(&wait)) {
+            Ok(0) | Err(Errno::INTR) => continue,
+            Ok(_) => {}
+            Err(_) => return false,
+        }
+        match rustix::io::read(pipe, &mut *chunk) {
+            Ok(0) => return true,
+            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Err(Errno::INTR) => {}
+            Err(_) => return false,
+        }
+    }
 }
 
 /// An option of a program.
