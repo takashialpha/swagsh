@@ -6,12 +6,14 @@ use clap::Parser;
 use crate::env::Env;
 use crate::errfmt::emit;
 use crate::eval::Shell;
+use crate::expand::shell_quote_always;
 use crate::jobs::ExitStatus;
 
 use super::Builtin;
 use super::cli::{operand_first, owned};
 
 enum Kind {
+    Alias(String),
     Keyword,
     Builtin,
     Function,
@@ -20,6 +22,9 @@ enum Kind {
 
 fn classify(name: &str, env: &Env) -> Vec<Kind> {
     let mut kinds = Vec::new();
+    if let Some(value) = env.get_alias(name) {
+        kinds.push(Kind::Alias(value));
+    }
     if crate::unparse::RESERVED.contains(&name) {
         kinds.push(Kind::Keyword);
     }
@@ -43,7 +48,8 @@ fn classify(name: &str, env: &Env) -> Vec<Kind> {
 #[derive(Parser)]
 #[command(name = "type", about = "Describe how each NAME would be resolved")]
 pub struct TypeBuiltin {
-    /// Print only the type: "builtin", "function", "file" or nothing
+    /// Print only the type: "alias", "keyword", "builtin", "function",
+    /// "file" or nothing
     #[arg(short = 't')]
     type_only: bool,
     #[command(flatten)]
@@ -86,7 +92,10 @@ impl Builtin for TypeBuiltin {
             }
             for kind in kinds {
                 match kind {
-                    Kind::Keyword | Kind::Builtin | Kind::Function if self.paths.path_only => {}
+                    Kind::Alias(_) | Kind::Keyword | Kind::Builtin | Kind::Function
+                        if self.paths.path_only => {}
+                    Kind::Alias(_) if self.type_only => shell.outln("alias")?,
+                    Kind::Alias(value) => shell.outln(&aliased(name, &value))?,
                     Kind::Keyword if self.type_only => shell.outln("keyword")?,
                     Kind::Keyword => shell.outln(&format!("{name} is a shell keyword"))?,
                     Kind::Builtin if self.type_only => {
@@ -101,10 +110,7 @@ impl Builtin for TypeBuiltin {
                     Kind::Function => {
                         shell.outln(&format!("{name} is a function"))?;
                     }
-                    Kind::File(path) if self.type_only => {
-                        let _ = path;
-                        shell.outln("file")?;
-                    }
+                    Kind::File(_) if self.type_only => shell.outln("file")?,
                     Kind::File(path) if self.paths.path_only || self.paths.force_path => {
                         shell.outln(&path)?;
                     }
@@ -216,6 +222,7 @@ fn describe_command(shell: &mut Shell, name: &str, verbose: bool) -> Result<bool
     };
     if verbose {
         match kind {
+            Kind::Alias(value) => shell.outln(&aliased(name, &value))?,
             Kind::Keyword => shell.outln(&format!("{name} is a shell keyword"))?,
             Kind::Builtin => shell.outln(&format!("{name} is a shell builtin"))?,
             Kind::Function => shell.outln(&format!("{name} is a function"))?,
@@ -223,11 +230,18 @@ fn describe_command(shell: &mut Shell, name: &str, verbose: bool) -> Result<bool
         }
     } else {
         match kind {
+            Kind::Alias(value) => {
+                shell.outln(&format!("alias {name}={}", shell_quote_always(&value)))?;
+            }
             Kind::Keyword | Kind::Builtin | Kind::Function => shell.outln(name)?,
             Kind::File(path) => shell.outln(&path)?,
         }
     }
     Ok(true)
+}
+
+fn aliased(name: &str, value: &str) -> String {
+    format!("{name} is aliased to `{value}'")
 }
 
 /// The program `name` runs: itself if it has a `/`, else the first on

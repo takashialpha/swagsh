@@ -768,12 +768,12 @@ impl<'src> Lexer<'src> {
             let next = self.peek();
             match next {
                 Some(b'[') if crate::expand::is_name(buf) && self.subscript_assignment_ahead() => {
-                    self.lex_subscript(buf)?;
+                    self.lex_group(buf, b'[', b']')?;
                 }
                 Some(b'(') if arrays && is_array_head(buf) => {
                     return self.lex_array_items().map(Some);
                 }
-                Some(b'(') if is_extglob_open(buf) => self.lex_extglob_group(buf)?,
+                Some(b'(') if is_extglob_open(buf) => self.lex_group(buf, b'(', b')')?,
                 Some(b @ (b'<' | b'>')) if buf.is_empty() && self.peek2() == Some(b'(') => {
                     // `<(cmd)` or `>(cmd)`: a process substitution.
                     buf.push(PROC_SUB);
@@ -1098,16 +1098,18 @@ impl<'src> Lexer<'src> {
         }
     }
 
-    /// The subscript of an assignment word, `[i + 1]` in `a[i + 1]=v`, from
-    /// its `[` to its `]`: blanks and operators in it are part of the word,
-    /// as in bash, while quotes and expansions are lexed as anywhere else.
-    fn lex_subscript(&mut self, buf: &mut String) -> Result<(), LexError> {
+    /// A `[...]` subscript of an assignment word (`a[i + 1]=v`) or the
+    /// `(...)` of an extended pattern (`@(a|b)`), from its opening bracket:
+    /// blanks, operators and nested brackets in it are part of the word, as
+    /// in bash, while quotes and expansions are lexed as anywhere else. A
+    /// subscript ends at a newline; a pattern goes on to its `)`.
+    fn lex_group(&mut self, buf: &mut String, open: u8, close: u8) -> Result<(), LexError> {
         let mut depth = 0usize;
         while let Some(b) = self.peek() {
             match b {
-                b'\n' => break,
-                b'[' => depth += 1,
-                b']' => depth -= 1,
+                b'\n' if open == b'[' => break,
+                b if b == open => depth += 1,
+                b if b == close => depth -= 1,
                 b'\'' => {
                     self.advance();
                     self.lex_single_quoted_word(buf)?;
@@ -1121,6 +1123,11 @@ impl<'src> Lexer<'src> {
                 b'$' => {
                     self.advance();
                     self.lex_dollar(buf)?;
+                    continue;
+                }
+                b'`' => {
+                    self.advance();
+                    self.lex_backtick(buf)?;
                     continue;
                 }
                 b'\\' => {
@@ -1142,57 +1149,11 @@ impl<'src> Lexer<'src> {
                 self.push_utf8(buf, start);
             }
             if depth == 0 {
-                break;
+                return Ok(());
             }
         }
-        Ok(())
-    }
-
-    /// The `(...)` of an extended pattern such as `@(a|b)`, from its `(`:
-    /// `|` and nested groups belong to the word.
-    fn lex_extglob_group(&mut self, buf: &mut String) -> Result<(), LexError> {
-        let mut depth = 0usize;
-        while let Some(b) = self.peek() {
-            match b {
-                b'\n' => break,
-                b'(' => depth += 1,
-                b')' => depth -= 1,
-                b'\'' => {
-                    self.advance();
-                    self.lex_single_quoted_word(buf)?;
-                    continue;
-                }
-                b'"' => {
-                    self.advance();
-                    self.lex_double_quoted(buf, true)?;
-                    continue;
-                }
-                b'$' => {
-                    self.advance();
-                    self.lex_dollar(buf)?;
-                    continue;
-                }
-                b'\\' => {
-                    buf.push('\\');
-                    self.advance();
-                    self.push_escaped(buf);
-                    continue;
-                }
-                _ => {}
-            }
-            let start = self.pos;
-            self.advance();
-            if b < UTF8_CONT_START {
-                if is_marker(b) {
-                    buf.push('\\');
-                }
-                buf.push(b as char);
-            } else {
-                self.push_utf8(buf, start);
-            }
-            if depth == 0 {
-                break;
-            }
+        if open == b'(' {
+            return Err(self.err_incomplete("unterminated extended pattern"));
         }
         Ok(())
     }
@@ -1252,7 +1213,7 @@ impl<'src> Lexer<'src> {
             let mut item = String::new();
             // `[key]=value`: blanks in the key are part of it.
             if self.peek() == Some(b'[') && self.subscript_assignment_ahead() {
-                self.lex_subscript(&mut item)?;
+                self.lex_group(&mut item, b'[', b']')?;
             }
             self.lex_word(&mut item, false)?;
             if item.is_empty() {
@@ -1738,8 +1699,8 @@ fn push_source(buf: &mut String, text: &str, marked: bool) {
 }
 
 /// The offset of the `]` closing a subscript whose inside starts at
-/// `s[i]`, read as [`Lexer::lex_subscript`] reads it: quotes, escapes and
-/// `$` expansions are skipped whole, and a newline outside them ends it.
+/// `s[i]`, read as [`Lexer::lex_group`] reads it: quotes, escapes and
+/// substitutions are skipped whole, and a newline outside them ends it.
 #[must_use]
 pub fn subscript_close(s: &[u8], i: usize) -> Option<usize> {
     subscript_close_noting(s, i, &mut Vec::new())
@@ -1758,7 +1719,7 @@ fn subscript_close_noting(
         let Some(&b) = s.get(i) else { break None };
         match b {
             b'\n' => break None,
-            b'\\' | b'\'' | b'"' | b'$' => {
+            b'\\' | b'\'' | b'"' | b'$' | b'`' => {
                 match skip_quoted(s, i, false) {
                     Some(next) => i = next,
                     None => break None,

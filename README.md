@@ -333,7 +333,8 @@ doubles the backslashes). The branch is read from `.git` directly, so
 `status = false` keeps the prompt instant in a very large repository.
 
 Startup files are still sourced as before: `~/.swagsh_profile` for a login
-shell, then `$ENV` and `~/.swagshrc` for an interactive one.
+shell (`-l`, with `-c` or a script too), then `$ENV` and `~/.swagshrc` for an
+interactive one. `--no-rc` skips them all.
 
 ---
 

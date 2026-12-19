@@ -491,16 +491,23 @@ fn expand_history(
 /// as POSIX defines it. `$ENV` comes after the profile so the profile can set
 /// it, and before the rc file so swagsh-specific settings win.
 pub fn source_startup_files(shell: &mut Shell, is_login: bool) {
-    let home = shell.env.get("HOME").map(std::path::PathBuf::from);
-    if is_login && let Some(home) = &home {
-        source_if_exists(shell, &home.join(".swagsh_profile"));
+    if is_login {
+        source_profile(shell);
     }
     if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
         return;
     }
     source_env_file(shell);
-    if !is_login && let Some(home) = &home {
-        source_if_exists(shell, &home.join(".swagshrc"));
+    if !is_login && let Some(home) = shell.env.get("HOME") {
+        source_if_exists(shell, &std::path::Path::new(&home).join(".swagshrc"));
+    }
+}
+
+/// Sources `~/.swagsh_profile`, as every login shell does, `-c` and
+/// scripts included.
+pub fn source_profile(shell: &mut Shell) {
+    if let Some(home) = shell.env.get("HOME") {
+        source_if_exists(shell, &std::path::Path::new(&home).join(".swagsh_profile"));
     }
 }
 

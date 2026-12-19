@@ -49,11 +49,16 @@ fn main() -> Result<()> {
         env.export("SHELL", swagsh::bytes::from_os(exe.as_os_str()));
     }
 
+    let is_login = cli.login || Cli::is_login_shell(&argv0);
     if let Some(cmd) = &cli.command {
         let mut shell = Shell::new(env, false);
         shell.arg0 = dollar_zero.unwrap_or(shell.arg0);
         shell.command_string = Some(cmd.clone());
+        shell.login = is_login;
         apply_set_options(&mut shell, &set_options);
+        if is_login && !cli.no_rc {
+            repl::source_profile(&mut shell);
+        }
         return run_and_exit(&mut shell, cmd, &cli);
     }
 
@@ -61,6 +66,7 @@ fn main() -> Result<()> {
         let mut shell = Shell::new(env, false);
         shell.arg0 = dollar_zero.unwrap_or(shell.arg0);
         shell.script = true;
+        shell.login = is_login;
         shell
             .sources
             .push(swagsh::bytes::from_os(path.as_os_str()).into());
@@ -77,13 +83,15 @@ fn main() -> Result<()> {
             }
         };
         apply_set_options(&mut shell, &set_options);
+        if is_login && !cli.no_rc {
+            repl::source_profile(&mut shell);
+        }
         return run_and_exit(&mut shell, &src, &cli);
     }
 
     // POSIX: interactive when standard input and error are terminals.
     let interactive =
         cli.interactive || (std::io::stdin().is_terminal() && std::io::stderr().is_terminal());
-    let is_login = cli.login || Cli::is_login_shell(&argv0);
     let mut shell = Shell::new(env, interactive);
     shell.login = is_login;
     apply_set_options(&mut shell, &set_options);

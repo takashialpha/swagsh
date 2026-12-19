@@ -1,6 +1,6 @@
 [package]
 name = "swagsh"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2024"
 # The stable of the day, not a support floor (see rust-toolchain.toml): an
 # older toolchain fails with a clear message. Raise it with the channel.

@@ -87,6 +87,16 @@ mod parsing {
         );
     }
 
+    // As in bash, an extended pattern goes on past a newline to its `)`,
+    // and input that ends first is incomplete, not text.
+    #[test]
+    fn extglob_group_ends_at_its_paren() {
+        let err = crate::parser::parse("echo @(a|b").err();
+        assert!(err.is_some_and(|e| e.incomplete));
+        let sh = run("case 'a\nb' in @(x|a\nb)) m=yes;; esac");
+        assert_eq!(sh.env.get("m").as_deref(), Some("yes"));
+    }
+
     #[test]
     fn reserved_words_and_negations() {
         let sh = run(
@@ -220,6 +230,30 @@ mod unparse {
         );
         let src = r#"f() { echo {,$}x {,$}\n {a,b}; }; x=X; eval "$(declare -f f)"; a=$(f)"#;
         assert_eq!(super::var(src, "a"), "x X n $n a b");
+    }
+
+    // `$${a,b}` keeps its braces (they start a `${...}` to brace
+    // expansion) and `${$}{a,b}` expands them, though both parse alike.
+    #[test]
+    fn pid_before_braces_prints_as_it_expands() {
+        assert_eq!(
+            round_trip("echo $${a,b}{x,y} ${$}{a,b}").as_deref(),
+            Some("f () \n{ \n    echo $${a,b}{x,y} ${$}{a,b}\n}")
+        );
+        assert!(round_trip("{,$}{,$}\x18${$m$,$}{,}\x18$${,$}{").is_some());
+    }
+
+    // A substitution after a brace word's `$` stays in backticks: as
+    // `$(...)` it would read back as `$$`.
+    #[test]
+    fn backticks_after_dollar_in_brace_word() {
+        assert_eq!(
+            round_trip("echo {a,b}$`echo x` {a,$}`echo '\\y'`").as_deref(),
+            Some("f () \n{ \n    echo {a,b}$`echo x` {a,$}`echo '\\\\y'`\n}")
+        );
+        let src =
+            r#"f() { echo {a,b}$`echo x` {a,$}`echo '\\y'`; }; eval "$(declare -f f)"; a=$(f)"#;
+        assert_eq!(super::var(src, "a"), r"a$x b$x a\y $\y");
     }
 
     // A word starting with `#` (brace expansion can make one) is quoted,
@@ -432,6 +466,21 @@ mod unparse {
             round_trip("{,$}${\x03A()}").as_deref(),
             Some("f () \n{ \n    {,$}${\x03A()}\n}")
         );
+    }
+
+    // A backtick body in an extended pattern or a subscript is lexed as
+    // one, not as more of the word: its quotes stay its own.
+    #[test]
+    fn backticks_in_extglob_and_subscript() {
+        assert_eq!(
+            round_trip("{,}+($`echo '\x02'`)").as_deref(),
+            Some("f () \n{ \n    {,}+($`echo '\x02'`)\n}")
+        );
+        let src = "declare -A a; a[`echo ']'`]=x; k=${!a[@]}; shopt -s extglob\n\
+                   case 'a)' in +(`echo 'a)'`)) b=y;; esac";
+        let sh = super::run(src);
+        assert_eq!(sh.env.get("k").as_deref(), Some("]"));
+        assert_eq!(sh.env.get("b").as_deref(), Some("y"));
     }
 
     #[test]
@@ -1101,6 +1150,24 @@ mod command_lookup {
             ("c", "if"),
             ("t", "keyword"),
             ("e", "./lx"),
+        ] {
+            assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
+        }
+    }
+
+    #[test]
+    fn aliases_are_reported_first() {
+        let sh = run(
+            "alias true='echo t' ll='ls -l'; a=$(type ll); b=$(type -t ll); c=$(command -v ll); \
+             d=$(command -V ll); e=$(type -a true | head -2); f=$(type -p ll; echo $?)",
+        );
+        for (name, want) in [
+            ("a", "ll is aliased to `ls -l'"),
+            ("b", "alias"),
+            ("c", "alias ll='ls -l'"),
+            ("d", "ll is aliased to `ls -l'"),
+            ("e", "true is aliased to `echo t'\ntrue is a shell builtin"),
+            ("f", "0"),
         ] {
             assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
         }

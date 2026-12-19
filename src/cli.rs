@@ -15,7 +15,7 @@ pub struct Cli {
     #[arg(long = "dry-run")]
     pub no_execute: bool,
 
-    /// Skip sourcing startup files (only affects interactive mode).
+    /// Skip sourcing startup files.
     #[arg(long = "no-rc")]
     pub no_rc: bool,
 

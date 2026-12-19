@@ -347,8 +347,8 @@ fn heredoc_delimiter(body: &str) -> String {
 
 /// A word as source text.
 pub(crate) fn word(w: &Word) -> String {
-    if let Word::Braced { plain, .. } = w {
-        return WordPrinter::print(plain, Extra::Braces);
+    if let Word::Braced { words, plain } = w {
+        return braced(words, plain);
     }
     let text = WordPrinter::print(w, Extra::Nothing);
     // `name[` with no `]` to close it reads on past the end of the word,
@@ -359,6 +359,36 @@ pub(crate) fn word(w: &Word) -> String {
         .is_some_and(|(name, rest)| is_name(name) && subscript_close(rest.as_bytes(), 0).is_none());
     if left_open {
         WordPrinter::print(w, Extra::Name)
+    } else {
+        text
+    }
+}
+
+/// A brace word as written. `$$` and `${$}` parse alike, but brace
+/// expansion takes a `{` after `$$` as the start of a `${...}`, so the one
+/// printed is the one that expands to the same `words`.
+fn braced(words: &[Word], plain: &Word) -> String {
+    let text = WordPrinter::print(plain, Extra::Braces);
+    if !text.contains("${$}") {
+        return text;
+    }
+    let printed = |words: &[Word]| words.iter().map(word).collect::<Vec<_>>();
+    let expands_alike = |src: &str| {
+        matches!(parse_word(src), Some(Word::Braced { words: again, .. })
+            if printed(&again) == printed(words))
+    };
+    if expands_alike(&text) {
+        return text;
+    }
+    let mut short = WordPrinter {
+        extra: Extra::Braces,
+        short_pid: true,
+        ..WordPrinter::default()
+    };
+    short.word(plain);
+    short.flush();
+    if expands_alike(&short.out) {
+        short.out
     } else {
         text
     }
@@ -428,6 +458,22 @@ fn item_index(src: &str) -> Option<Word> {
     item.index.clone()
 }
 
+/// The word `src` parses to as the argument of `:`.
+fn parse_word(src: &str) -> Option<Word> {
+    let Program { body } = crate::parser::parse(&format!(": {src}")).ok()?;
+    let [list] = body.as_slice() else { return None };
+    let [item] = list.items.as_slice() else {
+        return None;
+    };
+    let [Command::Simple(sc)] = item.command.commands.as_slice() else {
+        return None;
+    };
+    let [_, word] = sc.words.as_slice() else {
+        return None;
+    };
+    Some(word.clone())
+}
+
 /// The assignment `src` parses to, when it is one assignment word alone.
 fn parse_assign(src: &str) -> Option<Assign> {
     let Program { body } = crate::parser::parse(src).ok()?;
@@ -479,6 +525,8 @@ struct WordPrinter {
     /// The last part printed was all one `\c`, which an empty `''` after
     /// it would be read back as part of.
     after_escape: bool,
+    /// `$$` is printed so, not as `${$}` (see [`braced`]).
+    short_pid: bool,
 }
 
 impl WordPrinter {
@@ -496,7 +544,8 @@ impl WordPrinter {
         // The text of a brace word was bare as written, and stays bare: a
         // `$` in it may begin an expansion once the braces are gone. A
         // quoted part after a `$`, or after a `}` that may end in one, was
-        // `\c`, which `'c'` would turn into `$'c'`.
+        // `\c`, which `'c'` would turn into `$'c'`; a substitution there was
+        // in backticks, which `$(...)` would turn into `$$` and `(...)`.
         if matches!(self.extra, Extra::Braces) && !matches!(w, Word::Compound(_)) {
             if let Word::Literal(s) = w {
                 self.bare(s);
@@ -508,18 +557,23 @@ impl WordPrinter {
             {
                 return;
             }
-            if std::mem::take(&mut self.after_dollar)
-                && let Some(text) = single_quoted(w, false)
-                && let Some(c) = text.chars().next()
-            {
-                self.bare(&format!("\\{c}"));
-                let rest = &text[c.len_utf8()..];
-                if rest.is_empty() {
-                    self.after_escape = true;
-                } else {
-                    self.quoted.get_or_insert_default().push_str(rest);
+            if std::mem::take(&mut self.after_dollar) {
+                if let Word::CmdSub(cmd) = w {
+                    self.bare(&backticks(cmd));
+                    return;
                 }
-                return;
+                if let Some(text) = single_quoted(w, false)
+                    && let Some(c) = text.chars().next()
+                {
+                    self.bare(&format!("\\{c}"));
+                    let rest = &text[c.len_utf8()..];
+                    if rest.is_empty() {
+                        self.after_escape = true;
+                    } else {
+                        self.quoted.get_or_insert_default().push_str(rest);
+                    }
+                    return;
+                }
             }
         }
         if matches!(self.extra, Extra::Pattern)
@@ -552,6 +606,7 @@ impl WordPrinter {
                     self.word(part);
                 }
             }
+            Word::Var(name) if self.short_pid && name == "$" => self.bare("$$"),
             other => self.bare(&expansion(other)),
         }
     }
@@ -662,6 +717,13 @@ fn expansion(w: &Word) -> String {
         }
         other => word(other),
     }
+}
+
+/// A command substitution in backticks, whose body reads back with one
+/// backslash taken off before `\`, `` ` `` and `$`.
+fn backticks(cmd: &Command) -> String {
+    let body = substitution(cmd).replace('\\', "\\\\").replace('`', "\\`");
+    format!("`{body}`")
 }
 
 /// The inside of a `$(...)`, `<(...)` or `>(...)`: a subshell is set off

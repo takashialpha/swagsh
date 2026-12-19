@@ -803,9 +803,9 @@ pub fn find_unnested(s: &str, stop: impl Fn(char) -> bool) -> Option<usize> {
                 }
             }
             '"' => dquote = !dquote,
-            // An expansion's source may hold bytes that read as quote markers here,
-            // so it is skipped whole, as the lexer reads it.
-            '$' if s[i + 1..].starts_with(['(', '{']) => {
+            // A substitution's source may hold bytes that read as quote markers
+            // here, or a `"`, so it is skipped whole, as the lexer reads it.
+            _ if c == '`' || (c == '$' && s[i + 1..].starts_with(['(', '{'])) => {
                 let end = crate::lexer::quoted_end(s.as_bytes(), i)?;
                 while chars.next_if(|&(j, _)| j < end).is_some() {}
             }
