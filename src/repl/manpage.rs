@@ -26,7 +26,7 @@ fn find_helper(program: &str, path: &str) -> Option<PathBuf> {
 
 /// What `command` writes to its standard output, if it succeeds within
 /// [`HELPER_TIME`].
-fn output_of(command: &mut Command) -> Option<Vec<u8>> {
+pub(super) fn output_of(command: &mut Command) -> Option<Vec<u8>> {
     use std::os::unix::process::CommandExt as _;
     let mut child = command
         .stdin(Stdio::null())
@@ -162,6 +162,7 @@ fn describe(prefix: &str, path: &str, found: &mut std::collections::BTreeMap<Str
 
 /// The text of the SYNOPSIS section, with mdoc's optional parts in
 /// brackets as man pages write them.
+#[must_use]
 pub fn synopsis(text: &str) -> String {
     let mut out = String::new();
     let mut inside = false;
@@ -191,10 +192,12 @@ pub fn synopsis(text: &str) -> String {
     out
 }
 
-/// Whether `synopsis`, the usage of command `name` (a page name such as
-/// `git-commit` counts as `git commit`), shows operands besides options:
-/// anything left once the optional parts starting with `-` and the
-/// command's own name are taken out.
+/// Whether `synopsis`, the usage of command `name`, shows operands
+/// besides options.
+///
+/// Operands are anything left once the optional parts starting with `-`
+/// and the command's own name are taken out; a page name such as
+/// `git-commit` counts as `git commit`.
 #[must_use]
 pub fn takes_operands(synopsis: &str, name: &str) -> bool {
     let mut text = synopsis.to_owned();
@@ -519,7 +522,8 @@ fn special(name: &str) -> &'static str {
 }
 
 /// The options a tag names: `-l, --long` gives `-l` and `--long`, and
-/// `--color[=WHEN]` gives `--color`.
+/// `--color[=WHEN]` and `--verbose...` give `--color` and `--verbose`.
+#[must_use]
 pub fn option_words(tag: &str) -> Vec<String> {
     let mut words = Vec::new();
     for part in tag.split([',', '|']) {
@@ -527,6 +531,8 @@ pub fn option_words(tag: &str) -> Vec<String> {
             continue;
         };
         let word = token.split(['=', '[', '<']).next().unwrap_or(token);
+        // `-v, --verbose...`: may be given more than once.
+        let word = word.strip_suffix("...").unwrap_or(word);
         let name = word.trim_start_matches('-');
         let dashes = word.len() - name.len();
         let valid = (1..=2).contains(&dashes)

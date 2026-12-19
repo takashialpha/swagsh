@@ -1693,12 +1693,13 @@ mod config_file {
         assert!(std::fs::create_dir(&config_dir).is_ok());
         let text = "[prompt]\ndirectory = \"no-such-color\"\n[prompt.git]\nenabled = false\n\
                     status = true\n[history]\nsize = [\n  1,\n  2,\n]\nignore_dups = false\nbogus = 1\n\
-                    [nope]\nx = 1\n";
+                    [nope]\nx = 1\n[completion]\nnever_ask = [\"mytool\"]\n";
         assert!(std::fs::write(config_dir.join("config.toml"), text).is_ok());
         let sh = run(&format!("XDG_CONFIG_HOME={}", dir.path().display()));
         let (config, note) = crate::repl::config::load(&sh.env);
         assert!(config.prompt.git.status && !config.prompt.git.enabled);
         assert!(!config.history.ignore_dups);
+        assert_eq!(config.completion.never_ask, ["mytool"]);
         let defaults = crate::repl::config::Config::default();
         assert_eq!(config.history.size, defaults.history.size);
         assert_eq!(config.prompt.directory, defaults.prompt.directory);
@@ -1959,6 +1960,7 @@ mod manpage {
 
     #[test]
     fn values_are_not_part_of_the_word() {
+        assert_eq!(option_words("-v, --verbose..."), ["-v", "--verbose"]);
         assert_eq!(option_words("--color[=WHEN]"), ["--color"]);
         assert_eq!(option_words("--format=FORMAT, -f"), ["--format", "-f"]);
         assert_eq!(option_words("- (a dash)"), Vec::<String>::new());
@@ -1980,6 +1982,122 @@ mod manpage {
         let found = crate::repl::manpage::subcommands("tool", &path, None);
         assert_eq!(found, vec![("sub".to_owned(), String::new())]);
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
+    }
+}
+
+mod usage {
+    use crate::repl::usage::parse;
+
+    #[test]
+    fn options_and_subcommands_from_help() {
+        let clap = "Rust's package manager
+
+Usage: cargo [OPTIONS] [COMMAND]
+
+Options:
+  -V, --version                  Print version info and exit
+      --list                     List installed commands
+  -v, --verbose...               Use verbose output
+  -Z <FLAG>                      Unstable flags to Cargo, see 'cargo -Z help' for
+                                 details
+  -h, --help
+          Print help. More on it
+
+Commands:
+    build, b    Compile the current package
+    check, c    Analyze the current package and report errors, but don't
+                build object files
+    new
+            Create a new cargo package
+    ...         See all commands with --list
+";
+        let help = parse(clap, "cargo");
+        let options: Vec<(String, &str)> = help
+            .page
+            .options
+            .iter()
+            .map(|o| (o.words.join(" "), o.what.as_str()))
+            .collect();
+        assert_eq!(
+            options,
+            [
+                ("-V --version".to_owned(), "Print version info and exit"),
+                ("--list".to_owned(), "List installed commands"),
+                ("-v --verbose".to_owned(), "Use verbose output"),
+                (
+                    "-Z".to_owned(),
+                    "Unstable flags to Cargo, see 'cargo -Z help' for"
+                ),
+                ("-h --help".to_owned(), "Print help"),
+            ]
+        );
+        let subs: Vec<&str> = help.subcommands.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(subs, ["build", "check", "new"]);
+        assert_eq!(help.subcommands[2].1, "Create a new cargo package");
+        assert!(help.page.operands);
+
+        let cobra = "Usage:\n  tool [command]\n\nAvailable Commands:\n  serve       Run it\n\nFlags:\n  -h, --help   help for tool\n";
+        let help = parse(cobra, "tool");
+        assert_eq!(
+            help.subcommands,
+            [("serve".to_owned(), "Run it".to_owned())]
+        );
+        assert_eq!(help.page.options.len(), 1);
+
+        let only_options = "Usage: cargo build [OPTIONS]\n\nOptions:\n  -q, --quiet  Quiet\n";
+        assert!(!parse(only_options, "cargo-build").page.operands);
+        // A heading whose sixth byte is inside a character.
+        assert_eq!(parse("aaaaaé:\n  -x  X\n", "t").page.options.len(), 1);
+    }
+
+    #[test]
+    fn programs_run_in_an_empty_private_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let scratch = crate::repl::usage::Scratch::new();
+        assert!(scratch.is_some());
+        let Some(scratch) = scratch else { return };
+        let dir = scratch.path().to_owned();
+        let mode = std::fs::metadata(&dir).map(|m| m.permissions().mode() & 0o777);
+        assert_eq!(mode.ok(), Some(0o700));
+        assert_eq!(std::fs::read_dir(&dir).map(Iterator::count).ok(), Some(0));
+        assert!(std::fs::write(dir.join("left"), "").is_ok());
+        drop(scratch);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn scripts_are_not_asked() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = super::TempDir::new("usage");
+        let tool = dir.path().join("tool");
+        let ran = dir.path().join("ran");
+        let script = format!(
+            "#!/bin/sh\n: > {}\necho 'Commands:'\necho '  sub  It'\n",
+            ran.display()
+        );
+        assert!(std::fs::write(&tool, script).is_ok());
+        assert!(std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).is_ok());
+        assert!(crate::repl::usage::ask(&tool, "tool", None).is_none());
+        assert!(!ran.exists());
+    }
+}
+
+mod menu {
+    use crate::repl::menu::{Rows, cut};
+
+    #[test]
+    fn rows_and_cursor() {
+        // Color takes no room; the prompt's first line is a row of its own.
+        let rows = Rows::of("\x1b[1mdir\x1b[0m\n> abc", 14, 10);
+        assert_eq!((rows.total, rows.cursor, rows.wrapped_end), (2, (1, 2), 1));
+        // Filled to the last column: the terminal keeps the cursor on that
+        // row, the editor moves it to the next.
+        let rows = Rows::of("> abcdefgh", 10, 10);
+        assert_eq!((rows.total, rows.cursor, rows.wrapped_end), (1, (0, 9), 1));
+        let rows = Rows::of("> abcdefghij", 3, 10);
+        assert_eq!((rows.total, rows.cursor, rows.wrapped_end), (2, (0, 3), 1));
+        assert_eq!(cut("abcdef", 4), "abc…");
+        assert_eq!(cut("abc", 4), "abc");
     }
 }
 

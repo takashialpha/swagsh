@@ -78,7 +78,7 @@ Background jobs, `fg`/`bg`, signals and completion notices.
 
 💬 **Interactive**
 
-Syntax highlighting, Tab completion (other programs' options too, from their man pages), suggestions from history and completions, vi or emacs keys, Ctrl-X Ctrl-E to edit the line in your editor, a prompt with git and timing (or your own `$PS1`), and persistent history; all set in one [config file](#configuration).
+Syntax highlighting, Tab completion in a menu you move through (other programs' options and subcommands too, from their man pages or `--help`), suggestions from history and completions, vi or emacs keys, Ctrl-X Ctrl-E to edit the line in your editor, a prompt with git and timing (or your own `$PS1`), and persistent history; all set in one [config file](#configuration).
 
 </td>
 </tr>
@@ -264,6 +264,8 @@ command = ""         # the program Ctrl-X Ctrl-E (`v` with vi keys) and fc
 case = "smart"       # ignore case unless the word has a capital; or
                      # "sensitive", or "insensitive"
 man = true           # complete other programs' options from their man pages
+help = true          # or, with none, from their --help (compiled programs only)
+never_ask = []       # programs not to run for that, such as ["mytool"]
 
 [suggestions]        # the rest of the line, in grey, as you type; → takes it
 enabled = true

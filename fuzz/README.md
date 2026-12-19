@@ -40,6 +40,7 @@ started by hand, and keeps the corpus between runs.
 | `glob_ops` | `${x#pat}`, `${x%pat}`, `${x/pat/rep}` against a brute-force reference | Checks results, not just "no panic": the one-pass matcher must agree with `glob_match` on every substring |
 | `brace` | Brace expansion (`{a,b}`, `{1..9..2}`) | Splits ranges and nested lists by hand, and has size limits that must hold |
 | `histexpand` | History expansion at the prompt (`!!`, `!$`, `:s/a/b/`) | Hand-written parser indexing into the words of a fuzzed history |
+| `interactive` | What the prompt runs on each key and on Tab (highlighting, suggestions, completion), the man page and `--help` readers, and the menu's layout | A release build aborts on a panic, which here ends the user's shell; man pages and `--help` stay off so no program runs |
 
 ## On a crash or a slow-unit report
 

@@ -135,6 +135,11 @@ pub struct Completion {
     pub case: Case,
     /// Complete the options of other programs, read from their man pages.
     pub man: bool,
+    /// For a program with no man page, from its `--help` (a compiled one,
+    /// asked once, on Tab).
+    pub help: bool,
+    /// Programs never to ask for their `--help`.
+    pub never_ask: Vec<String>,
 }
 
 impl Default for Completion {
@@ -142,6 +147,8 @@ impl Default for Completion {
         Self {
             case: Case::Smart,
             man: true,
+            help: true,
+            never_ask: Vec::new(),
         }
     }
 }
@@ -313,6 +320,8 @@ command = ""         # the program Ctrl-X Ctrl-E (`v` with vi keys) and fc
 case = "smart"       # ignore case unless the word has a capital; or
                      # "sensitive", or "insensitive"
 man = true           # complete other programs' options from their man pages
+help = true          # or, with none, from their --help (compiled programs only)
+never_ask = []       # programs not to run for that, such as ["mytool"]
 
 [suggestions]        # the rest of the line, in grey, as you type; Right takes it
 enabled = true

@@ -11,7 +11,7 @@
 //! the line again.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -31,6 +31,7 @@ use rustyline::{
 use super::config::{Case, Config, Suggestions, ansi};
 use super::highlight::{self, KEYWORDS, Kind, Lookup, Styles};
 use super::manpage::{self, Page};
+use super::usage::{self, Help};
 use crate::eval::Shell;
 
 /// A command's subcommands, each with what it does.
@@ -60,6 +61,16 @@ struct Names {
     man_pages: RefCell<HashMap<String, Option<Arc<Page>>>>,
     /// The subcommands found so far for each command, with what each does.
     subcommands: RefCell<HashMap<String, Subcommands>>,
+    /// Whether to ask a program with no man page for its `--help`.
+    help: bool,
+    /// Programs not to ask, whatever `help` says.
+    never_ask: Vec<String>,
+    /// Set while Tab is completing: only then may a program be asked, not
+    /// for the suggestion shown while typing.
+    asking: Cell<bool>,
+    /// What each program (`cargo`) or subcommand (`cargo build`) asked
+    /// listed in its `--help`.
+    helps: RefCell<HashMap<String, Option<Arc<Help>>>>,
 }
 
 impl Names {
@@ -134,9 +145,9 @@ fn is_executable(path: &Path) -> bool {
 
 /// What a key asked the shell to do, once the editor has returned the line.
 pub enum Request {
-    /// List `candidates`, the completions of `line[start..pos]`: more than
-    /// the editor can list well, so a page at a time.
-    List {
+    /// Offer `candidates`, the completions of `line[start..pos]`, in a
+    /// menu.
+    Menu {
         line: String,
         pos: usize,
         start: usize,
@@ -147,8 +158,8 @@ pub enum Request {
 }
 
 impl Request {
-    /// The line to read again once the candidates have been listed, and
-    /// where its cursor goes: with the part they all start with filled in.
+    /// `line` with the part `candidates` all start with filled in, and
+    /// where the cursor goes.
     #[must_use]
     pub fn completed(line: &str, pos: usize, start: usize, candidates: &[Pair]) -> (String, usize) {
         match longest_common_prefix(candidates) {
@@ -201,6 +212,8 @@ impl ShellHelper {
             names: Arc::new(Mutex::new(Names {
                 case: config.completion.case,
                 man: config.completion.man,
+                help: config.completion.help,
+                never_ask: config.completion.never_ask.clone(),
                 ..Names::default()
             })),
             request: Shared::default(),
@@ -254,8 +267,8 @@ impl ShellHelper {
         lock(&self.request).take()
     }
 
-    /// The handler for Tab, which leaves a long list of completions to the
-    /// shell.
+    /// The handler for Tab, which leaves several completions to the
+    /// shell's menu.
     #[must_use]
     pub fn tab_key(&self) -> TabKey {
         TabKey {
@@ -286,11 +299,11 @@ impl ConditionalEventHandler for TabKey {
             return None;
         }
         let (line, pos) = (ctx.line(), ctx.pos());
-        let (start, candidates) = lock(&self.names).complete(line, pos);
-        if candidates.len() < 2 || super::pager::fits(&candidates) {
+        let (start, candidates) = lock(&self.names).complete_on_tab(line, pos);
+        if candidates.len() < 2 {
             return None;
         }
-        *lock(&self.request) = Some(Request::List {
+        *lock(&self.request) = Some(Request::Menu {
             line: line.to_owned(),
             pos,
             start,
@@ -489,22 +502,51 @@ impl Names {
 
     /// The subcommands of `command`, such as git's `commit`: the ones with
     /// a man page of their own (`git-commit`) that is not a program's (as
-    /// `ssh-keygen` is). Looked for once; none for a builtin.
+    /// `ssh-keygen` is), or else those its `--help` lists; then, once it
+    /// has some, the programs it runs for others (`cargo-clippy`). Looked
+    /// for once; none for a builtin.
     fn subcommands(&self, command: &str) -> Subcommands {
-        if !self.man || command.is_empty() || crate::builtins::lookup_builtin(command).is_some() {
+        if command.is_empty() || crate::builtins::lookup_builtin(command).is_some() {
             return Arc::new([]);
         }
         if let Some(found) = self.subcommands.borrow().get(command) {
             return Arc::clone(found);
         }
-        let found: Subcommands =
+        let mut found: Vec<(String, String)> = if self.man {
             manpage::subcommands(command, &self.programs_from.0, self.manpath.as_deref())
                 .into_iter()
                 .filter(|(sub, _)| {
                     let program = format!("{command}-{sub}");
                     self.programs.binary_search(&program).is_err()
                 })
-                .collect();
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if found.is_empty() && self.may_ask(command) {
+            if !self.asking.get() && !self.helps.borrow().contains_key(command) {
+                // Not known until Tab asks it.
+                return Arc::new([]);
+            }
+            if let Some(help) = self.help(command, None) {
+                found.clone_from(&help.subcommands);
+            }
+        }
+        if !found.is_empty() {
+            let prefix = format!("{command}-");
+            let from = self.programs.partition_point(|p| *p < prefix);
+            for program in self.programs[from..]
+                .iter()
+                .take_while(|p| p.starts_with(&prefix))
+            {
+                let sub = &program[prefix.len()..];
+                if !sub.is_empty() && !found.iter().any(|(name, _)| name == sub) {
+                    found.push((sub.to_owned(), String::new()));
+                }
+            }
+            found.sort_unstable();
+        }
+        let found: Subcommands = found.into();
         self.subcommands
             .borrow_mut()
             .insert(command.to_owned(), Arc::clone(&found));
@@ -512,14 +554,66 @@ impl Names {
     }
 
     /// The man page of `command`, or of its subcommand `sub` when that has
-    /// one (`git-commit`); `None` with man pages turned off.
+    /// one (`git-commit`); else what the program's `--help` lists.
     fn man_page_for(&self, command: &str, sub: Option<&str>) -> Option<Arc<Page>> {
-        if !self.man {
+        let name = command.rsplit('/').next().unwrap_or(command);
+        if self.man
+            && let Some(page) = sub
+                .and_then(|sub| self.man_page(&format!("{name}-{sub}")))
+                .or_else(|| self.man_page(name))
+        {
+            return Some(page);
+        }
+        if !self.may_ask(command) {
             return None;
         }
-        let command = command.rsplit('/').next().unwrap_or(command);
-        sub.and_then(|sub| self.man_page(&format!("{command}-{sub}")))
-            .or_else(|| self.man_page(command))
+        let sub = sub.filter(|s| self.subcommands(command).iter().any(|(n, _)| n == s));
+        sub.and_then(|sub| self.help(command, Some(sub)))
+            .or_else(|| self.help(command, None))
+            .map(|help| Arc::clone(&help.page))
+    }
+
+    /// Whether `command` would be asked for its `--help`: a program on
+    /// `$PATH`, not a function or alias or in `never_ask`, with no man page.
+    fn may_ask(&self, command: &str) -> bool {
+        self.help
+            && !command.contains('/')
+            && !self.never_ask.iter().any(|n| n == command)
+            && self
+                .programs
+                .binary_search_by(|p| p.as_str().cmp(command))
+                .is_ok()
+            && self
+                .functions
+                .binary_search_by(|f| f.as_str().cmp(command))
+                .is_err()
+            && self
+                .aliases
+                .binary_search_by(|a| a.as_str().cmp(command))
+                .is_err()
+            && !(self.man && self.man_page(command).is_some())
+    }
+
+    /// What `command`, or its subcommand `sub`, lists in its `--help` (see
+    /// [`Self::may_ask`]), asked once and only while [`Self::asking`].
+    fn help(&self, command: &str, sub: Option<&str>) -> Option<Arc<Help>> {
+        let key = sub.map_or_else(|| command.to_owned(), |sub| format!("{command} {sub}"));
+        if let Some(help) = self.helps.borrow().get(&key) {
+            return help.clone();
+        }
+        if !self.asking.get() {
+            return None;
+        }
+        let program = self
+            .programs_from
+            .0
+            .split(':')
+            .filter(|d| d.starts_with('/'))
+            .map(|d| Path::new(d).join(command))
+            .find(|p| is_executable(p))?;
+        let help = usage::ask(&program, command, sub).map(Arc::new);
+        self.helps.borrow_mut().insert(key, help.clone());
+        help
     }
 
     /// Whether `command` (with subcommand `sub`) takes operands besides
@@ -810,6 +904,14 @@ fn value_start(word: &str) -> Option<usize> {
 const TAKES_VARIABLES: &[&str] = &["declare", "export", "local", "readonly", "typeset", "unset"];
 
 impl Names {
+    /// [`Self::complete`] for Tab, which may ask a program for its `--help`.
+    fn complete_on_tab(&self, line: &str, pos: usize) -> (usize, Vec<Pair>) {
+        self.asking.set(true);
+        let found = self.complete(line, pos);
+        self.asking.set(false);
+        found
+    }
+
     /// Where the word before `pos` starts, and its completions.
     fn complete(&self, line: &str, pos: usize) -> (usize, Vec<Pair>) {
         let (start, quote) = word_at(line, pos);
@@ -930,7 +1032,7 @@ impl Completer for ShellHelper {
         pos: usize,
         _: &Context<'_>,
     ) -> rustyline::Result<(usize, Vec<Pair>)> {
-        Ok(lock(&self.names).complete(line, pos))
+        Ok(lock(&self.names).complete_on_tab(line, pos))
     }
 }
 

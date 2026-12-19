@@ -5,6 +5,7 @@ use anyhow::Result;
 use rustix::process::{getegid, geteuid, getgid, getuid};
 use rustyline::config::Configurer;
 use rustyline::error::ReadlineError;
+use rustyline::highlight::Highlighter as _;
 use rustyline::history::DefaultHistory;
 use rustyline::{
     CompletionType, Config, EditMode, Editor, Event, EventHandler, KeyCode, KeyEvent, Modifiers,
@@ -24,12 +25,13 @@ use crate::signal::take_interrupted;
 pub mod banner;
 pub mod config;
 pub mod git;
-pub(crate) mod helper;
+pub mod helper;
 pub mod highlight;
 pub mod histexpand;
-pub(crate) mod manpage;
+pub mod manpage;
+pub mod menu;
 mod notify;
-mod pager;
+pub mod usage;
 
 /// The line editor, with the shell's completion and highlighting.
 type LineEditor = Editor<helper::ShellHelper, DefaultHistory>;
@@ -374,16 +376,31 @@ fn read_line(
             return input;
         };
         initial = Some(match request {
-            helper::Request::List {
+            helper::Request::Menu {
                 line,
                 pos,
                 start,
                 candidates,
             } => {
-                match pager::show(&candidates) {
-                    Ok(true) => helper::Request::completed(&line, pos, start, &candidates),
-                    Ok(false) => return Err(ReadlineError::Interrupted),
-                    // The terminal would not take the list: the line stays.
+                let highlight = |text: &str| {
+                    rl.helper().map_or_else(
+                        || text.to_owned(),
+                        |helper| helper.highlight(text, text.len()).into_owned(),
+                    )
+                };
+                let request = menu::Request {
+                    prompt: &prompt.1,
+                    line: &line,
+                    pos,
+                    start,
+                    candidates: &candidates,
+                    highlight: &highlight,
+                };
+                match menu::choose(&request) {
+                    Ok(menu::Outcome::Edit(line, pos)) => (line, pos),
+                    Ok(menu::Outcome::Run(line)) => return Ok(line),
+                    Ok(menu::Outcome::Interrupted) => return Err(ReadlineError::Interrupted),
+                    // The terminal would not take the menu: the line stays.
                     Err(e) => {
                         emit(format!("completion: {e}"));
                         (line, pos)
