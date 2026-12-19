@@ -210,13 +210,25 @@ mod unparse {
         );
     }
 
+    // A brace word prints as written, its braces bare, so that `set +B`
+    // still applies to it and bash reads it back the same.
+    #[test]
+    fn brace_words_print_as_written() {
+        assert_eq!(
+            round_trip(r"echo {a,b} {,$}x {,$}\n x{1..3}").as_deref(),
+            Some("f () \n{ \n    echo {a,b} {,$}x {,$}\\n x{1..3}\n}")
+        );
+        let src = r#"f() { echo {,$}x {,$}\n {a,b}; }; x=X; eval "$(declare -f f)"; a=$(f)"#;
+        assert_eq!(super::var(src, "a"), "x X n $n a b");
+    }
+
     // A word starting with `#` (brace expansion can make one) is quoted,
     // or it reads back as a comment.
     #[test]
     fn leading_hash_is_quoted() {
         assert_eq!(
             round_trip("echo {,#}x").as_deref(),
-            Some("f () \n{ \n    echo x '#x'\n}")
+            Some("f () \n{ \n    echo {,#}x\n}")
         );
     }
 
@@ -235,7 +247,7 @@ mod unparse {
     fn open_subscript_name_is_quoted() {
         assert_eq!(
             round_trip("echo {h[,x]=1}").as_deref(),
-            Some("f () \n{ \n    echo 'h'[ x]=1\n}")
+            Some("f () \n{ \n    echo {h[,x]=1}\n}")
         );
     }
 
@@ -255,11 +267,11 @@ mod unparse {
     fn assignment_shaped_word_is_quoted() {
         assert_eq!(
             round_trip("{f=,i}").as_deref(),
-            Some("f () \n{ \n    'f'= i\n}")
+            Some("f () \n{ \n    {f=,i}\n}")
         );
         assert_eq!(
             round_trip("export {a=,b}").as_deref(),
-            Some("f () \n{ \n    export 'a'= b\n}")
+            Some("f () \n{ \n    export {a=,b}\n}")
         );
     }
 
@@ -418,7 +430,7 @@ mod unparse {
     fn marker_byte_in_expansion_left_plain_by_braces() {
         assert_eq!(
             round_trip("{,$}${\x03A()}").as_deref(),
-            Some("f () \n{ \n    ${\x03A()} ${$}'{\x03A()}'\n}")
+            Some("f () \n{ \n    {,$}${\x03A()}\n}")
         );
     }
 
@@ -1383,6 +1395,25 @@ mod bash_details {
              unset z; c=\"[${z:0:-1}]\"",
         );
         all(&sh, &[("a", "adon'tc"), ("b", "it'\\''s"), ("c", "[]")]);
+    }
+
+    /// Inside `"..."` in a replacement, a backslash escapes only what it
+    /// escapes in double quotes, and stays before anything else.
+    #[test]
+    fn backslashes_in_a_quoted_replacement() {
+        let sh = run(r#"y=abc; a="${y/b/"\""}"; b=${y/b/"\x"}; c="${y/b/"a\"b"}"
+            d="${y/b/"\\"}"; e="${y/b/"\$"}"; f="${y/b/"x&\"&"}""#);
+        all(
+            &sh,
+            &[
+                ("a", "a\"c"),
+                ("b", "a\\xc"),
+                ("c", "aa\"bc"),
+                ("d", "a\\c"),
+                ("e", "a$c"),
+                ("f", "ax&\"&c"),
+            ],
+        );
     }
 
     #[test]

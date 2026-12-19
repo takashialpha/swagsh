@@ -251,9 +251,10 @@ impl Printer {
         let mut assigning = true;
         let mut named = false;
         let mut words = Vec::with_capacity(sc.words.len());
-        for w in sc.words.iter().flat_map(expanded) {
+        for w in &sc.words {
             let mut text = word(w);
-            if !matches!(w, Word::Assign(_)) {
+            // A brace word as written is never read as an assignment.
+            if !matches!(w, Word::Assign(_) | Word::Braced { .. }) {
                 // A plain word shaped like an assignment, where one is read,
                 // would be read as one. Quoting its name keeps it plain.
                 if assigning && assignment_shaped(&text) {
@@ -345,17 +346,9 @@ fn heredoc_delimiter(body: &str) -> String {
 }
 
 /// A word as source text.
-/// The words brace expansion makes of `w`: `w` itself if none.
-fn expanded(w: &Word) -> &[Word] {
-    match w {
-        Word::Braced { words, .. } => words,
-        _ => std::slice::from_ref(w),
-    }
-}
-
 pub(crate) fn word(w: &Word) -> String {
-    if let Word::Braced { words, .. } = w {
-        return words.iter().map(word).collect::<Vec<_>>().join(" ");
+    if let Word::Braced { plain, .. } = w {
+        return WordPrinter::print(plain, Extra::Braces);
     }
     let text = WordPrinter::print(w, Extra::Nothing);
     // `name[` with no `]` to close it reads on past the end of the word,
@@ -463,6 +456,9 @@ enum Extra {
     /// Every literal `[`, `]` and `}`, beside the `{` always quoted (see
     /// [`subscript`]).
     Brackets,
+    /// Not even `{`: the word as written of a brace expansion, whose
+    /// escaped braces are quoted parts (see [`Word::Braced`]).
+    Braces,
     /// Nothing that the lexer reads back the same bare: the pattern or
     /// regex of `[[ ]]`, where quoting would make `(`, `|`, `*` or `{2}`
     /// match themselves.
@@ -478,6 +474,11 @@ struct WordPrinter {
     quoted: Option<String>,
     /// What is still to be quoted beyond what the text needs.
     extra: Extra,
+    /// The last part printed was a brace word's text ending in `$` or `}`.
+    after_dollar: bool,
+    /// The last part printed was all one `\c`, which an empty `''` after
+    /// it would be read back as part of.
+    after_escape: bool,
 }
 
 impl WordPrinter {
@@ -492,6 +493,35 @@ impl WordPrinter {
     }
 
     fn word(&mut self, w: &Word) {
+        // The text of a brace word was bare as written, and stays bare: a
+        // `$` in it may begin an expansion once the braces are gone. A
+        // quoted part after a `$`, or after a `}` that may end in one, was
+        // `\c`, which `'c'` would turn into `$'c'`.
+        if matches!(self.extra, Extra::Braces) && !matches!(w, Word::Compound(_)) {
+            if let Word::Literal(s) = w {
+                self.bare(s);
+                self.after_dollar = s.ends_with(['$', '}']);
+                return;
+            }
+            if std::mem::take(&mut self.after_escape)
+                && single_quoted(w, false).is_some_and(|t| t.is_empty())
+            {
+                return;
+            }
+            if std::mem::take(&mut self.after_dollar)
+                && let Some(text) = single_quoted(w, false)
+                && let Some(c) = text.chars().next()
+            {
+                self.bare(&format!("\\{c}"));
+                let rest = &text[c.len_utf8()..];
+                if rest.is_empty() {
+                    self.after_escape = true;
+                } else {
+                    self.quoted.get_or_insert_default().push_str(rest);
+                }
+                return;
+            }
+        }
         if matches!(self.extra, Extra::Pattern)
             && let Word::Literal(s) = w
             && bare_in_pattern(s)
@@ -534,7 +564,7 @@ impl WordPrinter {
     /// Prints literal text bare, apart from what [`Extra`] quotes of it.
     fn literal(&mut self, piece: &str) {
         match self.extra {
-            Extra::Nothing | Extra::Pattern => self.bare(piece),
+            Extra::Nothing | Extra::Pattern | Extra::Braces => self.bare(piece),
             Extra::Name => {
                 let Some(end) = piece.find(|c: char| !c.is_ascii_alphanumeric() && c != '_') else {
                     return self.quoted.get_or_insert_default().push_str(piece);

@@ -211,8 +211,8 @@ what a POSIX script does. These few can:
 - `printf '%a'` prints the same number in a different hexadecimal form:
   `0x1p+0` for 1, as C's `printf` does, where bash prints `0x8p-3`.
 - `declare -f` and `type` print functions in swagsh's own style (`${name}`
-  for `$name`, single quotes where nothing expands, brace expansions
-  already expanded). It reads back as the same function.
+  for `$name`, single quotes where nothing expands). It reads back as the
+  same function.
 
 ### Known limitations
 
