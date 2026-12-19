@@ -336,20 +336,11 @@ impl Shell {
                 if self.monitor {
                     let my_pid = getpid();
                     let _ = setpgid(Some(my_pid), Some(stage.pgid.unwrap_or(my_pid)));
-                } else if stage.background {
-                    // POSIX: with no job control to stop them, `^C` and `^\`
-                    // reach background commands too, which ignore them; and
-                    // the terminal is not theirs to read.
-                    // SAFETY: in child, before exec; ignoring is
-                    // async-signal-safe.
-                    unsafe {
-                        let _ = sigaction(Signal::INT, SigHandler::Ignore);
-                        let _ = sigaction(Signal::QUIT, SigHandler::Ignore);
-                    }
-                    if stage.alone && !self.stdin_redirected {
-                        crate::sys::stdin_to_dev_null();
-                    }
+                } else if stage.background && stage.alone && !self.stdin_redirected {
+                    // The terminal is not a background command's to read.
+                    crate::sys::stdin_to_dev_null();
                 }
+                let ignores_interrupts = stage.background && !self.monitor;
                 // Before the `dup2`s below, so a descriptor number being
                 // reused as 0/1 cannot close the wrong thing.
                 if let Some(fd) = stage.unused_pipe_end {
@@ -365,6 +356,16 @@ impl Shell {
                     close_raw(fd);
                 }
                 self.reset_traps_for_subshell();
+                if ignores_interrupts {
+                    // POSIX: with no job control to stop them, `^C` and `^\`
+                    // reach background commands too, which ignore them. Set
+                    // after the reset above, which would undo it.
+                    // SAFETY: in the child, single-threaded.
+                    unsafe {
+                        let _ = sigaction(Signal::INT, SigHandler::Ignore);
+                        let _ = sigaction(Signal::QUIT, SigHandler::Ignore);
+                    }
+                }
                 let status = self.exec_in_child(cmd);
                 self.exit(status);
             }

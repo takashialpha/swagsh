@@ -41,6 +41,11 @@ impl Drop for TempDir {
 /// for subshells and `$(...)`, and a fork while another test thread holds a
 /// lock (stderr's, say) would leave that lock held forever in the child;
 /// and it reaps any child that exited, another test's included.
+///
+/// The lock does not cover tests that only open files, so shell code that
+/// opens, closes or tests a numbered descriptor (`exec 3<&-`, `read -u 9`)
+/// runs in `$( )`: in the test process it would close another thread's
+/// file, which aborts the run.
 static SHELL: Mutex<()> = Mutex::new(());
 
 fn one_at_a_time() -> MutexGuard<'static, ()> {
@@ -493,7 +498,8 @@ mod read_builtin {
     fn counts_timeouts_and_descriptors() {
         let sh = run(
             "read -n 3 a <<< abcdef; read -N 4 b < <(printf 'ab\\ncd'); read -n 2 c <<< héllo; \
-             read -t 0.05 d < <(sleep 1); t=$?; exec 4<<< four; read -u 4 e; read -u 9 f; u=$?",
+             read -t 0.05 d < <(sleep 1); t=$?; e=$(exec 4<<< four; read -u 4 e; echo $e); \
+             u=$(exec 9<&-; read -u 9 f; echo $?)",
         );
         for (name, want) in [
             ("a", "abc"),
@@ -1018,7 +1024,7 @@ mod numbered_input {
     #[test]
     fn here_documents_and_strings_on_other_descriptors() {
         let sh = run(
-            "a=$(cat 4<<<hi <&4); b=$(cat 5<<EOF <&5\ndoc\nEOF\n); { read -u 6 c; } 6<<<six; read d <<< zero",
+            "a=$(cat 4<<<hi <&4); b=$(cat 5<<EOF <&5\ndoc\nEOF\n); c=$({ read -u 6 c; echo $c; } 6<<<six); read d <<< zero",
         );
         for (name, want) in [("a", "hi"), ("b", "doc"), ("c", "six"), ("d", "zero")] {
             assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
@@ -1043,7 +1049,10 @@ mod numbered_input {
     #[test]
     fn exec_keeps_a_process_substitution() {
         assert_eq!(
-            var("exec 3< <(echo fd3); read -u 3 y; exec 3<&-", "y"),
+            var(
+                "y=$(exec 3< <(echo fd3); read -u 3 y; exec 3<&-; echo $y)",
+                "y"
+            ),
             "fd3"
         );
     }
@@ -1358,12 +1367,16 @@ mod bash_details {
 
     #[test]
     fn subshells_list_their_parents_traps() {
-        let sh = run("trap 'echo bye' EXIT; s=$(trap); t=$(trap 'echo x' USR1; trap); trap - EXIT");
+        let sh = run(
+            "trap 'echo bye' EXIT; s=$(trap); t=$(trap 'echo x' USR1; trap); n=$( (trap) & wait); \
+             trap - EXIT",
+        );
         all(
             &sh,
             &[
                 ("s", "trap -- 'echo bye' EXIT"),
                 ("t", "trap -- 'echo x' SIGUSR1"),
+                ("n", "trap -- 'echo bye' EXIT"),
             ],
         );
     }
@@ -1527,17 +1540,20 @@ mod children {
         let f = dir.path().join("f");
         let src = format!(
             "echo data > {f}; a=$(cat & wait); b=$(cat < {f} & wait); c=$(echo piped | {{ cat & wait; }}); \
-             sleep 1 & ign=$(grep SigIgn /proc/$!/status); kill $!",
+             ign=$(grep SigIgn /proc/self/status & wait); \
+             trap : EXIT; trapped=$(grep SigIgn /proc/self/status & wait); trap - EXIT",
             f = f.display()
         );
         let sh = run(&src);
-        for (name, want) in [
-            ("a", ""),
-            ("b", "data"),
-            ("c", "piped"),
-            ("ign", "SigIgn:\t0000000000000006"),
-        ] {
+        for (name, want) in [("a", ""), ("b", "data"), ("c", "piped")] {
             assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
+        }
+        // SIGINT and SIGQUIT are bits 2 and 3; the test runner may ignore more.
+        for name in ["ign", "trapped"] {
+            let mask = sh.env.get(name).and_then(|line| {
+                u64::from_str_radix(line.trim_start_matches("SigIgn:").trim(), 16).ok()
+            });
+            assert_eq!(mask.map(|m| m & 0b110), Some(0b110), "{name}");
         }
     }
 

@@ -667,7 +667,11 @@ impl Shell {
     /// In a forked subshell: POSIX resets every trap that is not ignoring
     /// its signal back to the default.
     pub fn reset_traps_for_subshell(&mut self) {
-        self.parent_traps.clone_from(&self.traps);
+        // A subshell of a subshell that set no trap still lists the first
+        // parent's.
+        if !self.traps.is_empty() {
+            self.parent_traps.clone_from(&self.traps);
+        }
         let (errtrace, functrace) = (self.errtrace, self.functrace);
         self.traps.retain(|&sig, action| {
             // Inherited as they are into functions, under `set -E`/`-T`.
@@ -682,9 +686,11 @@ impl Shell {
         });
         crate::signal::set_chld_trapped(false);
         // Caught only for the parent's `EXIT` trap, which this has not.
+        let parent_exit_trap = self.parent_traps.get(&0).is_some_and(|a| !a.is_empty());
         for sig in [Signal::HUP, Signal::INT, Signal::TERM] {
             let sig = sig.as_raw();
-            if !self.interactive
+            if parent_exit_trap
+                && !self.interactive
                 && !self.traps.contains_key(&sig)
                 && !self.was_ignored_on_entry(sig)
             {
