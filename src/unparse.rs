@@ -418,11 +418,20 @@ fn read_back_subscript(index: &Word, read: impl Fn(&str) -> Option<Word>) -> Str
 /// An array item with no index as source text.
 fn plain_item(value: &Word) -> String {
     let text = word(value);
-    // Text that reads as `[index]=value` would give the item an index.
-    if item_index(&format!("x=({text})")).is_some() {
-        WordPrinter::print(value, Extra::Brackets)
+    // Text that reads as `[index]=value` would give the item an index, and
+    // a `[` that nothing in the item closes reads on past it, as far as a
+    // `]=` later on the line.
+    let opens = text
+        .strip_prefix('[')
+        .is_some_and(|rest| subscript_close(rest.as_bytes(), 0).is_none());
+    if !opens && item_index(&format!("x=({text})")).is_none() {
+        return text;
+    }
+    // A brace word is printed as it was lexed, so only its `[` is quoted.
+    if let Word::Braced(_) = value {
+        format!("\\{text}")
     } else {
-        text
+        WordPrinter::print(value, Extra::Brackets)
     }
 }
 

@@ -390,6 +390,18 @@ mod unparse {
         assert!(round_trip("{,$}{,$}\x18${$m$,$}{,}\x18$${,$}{").is_some());
     }
 
+    // An array item starting with a `[` it does not close has that `[`
+    // quoted: else it reads on to a `]=` later on the line.
+    #[test]
+    fn array_items_keep_their_brackets_to_themselves() {
+        assert_eq!(
+            round_trip("a=([\x03(]=)]=").as_deref(),
+            Some("f () \n{ \n    a=('[\x03(]=') ]=\n}")
+        );
+        let src = r#"f() { b=(\[{c,d} \[{e,f}]=x); }; eval "$(declare -f f)"; f; c="${b[*]}""#;
+        assert_eq!(super::var(src, "c"), "[c [d [e]=x [f]=x");
+    }
+
     // A word ending in `)` is set off from a `)` printed after it, with
     // which its `$((...) )` would read as arithmetic.
     #[test]
