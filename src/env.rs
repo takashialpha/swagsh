@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::rc::Rc;
 
 // `FxHash`: the variable tables are hot, and whoever can choose their keys
@@ -12,6 +13,9 @@ pub use array::{Array, Key, double_quote, needs_ansi_c, quote_for_input};
 
 /// Alias names and their values.
 pub type AliasMap = HashMap<String, String>;
+
+/// What an unset `$IFS` splits on.
+pub const DEFAULT_IFS: &str = " \t\n";
 
 #[derive(Debug, Clone)]
 pub struct Env {
@@ -28,8 +32,8 @@ pub struct Env {
     temp_exported: HashSet<String>,
     /// Functions `export -f` passes to programs, in bash's form.
     exported_functions: HashSet<String>,
-    functions: HashMap<String, Rc<Command>>,
-    function_sources: HashMap<String, Rc<str>>,
+    /// Each function's body, and the file it was read from.
+    functions: HashMap<String, (Rc<Command>, Rc<str>)>,
     /// Shared with the parser, which takes a snapshot for each command it
     /// reads; definitions copy on write.
     aliases: Rc<AliasMap>,
@@ -179,7 +183,8 @@ impl Env {
             .or_insert_with(|| "/usr/local/bin:/usr/bin:/bin".into());
         vars.entry("HOME".into())
             .or_insert_with(|| std::env::var("HOME").unwrap_or_else(|_| "/".into()));
-        vars.entry("IFS".into()).or_insert_with(|| " \t\n".into());
+        vars.entry("IFS".into())
+            .or_insert_with(|| DEFAULT_IFS.into());
         vars.insert(
             "PPID".into(),
             rustix::process::getppid()
@@ -209,7 +214,6 @@ impl Env {
             optind_writes: 0,
             undynamic: [false; 2],
             functions: HashMap::default(),
-            function_sources: HashMap::default(),
             aliases: Rc::default(),
             positional: Vec::new(),
             allexport: false,
@@ -248,6 +252,16 @@ impl Env {
             None => self.arrays.get(name).and_then(|a| a.get(&a.first_key())),
         }
     }
+    /// `$IFS`, its default when unset; copied only when it is not the
+    /// default, as it rarely is.
+    #[must_use]
+    pub fn ifs(&self) -> Cow<'static, str> {
+        match self.get_ref("IFS") {
+            None | Some(DEFAULT_IFS) => Cow::Borrowed(DEFAULT_IFS),
+            Some(ifs) => Cow::Owned(ifs.to_owned()),
+        }
+    }
+
     #[inline]
     #[must_use]
     pub fn get_or_empty(&self, name: &str) -> String {
@@ -1003,7 +1017,7 @@ impl Env {
         }
         if on {
             self.exported_functions.insert(name.to_owned());
-            if let Some(body) = self.functions.get(name) {
+            if let Some((body, _)) = self.functions.get(name) {
                 write_function_entry(name, body);
             }
         } else if self.exported_functions.remove(name) {
@@ -1074,17 +1088,18 @@ impl Env {
     /// Defines function `name`, read from file `source` (for
     /// `BASH_SOURCE`; empty when it was not read from a file).
     pub fn define_function(&mut self, name: String, body: Rc<Command>, source: Rc<str>) {
-        self.function_sources.insert(name.clone(), source);
         if self.exported_functions.contains(&name) {
             write_function_entry(&name, &body);
         }
-        self.functions.insert(name, body);
+        self.functions.insert(name, (body, source));
     }
 
     /// The file function `name` was defined in.
     #[must_use]
     pub fn function_source(&self, name: &str) -> Option<Rc<str>> {
-        self.function_sources.get(name).cloned()
+        self.functions
+            .get(name)
+            .map(|(_, source)| Rc::clone(source))
     }
     /// Every function's name, sorted.
     #[must_use]
@@ -1103,7 +1118,7 @@ impl Env {
     /// An `Rc`, so the caller can run it while `self` is borrowed for the call.
     #[must_use]
     pub fn get_function(&self, name: &str) -> Option<Rc<Command>> {
-        self.functions.get(name).cloned()
+        self.functions.get(name).map(|(body, _)| Rc::clone(body))
     }
 
     /// The current alias definitions, for the parser.

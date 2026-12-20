@@ -282,6 +282,9 @@ pub struct Shell {
     /// How many `if`/`while`/`until` conditions enclose execution: `errexit`
     /// does not apply in one. A count, as conditions can nest.
     pub condition_depth: u32,
+    /// A script's `^C` waits for the foreground command (see
+    /// `wait_foreground`).
+    holding_interrupt: bool,
 }
 
 /// The keys in `Shell::traps` of bash's conditions that are not signals:
@@ -478,6 +481,7 @@ impl Shell {
             signals_checked: if interactive { u64::MAX } else { 0 },
             ignored_on_entry: 0,
             condition_depth: 0,
+            holding_interrupt: false,
         }
     }
 

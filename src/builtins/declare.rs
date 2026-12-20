@@ -709,35 +709,21 @@ impl Builtin for MapfileBuiltin {
         let fd = self.fd.unwrap_or(0);
         let mut skip = self.skip.unwrap_or(0);
         let limit = self.count.filter(|&n| n > 0);
-        let mut items = Vec::new();
-        while limit.is_none_or(|n| items.len() < n) {
-            let (mut line, found) = super::read::read_until_delim(fd, delim, true)
-                .map_err(|e| anyhow!("mapfile: {}", crate::errfmt::strerror(e)))?;
-            if !found && line.is_empty() {
-                break;
+        let origin = self.origin;
+        let mut next = origin.unwrap_or(0);
+        let items = super::read::read_lines(fd, delim, limit, |mut line, delimited| {
+            if skip > 0 {
+                skip -= 1;
+                return None;
             }
-            if found && !self.trim {
+            if delimited && !self.trim {
                 line.push_str(&crate::bytes::decode(&[delim]));
                 line = crate::bytes::normalize(line);
             }
-            if skip > 0 {
-                skip -= 1;
-            } else {
-                items.push(line);
-            }
-            if !found {
-                break;
-            }
-        }
-        let origin = self.origin;
-        let items = items
-            .into_iter()
-            .enumerate()
-            .map(|(i, v)| match origin {
-                Some(o) => (Some((o + i).to_string()), false, v),
-                None => (None, false, v),
-            })
-            .collect();
+            next += 1;
+            Some((origin.map(|_| (next - 1).to_string()), false, line))
+        })
+        .map_err(|e| anyhow!("mapfile: {}", crate::errfmt::strerror(e)))?;
         let assign = ExpandedAssign {
             name,
             index: None,

@@ -22,18 +22,23 @@ pub enum Word {
     /// An assignment, before a command or as an argument of `declare` and
     /// the other declaration commands.
     Assign(Box<Assign>),
-    /// A word with a brace expression: its lexed text, which brace
-    /// expansion makes several words of when it first runs, and the word as
-    /// written for when `set +B` has turned brace expansion off. Only in
-    /// lists of words, never inside another word.
-    Braced {
-        raw: String,
-        plain: Box<Self>,
-        words: BraceWords,
-    },
+    /// A word with a brace expression. Only in lists of words, never
+    /// inside another word.
+    Braced(Box<Braced>),
 }
 
-/// The words a [`Word::Braced`] expands to, made once, when it first runs:
+/// A word with a brace expression. Boxed in [`Word`], being rare and twice
+/// as large as any other kind of word.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Braced {
+    /// The lexed text, which brace expansion makes several words of.
+    pub raw: String,
+    /// The word as written, for when `set +B` has turned brace expansion off.
+    pub plain: Word,
+    pub words: BraceWords,
+}
+
+/// The words a [`Braced`] word expands to, made once, when it first runs:
 /// as in bash, words that never run cost nothing to brace-expand. Words
 /// differing only here are the same word.
 #[derive(Debug, Clone, Default)]

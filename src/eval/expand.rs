@@ -40,7 +40,7 @@ impl Shell {
     ///
     /// Returns an error if expanding any word fails.
     pub fn expand_words(&mut self, words: &[Word]) -> Result<Vec<String>> {
-        let ifs = self.env.get("IFS").unwrap_or_else(|| " \t\n".to_owned());
+        let ifs = self.env.ifs();
         self.expand_fields(words, &ifs)
     }
 
@@ -233,9 +233,11 @@ impl Shell {
                 let path = self.expand_proc_sub(cmd, *output)?;
                 fields.push_quoted(&path);
             }
-            Word::Braced { raw, words, .. } if self.braceexpand => {
+            Word::Braced(braced) if self.braceexpand => {
                 let aliases = self.env.aliases();
-                let words = words.get_or_make(|| brace_words(raw, Some(&aliases)))?;
+                let words = braced
+                    .words
+                    .get_or_make(|| brace_words(&braced.raw, Some(&aliases)))?;
                 for (i, word) in words.iter().enumerate() {
                     if i > 0 {
                         fields.finish(false);
@@ -243,7 +245,7 @@ impl Shell {
                     self.expand_into_fields(word, in_quotes, fields)?;
                 }
             }
-            Word::Braced { plain, .. } => self.expand_into_fields(plain, in_quotes, fields)?,
+            Word::Braced(braced) => self.expand_into_fields(&braced.plain, in_quotes, fields)?,
             Word::CmdSub(_) | Word::Arith(_) => {
                 let value = self.expand_word_to_string_inner(word, in_quotes)?;
                 if in_quotes {
@@ -316,7 +318,7 @@ impl Shell {
             Word::CmdSub(cmd) => self.expand_cmd_sub(cmd),
             Word::ProcSub { cmd, output } => self.expand_proc_sub(cmd, *output),
             // Only in lists of words, which are not expanded to one string.
-            Word::Braced { plain, .. } => self.expand_word_to_string_inner(plain, in_quotes),
+            Word::Braced(braced) => self.expand_word_to_string_inner(&braced.plain, in_quotes),
             Word::Compound(parts) => {
                 let mut result = String::new();
                 for part in parts {

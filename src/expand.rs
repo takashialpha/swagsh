@@ -120,15 +120,22 @@ pub fn glob_expand(pattern: &str, opts: GlobOptions) -> Vec<String> {
                     && glob_match_case(component, &name, opts.nocase)
                 {
                     let path = join_path(base, &name);
-                    if !need_dir || path_exists(&path, true) {
+                    // The entry's type comes with it; a link is followed.
+                    let is_dir = || match entry.file_type() {
+                        Ok(kind) if !kind.is_symlink() => kind.is_dir(),
+                        _ => path_exists(&path, true),
+                    };
+                    if !need_dir || is_dir() {
                         next.push(path);
                     }
                 }
             }
         }
         // A path reached two ways (`*/**/x`) would multiply what follows.
-        let mut seen = std::collections::HashSet::new();
-        next.retain(|path| seen.insert(path.clone()));
+        if opts.globstar && components.contains(&"**") {
+            let mut seen = std::collections::HashSet::new();
+            next.retain(|path| seen.insert(path.clone()));
+        }
         paths = next;
         if paths.is_empty() {
             break;
@@ -251,6 +258,13 @@ pub fn glob_match_case(pattern: &str, text: &str, nocase: bool) -> bool {
         && let Some(matched) = crate::pattern::ext_match(pattern, text, nocase)
     {
         return matched;
+    }
+    // `*.txt`, the usual glob, needs no matcher.
+    if let Some(suffix) = pattern.strip_prefix('*')
+        && !nocase
+        && !suffix.contains(['*', '?', '[', '\\'])
+    {
+        return text.ends_with(suffix);
     }
     if nocase {
         match_chars::<true>(pattern, text)

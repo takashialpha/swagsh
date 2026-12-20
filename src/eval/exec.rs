@@ -86,13 +86,11 @@ impl Shell {
             None
         };
 
-        let mut last_status = ExitStatus::SUCCESS;
-        let mut statuses = Vec::with_capacity(pids.len());
-        for child in &pids {
-            last_status = self.wait_for_pid(*child)?;
-            statuses.push(last_status.0);
-        }
-        last_status = self.pipeline_status(&statuses, last_status);
+        let statuses: Vec<i32> = self.wait_foreground(&pids)?.iter().map(|s| s.0).collect();
+        let last_status = statuses
+            .last()
+            .map_or(ExitStatus::SUCCESS, |&s| ExitStatus(s));
+        let mut last_status = self.pipeline_status(&statuses, last_status);
         self.pipestatus = statuses;
 
         if self.monitor {
@@ -310,10 +308,7 @@ impl Shell {
         }
         let result = self.run_command(&pipeline.commands[n - 1]);
         crate::sys::restore_fds(saved)?;
-        let mut statuses = Vec::with_capacity(n);
-        for child in &pids {
-            statuses.push(self.wait_for_pid(*child)?.0);
-        }
+        let mut statuses: Vec<i32> = self.wait_foreground(&pids)?.iter().map(|s| s.0).collect();
         let mut status = result?;
         statuses.push(status.0);
         status = self.pipeline_status(&statuses, status);
@@ -501,7 +496,7 @@ impl Shell {
                 } else {
                     None
                 };
-                let status = self.wait_for_pid(child)?;
+                let status = self.wait_foreground(&[child])?[0];
                 if self.monitor {
                     let _ = tcsetpgrp(std::io::stdin(), self.pgid);
                     self.restore_terminal();
@@ -640,16 +635,62 @@ impl Shell {
         }
     }
 
+    /// Waits for the processes of a command run in the foreground.
+    ///
+    /// A script that gets `^C` meanwhile dies of it only once they are done,
+    /// and not if one of them caught it, as in bash: a program that handles
+    /// `^C` (an editor, a REPL) and goes on leaves the script running.
+    pub(super) fn wait_foreground(&mut self, pids: &[Pid]) -> Result<Vec<ExitStatus>> {
+        let holds = !self.interactive
+            && !self.traps.contains_key(&SIGINT)
+            && !self.was_ignored_on_entry(SIGINT);
+        // Already caught to run the `EXIT` trap first.
+        let catches = holds && self.traps.get(&0).is_none_or(String::is_empty);
+        if catches {
+            // SAFETY: the shell is single-threaded; the handler only stores
+            // to an atomic.
+            let _ = unsafe { sigaction(Signal::INT, crate::signal::fatal_action()) };
+        }
+        self.holding_interrupt = holds;
+        let mut caught = false;
+        let waited = pids
+            .iter()
+            .map(|&pid| {
+                let (status, signal) = self.wait_for_child(pid)?;
+                caught |= signal != Some(SIGINT) && crate::signal::fatal_signal() == Some(SIGINT);
+                Ok(status)
+            })
+            .collect();
+        self.holding_interrupt = false;
+        if catches {
+            // SAFETY: as above; the default disposition installs no handler.
+            let _ = unsafe { sigaction(Signal::INT, SigHandler::Default) };
+        }
+        if holds && caught {
+            crate::signal::take_fatal_signal();
+        }
+        self.die_if_signalled();
+        waited
+    }
+
     /// # Errors
     ///
     /// Returns an error if the underlying `waitpid` syscall fails.
     pub fn wait_for_pid(&mut self, pid: Pid) -> Result<ExitStatus> {
+        Ok(self.wait_for_child(pid)?.0)
+    }
+
+    /// [`Shell::wait_for_pid`], with the signal that killed the child.
+    fn wait_for_child(&mut self, pid: Pid) -> Result<(ExitStatus, Option<i32>)> {
         if let Some(i) = self.reaped.iter().position(|w| waited_pid(*w) == Some(pid)) {
-            return Ok(match self.reaped.remove(i) {
-                Waited::Exited(_, status) => status,
-                Waited::Stopped(_) => ExitStatus(128 + SIGTSTP),
-                Waited::Trapped(_) => ExitStatus(130),
-            });
+            return Ok((
+                match self.reaped.remove(i) {
+                    Waited::Exited(_, status) => status,
+                    Waited::Stopped(_) => ExitStatus(128 + SIGTSTP),
+                    Waited::Trapped(_) => ExitStatus(130),
+                },
+                None,
+            ));
         }
         // `set -b`: wait for any child, to announce background jobs the
         // moment they finish rather than after this command.
@@ -673,11 +714,11 @@ impl Shell {
                     if self.interactive && signal == Some(SIGINT) {
                         crate::signal::note_interrupt();
                     }
-                    return Ok(status);
+                    return Ok((status, signal));
                 }
                 // As in bash, 128 plus the signal that stopped it: 148 for `^Z`.
                 Some((Waited::Stopped(_), signal)) => {
-                    return Ok(ExitStatus(128 + signal.unwrap_or(SIGTSTP)));
+                    return Ok((ExitStatus(128 + signal.unwrap_or(SIGTSTP)), None));
                 }
                 Some((Waited::Trapped(_), _)) | None => {}
             }
@@ -836,7 +877,9 @@ impl Shell {
             }
             Ok(None) => Ok(None),
             Err(e) if e == Errno::INTR => {
-                self.die_if_signalled();
+                if !(self.holding_interrupt && crate::signal::fatal_signal() == Some(SIGINT)) {
+                    self.die_if_signalled();
+                }
                 Ok(None)
             }
             Err(e) => Err(e.into()),
@@ -1021,7 +1064,7 @@ fn describe_word(word: &Word) -> String {
         Word::Compound(parts) => parts.iter().map(describe_word).collect(),
         Word::Quoted(inner) => describe_word(inner),
         Word::Assign(assign) => format!("{}=...", assign.name),
-        Word::Braced { plain, .. } => describe_word(plain),
+        Word::Braced(braced) => describe_word(&braced.plain),
     }
 }
 

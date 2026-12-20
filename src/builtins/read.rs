@@ -54,6 +54,69 @@ pub(super) fn read_until_delim(fd: RawFd, delim: u8, raw: bool) -> std::io::Resu
     Ok((reader.text(), end == End::Done))
 }
 
+/// `mapfile`'s reading: [`read_until_delim`], raw, for each line up to the
+/// end of input, passing `keep` the line and whether the delimiter ends
+/// what is kept of it, until `keep` has kept `limit` of them. A file is
+/// split a block at a time rather than read a line at a time.
+pub(super) fn read_lines<T>(
+    fd: RawFd,
+    delim: u8,
+    limit: Option<usize>,
+    mut keep: impl FnMut(String, bool) -> Option<T>,
+) -> std::io::Result<Vec<T>> {
+    let mut lines = Vec::new();
+    let full = |lines: &Vec<_>| limit.is_some_and(|n| lines.len() >= n);
+    let mut line = Vec::new();
+    let read = read_buffered(fd, |block| {
+        let mut start = 0;
+        while let Some(len) = block[start..].iter().position(|&b| b == delim) {
+            line.extend_from_slice(&block[start..start + len]);
+            let (text, delimited) = finished(&mut line, true);
+            lines.extend(keep(text, delimited));
+            start += len + 1;
+            if full(&lines) {
+                return Some(start);
+            }
+        }
+        line.extend_from_slice(&block[start..]);
+        None
+    });
+    if let Some(read) = read {
+        read?;
+        if !line.is_empty() {
+            let (text, delimited) = finished(&mut line, false);
+            lines.extend(keep(text, delimited));
+        }
+        return Ok(lines);
+    }
+    while !full(&lines) {
+        let mut reader = LineReader::new(Some(delim), true, None);
+        reader.nul = Nul::Ends;
+        let found = reader.read(fd, None)? == End::Done;
+        if !found && reader.out.is_empty() {
+            break;
+        }
+        lines.extend(keep(reader.text(), found && reader.nul != Nul::Ended));
+        if !found {
+            break;
+        }
+    }
+    Ok(lines)
+}
+
+/// The text of `line`, emptying it, and whether `found`, its delimiter,
+/// ends what is kept of it: what follows a NUL is dropped, delimiter and
+/// all, as in bash.
+fn finished(line: &mut Vec<u8>, found: bool) -> (String, bool) {
+    let nul = line.iter().position(|&b| b == 0);
+    if let Some(nul) = nul {
+        line.truncate(nul);
+    }
+    let text = crate::bytes::decode(line).into_owned();
+    line.clear();
+    (text, found && nul.is_none())
+}
+
 /// Why reading stopped.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum End {
@@ -412,7 +475,7 @@ impl Builtin for ReadBuiltin {
             End::TimedOut => ExitStatus(128 + rustix::process::Signal::ALARM.as_raw()),
         };
 
-        let ifs = shell.env.get("IFS").unwrap_or_else(|| " \t\n".to_owned());
+        let ifs = shell.env.ifs();
         if let Some(array) = self.array {
             let items = split_fields(&line, &ifs, None, self.raw)
                 .into_iter()

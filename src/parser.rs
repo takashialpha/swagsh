@@ -1,9 +1,10 @@
+use std::borrow::Cow;
 use std::fmt;
 use std::rc::Rc;
 
 use crate::ast::{
-    AndOrItem, AndOrList, AndOrOp, ArrayItem, Assign, AssignValue, BraceWords, Command, Pipeline,
-    Program, Redirect, RedirectKind, SimpleCmd, TimeFormat, Word,
+    AndOrItem, AndOrList, AndOrOp, ArrayItem, Assign, AssignValue, BraceWords, Braced, Command,
+    Pipeline, Program, Redirect, RedirectKind, SimpleCmd, TimeFormat, Word,
 };
 use crate::expand::{find_unnested, is_name};
 use crate::lexer::{
@@ -503,6 +504,7 @@ impl<'src> Parser<'src> {
             }
         }
 
+        list.shrink_to_fit();
         Ok(list)
     }
 
@@ -748,6 +750,7 @@ impl<'src> Parser<'src> {
             return Err(self.err("expected a command"));
         }
 
+        words.shrink_to_fit();
         Ok(SimpleCmd {
             words,
             redirects,
@@ -762,11 +765,11 @@ impl<'src> Parser<'src> {
             words.push(self.parse_word_str(raw)?);
             return Ok(());
         }
-        words.push(Word::Braced {
-            plain: Box::new(self.parse_word_str(raw.clone())?),
+        words.push(Word::Braced(Box::new(Braced {
+            plain: self.parse_word_str(raw.clone())?,
             raw,
             words: BraceWords::default(),
-        });
+        })));
         Ok(())
     }
 
@@ -949,13 +952,13 @@ fn parse_dollar(
 ) -> ParseResult<Option<Word>> {
     match chars.peek().map(|(_, c)| *c) {
         Some('(') => {
-            let fragment = expansion_source(&collect_balanced(raw, chars, in_dquotes)?);
-            if let Some(rest) = fragment.strip_prefix("$((")
+            let fragment = expansion_source(collect_balanced(raw, chars, in_dquotes)?);
+            if let Some(rest) = fragment.strip_prefix("((")
                 && crate::lexer::is_arith(rest.as_bytes())
             {
                 return Ok(Some(Word::Arith(rest[..rest.len() - 2].to_owned())));
             }
-            let inner = &fragment[2..fragment.len() - 1];
+            let inner = &fragment[1..fragment.len() - 1];
             let prog = nest.parser(inner).parse().map_err(|e| ParseError {
                 msg: format!("in command substitution: {}", e.msg),
                 ..e
@@ -963,8 +966,8 @@ fn parse_dollar(
             Ok(Some(Word::CmdSub(Box::new(prog.into_command()))))
         }
         Some('{') => {
-            let fragment = expansion_source(&collect_balanced(raw, chars, in_dquotes)?);
-            Ok(Some(Word::Var(fragment[2..fragment.len() - 1].to_owned())))
+            let fragment = expansion_source(collect_balanced(raw, chars, in_dquotes)?);
+            Ok(Some(Word::Var(fragment[1..fragment.len() - 1].to_owned())))
         }
         _ => {
             let mut var = String::new();
@@ -1161,11 +1164,9 @@ fn read_double_quoted(
                 chars.next();
                 inner.push_str("$$");
             }
-            '$' if chars.peek().map(|&(_, c)| c) == Some('(') => {
-                inner.push_str(&collect_balanced(raw, chars, true)?);
-            }
-            '$' if chars.peek().map(|&(_, c)| c) == Some('{') => {
-                inner.push_str(&collect_balanced(raw, chars, true)?);
+            '$' if matches!(chars.peek(), Some((_, '(' | '{'))) => {
+                inner.push('$');
+                inner.push_str(collect_balanced(raw, chars, true)?);
             }
             // So is a backtick body, which ends only at its backtick.
             '`' => {
@@ -1222,13 +1223,13 @@ fn read_backtick(
 }
 
 /// Reads a `$(...)`, `$((...))` or `${...}` of word `raw`, from the `(` or
-/// `{` that `chars` is at, and returns it whole, with its `$`. `in_dquotes`
-/// says whether it is inside double quotes.
-fn collect_balanced(
-    raw: &str,
+/// `{` that `chars` is at, and returns it whole, without its `$`.
+/// `in_dquotes` says whether it is inside double quotes.
+fn collect_balanced<'a>(
+    raw: &'a str,
     chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
     in_dquotes: bool,
-) -> ParseResult<String> {
+) -> ParseResult<&'a str> {
     let unterminated = || ParseError {
         line: 0,
         col: 0,
@@ -1247,13 +1248,16 @@ fn collect_balanced(
     .ok_or_else(unterminated)?;
     let close = start + len;
     while chars.next_if(|&(i, _)| i <= close).is_some() {}
-    Ok(format!("${}", &raw[open..=close]))
+    Ok(&raw[open..=close])
 }
 
 /// The source text of an expansion `fragment` from a word: the lexer
 /// escaped the marker bytes in it (see `lexer::push_source`), and the
 /// source holds them bare.
-fn expansion_source(fragment: &str) -> String {
+fn expansion_source(fragment: &str) -> Cow<'_, str> {
+    if !fragment.contains('\\') {
+        return Cow::Borrowed(fragment);
+    }
     let mut out = String::with_capacity(fragment.len());
     let mut chars = fragment.chars().peekable();
     while let Some(c) = chars.next() {
@@ -1265,7 +1269,7 @@ fn expansion_source(fragment: &str) -> String {
             out.push(c);
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Parses `raw`, a word as the lexer gives it.
@@ -1285,6 +1289,7 @@ fn parse_lexed_word(raw: String, nest: Nest<'_>) -> ParseResult<Word> {
     {
         return Ok(part);
     }
+    parts.shrink_to_fit();
     Ok(Word::Compound(parts))
 }
 

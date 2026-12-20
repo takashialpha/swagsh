@@ -254,7 +254,7 @@ impl Printer {
         for w in &sc.words {
             let mut text = word(w);
             // A brace word as written is never read as an assignment.
-            if !matches!(w, Word::Assign(_) | Word::Braced { .. }) {
+            if !matches!(w, Word::Assign(_) | Word::Braced(_)) {
                 // A plain word shaped like an assignment, where one is read,
                 // would be read as one. Quoting its name keeps it plain.
                 if assigning && assignment_shaped(&text) {
@@ -347,8 +347,8 @@ fn heredoc_delimiter(body: &str) -> String {
 
 /// A word as source text.
 pub(crate) fn word(w: &Word) -> String {
-    if let Word::Braced { raw, plain, .. } = w {
-        return braced(raw, plain);
+    if let Word::Braced(b) = w {
+        return braced(&b.raw, &b.plain);
     }
     let text = WordPrinter::print(w, Extra::Nothing);
     // `name[` with no `]` to close it reads on past the end of the word,
@@ -378,7 +378,7 @@ fn braced(raw: &str, plain: &Word) -> String {
             .map(|words| words.iter().map(word).collect::<Vec<_>>())
     };
     let want = printed(raw);
-    let expands_alike = |src: &str| matches!(parse_word(src), Some(Word::Braced { raw: again, .. }) if printed(&again) == want);
+    let expands_alike = |src: &str| matches!(parse_word(src), Some(Word::Braced(again)) if printed(&again.raw) == want);
     if expands_alike(&text) {
         return text;
     }
@@ -559,12 +559,16 @@ impl WordPrinter {
             {
                 return;
             }
+            let quoted = single_quoted(w, false);
+            if self.after_dollar && quoted.as_deref() == Some("") {
+                return;
+            }
             if std::mem::take(&mut self.after_dollar) {
                 if let Word::CmdSub(cmd) = w {
                     self.bare(&backticks(cmd));
                     return;
                 }
-                if let Some(text) = single_quoted(w, false)
+                if let Some(text) = quoted
                     && let Some(c) = text.chars().next()
                 {
                     self.bare(&format!("\\{c}"));

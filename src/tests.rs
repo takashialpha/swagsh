@@ -268,6 +268,16 @@ mod unparse {
         assert_eq!(super::var(src, "a"), r"a$x b$x a\y $\y");
     }
 
+    #[test]
+    fn empty_quotes_after_a_brace_word_dollar() {
+        assert_eq!(
+            round_trip(r#"echo }"""a"{,} $""'b'{,}"#).as_deref(),
+            Some("f () \n{ \n    echo }\\a{,} $\\b{,}\n}")
+        );
+        let src = r#"f() { echo }"""a"{,} $""'b'{,}; }; eval "$(declare -f f)"; a=$(f)"#;
+        assert_eq!(super::var(src, "a"), "}a }a $b $b");
+    }
+
     // A word starting with `#` (brace expansion can make one) is quoted,
     // or it reads back as a comment.
     #[test]
@@ -542,6 +552,24 @@ mod arrays {
         assert_eq!(sh.env.get("p").as_deref(), Some("x"));
         assert_eq!(sh.env.get("q").as_deref(), Some("y"));
     }
+
+    /// A file is read a block at a time; what `-n` leaves stays for the
+    /// next reader, and a NUL drops the rest of its line, newline and all.
+    #[test]
+    fn mapfile_leaves_the_rest_of_a_file() {
+        let dir = TempDir::new("mapfile");
+        let path = dir.path().join("in");
+        let numbers = (1..=3000)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(std::fs::write(&path, format!("a\nd\0x\n{numbers}\n")).is_ok());
+        let src = format!(
+            "{{ mapfile -n 2 f; mapfile -t -s 1 g; }} < '{}'; x=\"${{f[0]}}|${{f[1]}}|${{#g[@]}}|${{g[0]}}|${{g[2998]}}\"",
+            path.display()
+        );
+        assert_eq!(var(&src, "x"), "a\n|d|2999|2|3000");
+    }
 }
 
 mod read_builtin {
@@ -733,6 +761,12 @@ mod patterns {
         let src =
             "shopt -s extglob; x=$(printf 'a%.0s' {1..40}); [[ ${x}b == +(+(a)|+(a|aa))c ]]; s=$?";
         assert_eq!(var(src, "s"), "1");
+        // Twenty-four groups deep: a fuzz input like it once took a minute.
+        let pattern = format!("{}a{}x", "*(*(**(".repeat(8), ")))".repeat(8));
+        let text = "*(**(".repeat(30);
+        let start = std::time::Instant::now();
+        assert!(!crate::expand::glob_match(&pattern, &text));
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
     }
 
     /// `#`, `##`, `%` and `%%` once tried a whole match per candidate
@@ -943,6 +977,24 @@ mod traps {
             "trap 'echo x' -1 2>/dev/null; a=$?; trap 'echo y' 99 2>/dev/null; b=$?; t=$(trap -p)",
         );
         for (name, want) in [("a", "1"), ("b", "1"), ("t", "")] {
+            assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
+        }
+    }
+
+    /// `^C` reaches the script and the command it waits for alike; the
+    /// command sends it to both here, as the terminal would.
+    #[test]
+    fn interrupt_waits_for_the_foreground_command() {
+        // Started with `^C` ignored, as `cmd &` starts in a script, the
+        // commands cannot catch it either.
+        if run("").was_ignored_on_entry(rustix::process::Signal::INT.as_raw()) {
+            return;
+        }
+        let sh = run("both='sleep 0.2; kill -INT $PPID; kill -INT $$'
+            a=$(sh -c \"trap 'exit 3' INT; $both\"; echo on $?)
+            b=$( (sh -c \"$both\"; echo on); echo $?)
+            c=$( (trap 'echo bye' EXIT; sh -c \"$both\"; echo on) )");
+        for (name, want) in [("a", "on 3"), ("b", "130"), ("c", "bye")] {
             assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
         }
     }

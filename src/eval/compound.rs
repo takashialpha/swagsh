@@ -362,7 +362,7 @@ impl Shell {
                 }
                 Fork::ParentOf(child) => {
                     self.forked(child);
-                    return self.wait_for_pid(child);
+                    return Ok(self.wait_foreground(&[child])?[0]);
                 }
             }
         }

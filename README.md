@@ -118,9 +118,9 @@ read-loop` just those.
 | Command substitution (`$(...)`) | **~1.4x faster** | ~1.2x slower |
 | Startup (`exit 0`) | **~1.3x faster** | ~1.4x slower |
 | Pipelines, running external commands | about even | about even |
-| `mapfile` of 50,000 lines | about even | (dash lacks `mapfile`) |
-| Parsing a 40,000-function script | ~1.1x slower | **~1.5x faster** |
-| Pathname expansion (`*/*.txt`, 2,000 files) | ~1.2x slower | ~1.4x slower |
+| `mapfile` of 50,000 lines | ~1.2x slower | (dash lacks `mapfile`) |
+| Parsing a 40,000-function script | ~1.1x slower | **~1.6x faster** |
+| Pathname expansion (`*/*.txt`, 2,000 files) | ~1.1x slower | ~1.4x slower |
 
 Where dash stays ahead, the cost is mostly `fork` (a larger process to
 copy) and, for globs, sorting in the locale's collation. `just
@@ -213,13 +213,6 @@ what a POSIX script does. These few can:
 - `declare -f` and `type` print functions in swagsh's own style (`${name}`
   for `$name`, single quotes where nothing expands). It reads back as the
   same function.
-
-### Known limitations
-
-- On `^C`, a script ends at once. bash first waits for the command
-  running in the foreground, and ends only if that command died of the
-  `^C` too: a program that catches it (an editor, a REPL) does not take
-  the script down with it in bash, but does in swagsh.
 
 ---
 
