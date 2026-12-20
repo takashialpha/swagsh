@@ -347,53 +347,30 @@ fn heredoc_delimiter(body: &str) -> String {
 
 /// A word as source text.
 pub(crate) fn word(w: &Word) -> String {
+    // A brace word is printed as the lexer read it, so that it reads back
+    // the same, its expansion and all.
     if let Word::Braced(b) = w {
-        return braced(&b.raw, &b.plain);
+        let text = crate::lexer::unlex_word(&b.raw);
+        return match left_open(&text) {
+            Some(name) => format!("{name}\\{}", &text[name.len()..]),
+            None => text,
+        };
     }
     let text = WordPrinter::print(w, Extra::Nothing);
-    // `name[` with no `]` to close it reads on past the end of the word,
-    // as the subscript of an assignment if a `]=` comes later on the line.
-    // Quoting the name stops that, and changes nothing else.
-    let left_open = text
-        .split_once('[')
-        .is_some_and(|(name, rest)| is_name(name) && subscript_close(rest.as_bytes(), 0).is_none());
-    if left_open {
+    if left_open(&text).is_some() {
         WordPrinter::print(w, Extra::Name)
     } else {
         text
     }
 }
 
-/// A brace word as written, from its lexed text `raw`. `$$` and `${$}`
-/// parse alike, but brace expansion takes a `{` after `$$` as the start of
-/// a `${...}`, so the one printed is the one that expands to the same words.
-fn braced(raw: &str, plain: &Word) -> String {
-    let text = WordPrinter::print(plain, Extra::Braces);
-    if !text.contains("${$}") {
-        return text;
-    }
-    let printed = |raw: &str| {
-        crate::parser::brace_words(raw, None)
-            .ok()
-            .map(|words| words.iter().map(word).collect::<Vec<_>>())
-    };
-    let want = printed(raw);
-    let expands_alike = |src: &str| matches!(parse_word(src), Some(Word::Braced(again)) if printed(&again.raw) == want);
-    if expands_alike(&text) {
-        return text;
-    }
-    let mut short = WordPrinter {
-        extra: Extra::Braces,
-        short_pid: true,
-        ..WordPrinter::default()
-    };
-    short.word(plain);
-    short.flush();
-    if expands_alike(&short.out) {
-        short.out
-    } else {
-        text
-    }
+/// The name of `text` that starts `name[` with no `]` to close it, which
+/// reads on past the end of the word, as the subscript of an assignment if
+/// a `]=` comes later on the line. Quoting the name or the `[` stops that,
+/// and changes nothing else.
+fn left_open(text: &str) -> Option<&str> {
+    let (name, rest) = text.split_once('[')?;
+    (is_name(name) && subscript_close(rest.as_bytes(), 0).is_none()).then_some(name)
 }
 
 /// Whether `text` may be read as an assignment word: a name, then `=`,
@@ -460,22 +437,6 @@ fn item_index(src: &str) -> Option<Word> {
     item.index.clone()
 }
 
-/// The word `src` parses to as the argument of `:`.
-fn parse_word(src: &str) -> Option<Word> {
-    let Program { body } = crate::parser::parse(&format!(": {src}")).ok()?;
-    let [list] = body.as_slice() else { return None };
-    let [item] = list.items.as_slice() else {
-        return None;
-    };
-    let [Command::Simple(sc)] = item.command.commands.as_slice() else {
-        return None;
-    };
-    let [_, word] = sc.words.as_slice() else {
-        return None;
-    };
-    Some(word.clone())
-}
-
 /// The assignment `src` parses to, when it is one assignment word alone.
 fn parse_assign(src: &str) -> Option<Assign> {
     let Program { body } = crate::parser::parse(src).ok()?;
@@ -504,9 +465,6 @@ enum Extra {
     /// Every literal `[`, `]` and `}`, beside the `{` always quoted (see
     /// [`subscript`]).
     Brackets,
-    /// Not even `{`: the word as written of a brace expansion, whose
-    /// escaped braces are quoted parts (see [`Word::Braced`]).
-    Braces,
     /// Nothing that the lexer reads back the same bare: the pattern or
     /// regex of `[[ ]]`, where quoting would make `(`, `|`, `*` or `{2}`
     /// match themselves.
@@ -522,13 +480,6 @@ struct WordPrinter {
     quoted: Option<String>,
     /// What is still to be quoted beyond what the text needs.
     extra: Extra,
-    /// The last part printed was a brace word's text ending in `$` or `}`.
-    after_dollar: bool,
-    /// The last part printed was all one `\c`, which an empty `''` after
-    /// it would be read back as part of.
-    after_escape: bool,
-    /// `$$` is printed so, not as `${$}` (see [`braced`]).
-    short_pid: bool,
 }
 
 impl WordPrinter {
@@ -543,45 +494,6 @@ impl WordPrinter {
     }
 
     fn word(&mut self, w: &Word) {
-        // The text of a brace word was bare as written, and stays bare: a
-        // `$` in it may begin an expansion once the braces are gone. A
-        // quoted part after a `$`, or after a `}` that may end in one, was
-        // `\c`, which `'c'` would turn into `$'c'`; a substitution there was
-        // in backticks, which `$(...)` would turn into `$$` and `(...)`.
-        if matches!(self.extra, Extra::Braces) && !matches!(w, Word::Compound(_)) {
-            if let Word::Literal(s) = w {
-                self.bare(s);
-                self.after_dollar = s.ends_with(['$', '}']);
-                return;
-            }
-            if std::mem::take(&mut self.after_escape)
-                && single_quoted(w, false).is_some_and(|t| t.is_empty())
-            {
-                return;
-            }
-            let quoted = single_quoted(w, false);
-            if self.after_dollar && quoted.as_deref() == Some("") {
-                return;
-            }
-            if std::mem::take(&mut self.after_dollar) {
-                if let Word::CmdSub(cmd) = w {
-                    self.bare(&backticks(cmd));
-                    return;
-                }
-                if let Some(text) = quoted
-                    && let Some(c) = text.chars().next()
-                {
-                    self.bare(&format!("\\{c}"));
-                    let rest = &text[c.len_utf8()..];
-                    if rest.is_empty() {
-                        self.after_escape = true;
-                    } else {
-                        self.quoted.get_or_insert_default().push_str(rest);
-                    }
-                    return;
-                }
-            }
-        }
         if matches!(self.extra, Extra::Pattern)
             && let Word::Literal(s) = w
             && bare_in_pattern(s)
@@ -612,7 +524,6 @@ impl WordPrinter {
                     self.word(part);
                 }
             }
-            Word::Var(name) if self.short_pid && name == "$" => self.bare("$$"),
             other => self.bare(&expansion(other)),
         }
     }
@@ -625,7 +536,7 @@ impl WordPrinter {
     /// Prints literal text bare, apart from what [`Extra`] quotes of it.
     fn literal(&mut self, piece: &str) {
         match self.extra {
-            Extra::Nothing | Extra::Pattern | Extra::Braces => self.bare(piece),
+            Extra::Nothing | Extra::Pattern => self.bare(piece),
             Extra::Name => {
                 let Some(end) = piece.find(|c: char| !c.is_ascii_alphanumeric() && c != '_') else {
                     return self.quoted.get_or_insert_default().push_str(piece);
@@ -716,6 +627,11 @@ fn expansion(w: &Word) -> String {
                         .collect();
                     out.push('(');
                     out.push_str(&items.join(" "));
+                    // A last item ending in `)` would read on through this
+                    // one: `$((...) )` closed by `))` is arithmetic.
+                    if items.last().is_some_and(|item| item.ends_with(')')) {
+                        out.push(' ');
+                    }
                     out.push(')');
                 }
             }
@@ -725,15 +641,9 @@ fn expansion(w: &Word) -> String {
     }
 }
 
-/// A command substitution in backticks, whose body reads back with one
-/// backslash taken off before `\`, `` ` `` and `$`.
-fn backticks(cmd: &Command) -> String {
-    let body = substitution(cmd).replace('\\', "\\\\").replace('`', "\\`");
-    format!("`{body}`")
-}
-
 /// The inside of a `$(...)`, `<(...)` or `>(...)`: a subshell is set off
-/// by a space, so that `$( (...))` does not read as arithmetic.
+/// by a space, so that `$( (...))` does not read as arithmetic, and so is
+/// a `)` it ends with.
 fn substitution(cmd: &Command) -> String {
     // `$()` holds an empty subshell, which would print with a line break
     // that ends the line under a pending here-document or a `#`.
@@ -751,6 +661,11 @@ fn substitution(cmd: &Command) -> String {
     }
     if body.starts_with('(') {
         body.insert(0, ' ');
+    }
+    // Nor does a closing `)` read as the end of `))`, of a `$((...) )` the
+    // body ends with.
+    if body.ends_with(')') {
+        body.push(' ');
     }
     body
 }

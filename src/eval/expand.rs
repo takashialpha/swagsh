@@ -507,7 +507,7 @@ impl Shell {
                     let len = if brace == '{' {
                         crate::lexer::param_len(rest, true)
                     } else {
-                        crate::lexer::cmd_sub_len(rest)
+                        crate::lexer::dollar_paren_len(rest)
                     };
                     let end = start + len.unwrap_or(rest.len());
                     while chars.next_if(|&(i, _)| i <= end).is_some() {}

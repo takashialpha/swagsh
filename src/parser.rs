@@ -952,7 +952,7 @@ fn parse_dollar(
 ) -> ParseResult<Option<Word>> {
     match chars.peek().map(|(_, c)| *c) {
         Some('(') => {
-            let fragment = expansion_source(collect_balanced(raw, chars, in_dquotes)?);
+            let (_, fragment) = collect_balanced(raw, chars, in_dquotes)?;
             if let Some(rest) = fragment.strip_prefix("((")
                 && crate::lexer::is_arith(rest.as_bytes())
             {
@@ -966,7 +966,7 @@ fn parse_dollar(
             Ok(Some(Word::CmdSub(Box::new(prog.into_command()))))
         }
         Some('{') => {
-            let fragment = expansion_source(collect_balanced(raw, chars, in_dquotes)?);
+            let (_, fragment) = collect_balanced(raw, chars, in_dquotes)?;
             Ok(Some(Word::Var(fragment[1..fragment.len() - 1].to_owned())))
         }
         _ => {
@@ -1166,7 +1166,7 @@ fn read_double_quoted(
             }
             '$' if matches!(chars.peek(), Some((_, '(' | '{'))) => {
                 inner.push('$');
-                inner.push_str(collect_balanced(raw, chars, true)?);
+                inner.push_str(collect_balanced(raw, chars, true)?.0);
             }
             // So is a backtick body, which ends only at its backtick.
             '`' => {
@@ -1223,13 +1223,14 @@ fn read_backtick(
 }
 
 /// Reads a `$(...)`, `$((...))` or `${...}` of word `raw`, from the `(` or
-/// `{` that `chars` is at, and returns it whole, without its `$`.
-/// `in_dquotes` says whether it is inside double quotes.
+/// `{` that `chars` is at, and returns it whole, without its `$`: as lexed,
+/// and as its source (see [`crate::lexer::substitution`]). `in_dquotes`
+/// says whether it is inside double quotes.
 fn collect_balanced<'a>(
     raw: &'a str,
     chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
     in_dquotes: bool,
-) -> ParseResult<&'a str> {
+) -> ParseResult<(&'a str, Cow<'a, str>)> {
     let unterminated = || ParseError {
         line: 0,
         col: 0,
@@ -1238,38 +1239,10 @@ fn collect_balanced<'a>(
         in_heredoc: false,
     };
     let &(open, _) = chars.peek().ok_or_else(unterminated)?;
-    let start = open + 1;
-    let rest = &raw.as_bytes()[start..];
-    let len = if raw.as_bytes()[open] == b'{' {
-        crate::lexer::param_len(rest, in_dquotes)
-    } else {
-        crate::lexer::cmd_sub_len(rest)
-    }
-    .ok_or_else(unterminated)?;
-    let close = start + len;
+    let (close, source) =
+        crate::lexer::substitution(raw, open, in_dquotes).ok_or_else(unterminated)?;
     while chars.next_if(|&(i, _)| i <= close).is_some() {}
-    Ok(&raw[open..=close])
-}
-
-/// The source text of an expansion `fragment` from a word: the lexer
-/// escaped the marker bytes in it (see `lexer::push_source`), and the
-/// source holds them bare.
-fn expansion_source(fragment: &str) -> Cow<'_, str> {
-    if !fragment.contains('\\') {
-        return Cow::Borrowed(fragment);
-    }
-    let mut out = String::with_capacity(fragment.len());
-    let mut chars = fragment.chars().peekable();
-    while let Some(c) = chars.next() {
-        let escapes_marker = c == '\\'
-            && chars
-                .peek()
-                .is_some_and(|&n| u8::try_from(n).is_ok_and(crate::lexer::is_marker));
-        if !escapes_marker {
-            out.push(c);
-        }
-    }
-    Cow::Owned(out)
+    Ok((&raw[open..=close], source))
 }
 
 /// Parses `raw`, a word as the lexer gives it.

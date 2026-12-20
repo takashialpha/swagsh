@@ -154,10 +154,145 @@ mod parsing {
         assert_eq!(var(r#"x="${u:-`echo "d v"`}""#, "x"), "d v");
         assert_eq!(var(r#"x="`echo \`echo nest\``""#, "x"), "nest");
     }
+
+    // As in bash, a line continuation is gone before anything reads past
+    // it: after a `$`, and inside the brackets of an extended pattern.
+    #[test]
+    fn line_continuations_are_gone_first() {
+        assert_eq!(var("x=$\\\n'a\\tb'$\\\n\"y\"", "x"), "a\tby");
+        let sh = run("case ab in @(a\\\nb)) m=yes;; esac");
+        assert_eq!(sh.env.get("m").as_deref(), Some("yes"));
+    }
+
+    // Inside `$(...)` a `$'...'` ends at its unescaped `'`, and `$$` is one
+    // parameter, as the lexer reads them.
+    #[test]
+    fn substitutions_are_measured_as_lexed() {
+        assert_eq!(var(r"x=$(echo $'a\'b')", "x"), "a'b");
+        assert!(crate::parser::parse("echo \"$(echo $$(echo)\"").is_err());
+        let heredoc = "x=$(echo {a,b}$(cat <<E\x01\nE\x01\n))";
+        assert_eq!(var(heredoc, "x"), "a b");
+    }
 }
 
 mod unparse {
-    use crate::ast::{Command, Program};
+    use crate::ast::{BraceWords, Braced, Command, Program, Word};
+    use crate::lexer::{Lexer, Token};
+
+    /// The first word of `src` and the offset it ends at. `{`, `}` and `!`
+    /// are lexed as reserved words, which the parser takes back as text.
+    fn first_word(src: &str) -> Option<(String, usize)> {
+        let mut lexer = Lexer::new(src);
+        let raw = match lexer.next_token().ok()? {
+            Token::Word(raw) => raw,
+            Token::LBrace => "{".to_owned(),
+            Token::RBrace => "}".to_owned(),
+            Token::Bang => "!".to_owned(),
+            _ => return None,
+        };
+        Some((raw, lexer.offset()))
+    }
+
+    /// A brace word lexed as `raw`, printed.
+    fn print_braced(raw: &str) -> String {
+        crate::unparse::word(&Word::Braced(Box::new(Braced {
+            raw: raw.to_owned(),
+            plain: Word::Literal(String::new()),
+            words: BraceWords::default(),
+        })))
+    }
+
+    /// Whether the first word of `src` prints as text that lexes back to
+    /// it, whatever follows: or, when printing quotes a `name[` that would
+    /// read on past the word, to a word that prints the same.
+    fn prints_back(src: &str) -> bool {
+        let Some((raw, _)) = first_word(src) else {
+            return true;
+        };
+        let printed = print_braced(&raw);
+        ["", "\n", " ]=1 }", "\n}\n)", " x'\n"].iter().all(|after| {
+            let again = first_word(&format!("{printed}{after}"));
+            again.is_some_and(|(again, end)| {
+                end == printed.len()
+                    && (again == raw
+                        || printed != crate::lexer::unlex_word(&raw)
+                            && print_braced(&again) == printed)
+            })
+        })
+    }
+
+    /// Every word of up to four characters, one of each kind the lexer tells
+    /// apart, and longer words of the pieces it treats specially, alone or
+    /// in brackets, print back.
+    #[test]
+    fn brace_words_print_as_they_were_lexed() {
+        let chars = [
+            "a", "{", "}", "$", "(", ")", "[", "]", "=", "'", "\"", "\\", "`", "@", "\x01", "\x02",
+            "\x03", "\n", " ", "<", "#", "x", "2", "é",
+        ];
+        let mut src = String::new();
+        let mut each = |len: usize, mut n: usize| {
+            src.clear();
+            for _ in 0..len {
+                src.push_str(chars[n % chars.len()]);
+                n /= chars.len();
+            }
+            assert!(prints_back(&src), "{src:?}");
+        };
+        for len in 1..=4 {
+            for n in 0..chars.len().pow(u32::try_from(len).unwrap_or(0)) {
+                each(len, n);
+            }
+        }
+        let pieces = [
+            "{a,b}",
+            "$$",
+            "${x}",
+            "${a\x01}",
+            "$(echo \x02)",
+            "$((1))",
+            "`b`",
+            "`\\``",
+            "'q'",
+            "''",
+            "'\x01'",
+            "$'c\\'d'",
+            "$'\\x01'",
+            "\"$(\"x\")\"",
+            "\"\\\x01\"",
+            "\\\x01",
+            "\0",
+            "@(a|b)",
+            "x=",
+            "<(x)",
+            "$\"x\"",
+            "$\\\n'a'",
+            "a[",
+            "$(cat <<\x01\n\x01\n)",
+        ];
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % n as u64).unwrap_or(0)
+        };
+        for _ in 0..20_000 {
+            let src: String = (0..=next(6))
+                .map(|_| {
+                    let n = next(pieces.len() + chars.len());
+                    pieces
+                        .get(n)
+                        .copied()
+                        .unwrap_or_else(|| chars[n - pieces.len()])
+                })
+                .collect();
+            // In the brackets of a subscript or an extended pattern, too.
+            for word in [format!("a[{src} ]=1"), format!("@({src}|x)"), src] {
+                assert!(prints_back(&word), "{word:?}");
+            }
+        }
+    }
 
     /// The definition of `f` printed back, if `src` parses to it.
     fn unparse(src: &str) -> Option<String> {
@@ -255,27 +390,52 @@ mod unparse {
         assert!(round_trip("{,$}{,$}\x18${$m$,$}{,}\x18$${,$}{").is_some());
     }
 
-    // A substitution after a brace word's `$` stays in backticks: as
-    // `$(...)` it would read back as `$$`.
+    // A word ending in `)` is set off from a `)` printed after it, with
+    // which its `$((...) )` would read as arithmetic.
     #[test]
-    fn backticks_after_dollar_in_brace_word() {
+    fn closing_parens_keep_apart() {
+        let word = r#"{a,b}$(( echo "(" ) )"#;
+        for (src, printed) in [
+            (format!("x=({word} )"), format!("x=({word} )")),
+            (
+                format!("echo $(echo {word} )"),
+                format!("echo $(echo {word} )"),
+            ),
+            (
+                format!("cat <(echo {word} )"),
+                format!("cat <(echo {word} )"),
+            ),
+            (
+                "echo $( (echo) )".to_owned(),
+                "echo $( (\n    echo\n) )".to_owned(),
+            ),
+        ] {
+            assert_eq!(
+                round_trip(&src),
+                Some(format!("f () \n{{ \n    {printed}\n}}"))
+            );
+        }
         assert_eq!(
-            round_trip("echo {a,b}$`echo x` {a,$}`echo '\\y'`").as_deref(),
-            Some("f () \n{ \n    echo {a,b}$`echo x` {a,$}`echo '\\\\y'`\n}")
+            super::var(&format!("x=({word} ); y=\"${{x[*]}}\""), "y"),
+            "a( b("
         );
-        let src =
-            r#"f() { echo {a,b}$`echo x` {a,$}`echo '\\y'`; }; eval "$(declare -f f)"; a=$(f)"#;
-        assert_eq!(super::var(src, "a"), r"a$x b$x a\y $\y");
     }
 
+    // A brace word prints as the lexer read it, whatever follows a `$` or
+    // `}` in it, so the text the braces leave is what was written. Only
+    // `$"..."` changes, to the `"..."` it is read as.
     #[test]
-    fn empty_quotes_after_a_brace_word_dollar() {
+    fn brace_words_print_their_quotes_and_substitutions_as_written() {
+        let words = r#"{a,b}$`echo x` {a,$}`echo '\y'` }"""a"{,} $\a"a"""""{aa,b}"#;
         assert_eq!(
-            round_trip(r#"echo }"""a"{,} $""'b'{,}"#).as_deref(),
-            Some("f () \n{ \n    echo }\\a{,} $\\b{,}\n}")
+            round_trip(&format!(r#"echo {words} $""'b'{{,}}"#)),
+            Some(format!("f () \n{{ \n    echo {words} \"\"'b'{{,}}\n}}"))
         );
-        let src = r#"f() { echo }"""a"{,} $""'b'{,}; }; eval "$(declare -f f)"; a=$(f)"#;
-        assert_eq!(super::var(src, "a"), "}a }a $b $b");
+        let src = format!(r#"f() {{ echo {words} $""'b'{{,}}; }}; eval "$(declare -f f)"; a=$(f)"#);
+        assert_eq!(
+            super::var(&src, "a"),
+            r"a$x b$x a\y $\y }a }a $aaaa $aab b b"
+        );
     }
 
     // A word starting with `#` (brace expansion can make one) is quoted,

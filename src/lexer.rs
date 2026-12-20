@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 
 use rustc_hash::{FxBuildHasher, FxHashMap};
@@ -378,6 +379,16 @@ impl<'src> Lexer<'src> {
         }
     }
 
+    /// Skips the line continuations at the current position: after a `$`,
+    /// what follows them decides what the `$` starts, as in bash.
+    fn skip_line_continuations(&mut self) -> &mut Self {
+        while self.peek() == Some(b'\\') && self.peek2() == Some(b'\n') {
+            self.advance();
+            self.advance();
+        }
+        self
+    }
+
     fn skip_comment(&mut self) {
         while let Some(b) = self.peek() {
             if b == b'\n' {
@@ -442,7 +453,7 @@ impl<'src> Lexer<'src> {
                 Some(b'`') => self.lex_backtick(buf)?,
                 // `$(...)` and `${...}` can hold quotes of their own (`"$(echo "x")"`),
                 // so they are lexed as at top level, not as string text.
-                Some(b'$') => match self.peek() {
+                Some(b'$') => match self.skip_line_continuations().peek() {
                     Some(b'(') => {
                         self.advance();
                         self.lex_cmd_sub(buf, marked)?;
@@ -473,7 +484,7 @@ impl<'src> Lexer<'src> {
     /// The rest of a `$(...)`, after its `(`. In a word (`marked`), marker
     /// bytes in it are escaped (see [`push_source`]).
     fn lex_cmd_sub(&mut self, buf: &mut String, marked: bool) -> Result<(), LexError> {
-        let Some(len) = cmd_sub_len(&self.src[self.pos..]) else {
+        let Some(len) = dollar_paren_len(&self.src[self.pos..]) else {
             while self.advance().is_some() {}
             return Err(self.err_incomplete("unterminated command substitution"));
         };
@@ -1050,10 +1061,17 @@ impl<'src> Lexer<'src> {
     /// parameter name.
     #[inline]
     fn lex_dollar(&mut self, buf: &mut String) -> Result<(), LexError> {
+        self.skip_line_continuations();
         match self.peek() {
             Some(b'\'') => {
                 self.advance();
                 self.lex_ansi_c_quoted(buf)?;
+            }
+            // A string to translate, which with no message catalog is the
+            // string itself, as in bash.
+            Some(b'"') => {
+                self.advance();
+                self.lex_double_quoted(buf, true)?;
             }
             Some(b'(') => {
                 self.advance();
@@ -1132,6 +1150,12 @@ impl<'src> Lexer<'src> {
                 b'`' => {
                     self.advance();
                     self.lex_backtick(buf)?;
+                    continue;
+                }
+                // A line continuation is dropped, as everywhere outside quotes.
+                b'\\' if self.peek2() == Some(b'\n') => {
+                    self.advance();
+                    self.advance();
                     continue;
                 }
                 b'\\' => {
@@ -1608,7 +1632,7 @@ pub fn cmd_sub_len(s: &[u8]) -> Option<usize> {
             // as the lexer reads it, and the word goes on after its `)`.
             b'(' if i > 0 && matches!(s[i - 1], b'<' | b'>') => {
                 cases.other();
-                i += 1 + cmd_sub_len(&s[i + 1..])? + 1;
+                i += 1 + dollar_paren_len(&s[i + 1..])? + 1;
                 word_start = false;
                 continue;
             }
@@ -1673,17 +1697,54 @@ fn skip_quoted(s: &[u8], i: usize, in_dquotes: bool) -> Option<usize> {
         b'\'' if !in_dquotes => skip_past(s, i + 1, b'\''),
         b'"' => skip_double_quoted(s, i + 1),
         b'`' => skip_backtick(s, i + 1),
-        b'$' if s.get(i + 1) == Some(&b'(') => {
-            if s.get(i + 2) == Some(&b'(')
-                && let Some(end) = arith_end(s, i + 3)
-            {
-                return Some(end);
-            }
-            Some(i + 2 + cmd_sub_len(&s[i + 2..])? + 1)
-        }
-        b'$' if s.get(i + 1) == Some(&b'{') => skip_braces(s, i + 2, in_dquotes),
+        b'$' => skip_dollar(s, i + 1, in_dquotes),
         _ => Some(i + 1),
     }
+}
+
+/// Past what the `$` before `s[i]` starts, read as [`Lexer::lex_dollar`]
+/// reads it: after any line continuations, a `$(...)`, `${...}`, `$'...'`
+/// or `$$`. A `$` before anything else starts nothing.
+fn skip_dollar(s: &[u8], mut i: usize, in_dquotes: bool) -> Option<usize> {
+    while s.get(i..i + 2) == Some(b"\\\n") {
+        i += 2;
+    }
+    match s.get(i) {
+        Some(b'(') => Some(i + 1 + dollar_paren_len(&s[i + 1..])? + 1),
+        Some(b'{') => skip_braces(s, i + 1, in_dquotes),
+        Some(b'\'') if !in_dquotes => skip_ansi_c_quoted(s, i + 1),
+        Some(b'$') => Some(i + 1),
+        _ => Some(i),
+    }
+}
+
+/// Past the `'` closing a `$'...'` whose text starts at `s[i]`, where a
+/// backslash escapes the byte after it.
+fn skip_ansi_c_quoted(s: &[u8], mut i: usize) -> Option<usize> {
+    loop {
+        match *s.get(i)? {
+            b'\'' => return Some(i + 1),
+            b'\\' => i += 2,
+            _ => i += 1,
+        }
+    }
+}
+
+/// The length of the inside of a `$(...)` or `$((...))` whose text after
+/// the `$(` is `s`: the offset of the `)` that closes it. An arithmetic
+/// expansion is one when its parentheses end in `))`, read no further than
+/// one byte past where the command substitution would end: counting
+/// parentheses only, it would read on through the text after it.
+#[must_use]
+pub fn dollar_paren_len(s: &[u8]) -> Option<usize> {
+    let cmd = cmd_sub_len(s);
+    if s.first() == Some(&b'(') {
+        let limit = cmd.map_or(s.len(), |close| (close + 2).min(s.len()));
+        if let Some(end) = arith_end(&s[..limit], 1) {
+            return Some(end - 1);
+        }
+    }
+    cmd
 }
 
 /// Pushes `text`, the source of a `$(...)` or `${...}`, onto `buf`. In a word
@@ -1700,6 +1761,209 @@ fn push_source(buf: &mut String, text: &str, marked: bool) {
         }
         buf.push(c);
     }
+}
+
+/// The source of `text`, from a `$(...)` or `${...}` of a lexed word, as
+/// [`push_source`] had it: the backslash before each marker byte dropped.
+#[must_use]
+fn unescape_markers(text: &str) -> Cow<'_, str> {
+    let b = text.as_bytes();
+    let escapes_marker = |i: usize| b[i] == b'\\' && b.get(i + 1).is_some_and(|&m| is_marker(m));
+    if !b.iter().any(|&m| is_marker(m)) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = Vec::with_capacity(b.len());
+    out.extend((0..b.len()).filter(|&i| !escapes_marker(i)).map(|i| b[i]));
+    // Only ASCII backslashes were taken out, so the text is still UTF-8.
+    Cow::Owned(String::from_utf8(out).unwrap_or_default())
+}
+
+/// The `$(...)` or `${...}` whose opening bracket is at `raw[open]`, in a
+/// lexed word: the offset of its closing bracket, and its source from
+/// bracket to bracket (see [`unescape_markers`]). It is measured on that
+/// source, which [`dollar_paren_len`] and [`param_len`] read: here-document
+/// delimiters, say, are compared as written.
+#[must_use]
+pub fn substitution(raw: &str, open: usize, in_dquotes: bool) -> Option<(usize, Cow<'_, str>)> {
+    let measure = |s: &[u8]| {
+        if raw.as_bytes()[open] == b'{' {
+            param_len(s, in_dquotes)
+        } else {
+            dollar_paren_len(s)
+        }
+    };
+    let rest = &raw.as_bytes()[open + 1..];
+    // Both scans decide at the bracket they end on, so up to there text with
+    // no marker in it reads as its source does.
+    if let Some(len) = measure(rest)
+        && !rest[..len].iter().any(|&b| is_marker(b))
+    {
+        let close = open + 1 + len;
+        return Some((close, Cow::Borrowed(&raw[open..=close])));
+    }
+    let source = unescape_markers(&raw[open + 1..]);
+    let len = measure(source.as_bytes())?;
+    // Back from the source to `raw`, past the backslashes taken out.
+    let mut i = 0;
+    for _ in 0..len {
+        if rest[i] == b'\\' && rest.get(i + 1).is_some_and(|&m| is_marker(m)) {
+            i += 1;
+        }
+        i += 1;
+    }
+    let text = format!("{}{}", char::from(raw.as_bytes()[open]), &source[..=len]);
+    Some((open + 1 + i, Cow::Owned(text)))
+}
+
+/// Source text that lexes back to `raw`, a word as [`Lexer`] gives it: the
+/// lexer's changes undone. Quoted text, between quote markers, is quoted
+/// again; the backslashes put before marker characters inside double
+/// quotes, `$(...)` and `${...}` are dropped; and a process substitution
+/// is written as one. The rest of a lexed word is its source as written.
+#[must_use]
+pub fn unlex_word(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 8);
+    let b = raw.as_bytes();
+    let mut i = 0;
+    if let Some(&op @ (b'<' | b'>')) = b.get(1)
+        && b[0] == PROC_SUB as u8
+        && b.get(2..4) == Some(b"$(")
+    {
+        out.push(op as char);
+        let mut sub = String::new();
+        i = unlex_dollar(&mut sub, raw, 2, false);
+        // `(...)` without the `$` of the `$(...)` it was lexed as.
+        out.push_str(&sub[1..]);
+    }
+    while i < b.len() {
+        i = match b[i] {
+            QUOTE_START_BYTE => {
+                let end = raw[i + 1..]
+                    .find(QUOTE_END)
+                    .map_or(raw.len(), |n| i + 1 + n);
+                push_quoted(&mut out, &raw[i + 1..end]);
+                end + 1
+            }
+            b'"' => unlex_double_quoted(&mut out, raw, i),
+            b'$' => unlex_dollar(&mut out, raw, i, false),
+            b'`' => copy_backticks(&mut out, raw, i),
+            // A backslash and what it escapes, a marker included, are kept.
+            b'\\' => copy_escaped(&mut out, raw, i),
+            _ => copy_plain(&mut out, raw, i, |b| {
+                matches!(b, QUOTE_START_BYTE | b'"' | b'$' | b'`' | b'\\')
+            }),
+        };
+    }
+    out
+}
+
+/// Copies `raw` from byte `i` up to the next byte that is `special`, all of
+/// them ASCII, returning where it stops.
+fn copy_plain(out: &mut String, raw: &str, i: usize, special: impl Fn(u8) -> bool) -> usize {
+    let end = raw.as_bytes()[i..]
+        .iter()
+        .position(|&b| special(b))
+        .map_or(raw.len(), |n| i + n);
+    out.push_str(&raw[i..end]);
+    end
+}
+
+/// Copies the backslash at `raw[i]` and the character it escapes, returning
+/// where they end.
+fn copy_escaped(out: &mut String, raw: &str, i: usize) -> usize {
+    let end = i + 1 + raw[i + 1..].chars().next().map_or(0, char::len_utf8);
+    out.push_str(&raw[i..end]);
+    end
+}
+
+/// `text` in single quotes, or where it holds one, in `$'...'`, which a
+/// NUL would end early: text with a `'` came from `$'...'`, so has none.
+/// Its `'` is written `\x27`, not `\'`, which scanners skipping quoted text
+/// (see [`subscript_close`]) would take for its end.
+fn push_quoted(out: &mut String, text: &str) {
+    if !text.contains('\'') {
+        out.push('\'');
+        out.push_str(text);
+        out.push('\'');
+        return;
+    }
+    out.push_str("$'");
+    for c in text.chars() {
+        match c {
+            '\'' => out.push_str("\\x27"),
+            '\\' => out.push_str("\\\\"),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+}
+
+/// The `"..."` of a lexed word at byte `i`, unlexed; returns where it ends.
+fn unlex_double_quoted(out: &mut String, raw: &str, mut i: usize) -> usize {
+    let b = raw.as_bytes();
+    out.push('"');
+    i += 1;
+    while i < b.len() {
+        i = match b[i] {
+            b'"' => {
+                out.push('"');
+                return i + 1;
+            }
+            b'\\' if b.get(i + 1).is_some_and(|&m| is_marker(m)) => {
+                out.push(char::from(b[i + 1]));
+                i + 2
+            }
+            b'\\' => copy_escaped(out, raw, i),
+            b'`' => copy_backticks(out, raw, i),
+            b'$' => unlex_dollar(out, raw, i, true),
+            _ => copy_plain(out, raw, i, |b| matches!(b, b'"' | b'\\' | b'`' | b'$')),
+        };
+    }
+    i
+}
+
+/// The `$` of a lexed word at byte `i`, with the `$(...)`, `${...}` or
+/// special parameter it starts, unlexed; returns where that ends.
+fn unlex_dollar(out: &mut String, raw: &str, i: usize, in_dquotes: bool) -> usize {
+    match raw.as_bytes().get(i + 1) {
+        Some(b'(' | b'{') => {
+            let Some((close, source)) = substitution(raw, i + 1, in_dquotes) else {
+                out.push('$');
+                return i + 1;
+            };
+            out.push('$');
+            out.push_str(&source);
+            close + 1
+        }
+        // `$$` and the like are one parameter, so `$${x}` starts no `${`.
+        Some(b'@' | b'*' | b'#' | b'?' | b'-' | b'$' | b'!' | b'0'..=b'9') => {
+            out.push_str(&raw[i..i + 2]);
+            i + 2
+        }
+        _ => {
+            out.push('$');
+            i + 1
+        }
+    }
+}
+
+/// The backtick substitution of a lexed word at byte `i`, as it is;
+/// returns where it ends.
+fn copy_backticks(out: &mut String, raw: &str, mut i: usize) -> usize {
+    let b = raw.as_bytes();
+    out.push('`');
+    i += 1;
+    while i < b.len() {
+        i = match b[i] {
+            b'`' => {
+                out.push('`');
+                return i + 1;
+            }
+            b'\\' => copy_escaped(out, raw, i),
+            _ => copy_plain(out, raw, i, |b| matches!(b, b'`' | b'\\')),
+        };
+    }
+    i
 }
 
 /// The offset of the `]` closing a subscript whose inside starts at
