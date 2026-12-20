@@ -4,14 +4,19 @@ use clap::Parser;
 // Each bool is a separate flag, never built positionally.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Parser, Clone)]
-#[command(name = "swagsh", version)]
+#[command(
+    name = "swagsh",
+    version,
+    after_help = "Also takes the options of `set` (-e, -u, -x, -o NAME, +o NAME, ...) and of \
+                  `shopt` (-O NAME, +O NAME)"
+)]
 pub struct Cli {
     /// Execute CMD then exit. The first remaining positional becomes $0, the
     /// rest $1, $2, ...
     #[arg(short = 'c', value_name = "CMD")]
     pub command: Option<String>,
 
-    /// Parse and check syntax without executing anything.
+    /// Check syntax without running anything.
     #[arg(long = "dry-run")]
     pub no_execute: bool,
 

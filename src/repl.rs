@@ -1,4 +1,4 @@
-use std::io::{IsTerminal, Write};
+use std::io::Write;
 use std::rc::Rc;
 
 use anyhow::Result;
@@ -122,13 +122,7 @@ pub fn run_interactive(mut shell: Shell, cli: &Cli) -> Result<()> {
                         let _ = rl.add_history_entry(entry.as_str());
                     }
                 }
-                // Flush output a builtin left without a newline, and start a new line for
-                // the prompt: rustyline clears the line it draws on, which would erase it.
-                if !shell.at_line_start {
-                    println!();
-                    shell.at_line_start = true;
-                }
-                let _ = std::io::stdout().flush();
+                end_output_line(&mut shell);
             }
             Err(ReadlineError::Interrupted) if !crate::signal::hung_up() => {
                 shell.last_status = ExitStatus(130);
@@ -182,12 +176,41 @@ fn start(shell: &mut Shell) -> Result<(config::Config, LineEditor)> {
     }
     shell.vi = shell
         .vi
-        .or_else(|| Some(settings.prompt.keys == config::Keys::Vi));
+        .or_else(|| Some(settings.editor.keys == config::Keys::Vi));
     shell.editor = Some(settings.editor.command.trim().to_owned()).filter(|c| !c.is_empty());
     let rl = line_editor(shell, &settings)?;
     let color = crate::paint::stdout(shell);
-    print!("{}", banner::render(&settings.banner, color));
+    print!("{}", banner::render(settings.startup.banner, color));
+    run_startup(shell, &settings.startup.run);
     Ok((settings, rl))
+}
+
+/// Runs the config file's `startup.run` commands, each as if typed: one
+/// that fails is reported, and the rest still run.
+pub(crate) fn run_startup(shell: &mut Shell, commands: &[String]) {
+    if shell.noexec {
+        return;
+    }
+    for command in commands {
+        if let Err(e) = shell.run_source(command, "config: startup.run: ") {
+            match e.downcast_ref() {
+                Some(ExitRequest(code)) => shell.exit(*code),
+                None if is_interrupted(&e) => shell.last_status = ExitStatus(130),
+                None => emit(e),
+            }
+        }
+        end_output_line(shell);
+    }
+}
+
+/// Flushes output a command left without a newline, and ends its line:
+/// the line editor clears the line it draws the prompt on.
+fn end_output_line(shell: &mut Shell) {
+    if !shell.at_line_start {
+        println!();
+        shell.at_line_start = true;
+    }
+    let _ = std::io::stdout().flush();
 }
 
 /// The line editor, set up as `settings` say.
@@ -487,27 +510,20 @@ fn expand_history(
 
 /// Sources the profile (login), then `$ENV` and the rc file (interactive).
 ///
-/// The shell counts as interactive when stdin and stderr are both terminals,
-/// as POSIX defines it. `$ENV` comes after the profile so the profile can set
-/// it, and before the rc file so swagsh-specific settings win.
+/// A login shell reads the profile with `-c` and scripts too. `$ENV` comes
+/// after the profile so the profile can set it, and before the rc file so
+/// swagsh-specific settings win.
 pub fn source_startup_files(shell: &mut Shell, is_login: bool) {
-    if is_login {
-        source_profile(shell);
+    let home = shell.env.get("HOME").map(std::path::PathBuf::from);
+    if is_login && let Some(home) = &home {
+        source_if_exists(shell, &home.join(".swagsh_profile"));
     }
-    if !(std::io::stdin().is_terminal() && std::io::stderr().is_terminal()) {
+    if !shell.interactive {
         return;
     }
     source_env_file(shell);
-    if !is_login && let Some(home) = shell.env.get("HOME") {
-        source_if_exists(shell, &std::path::Path::new(&home).join(".swagshrc"));
-    }
-}
-
-/// Sources `~/.swagsh_profile`, as every login shell does, `-c` and
-/// scripts included.
-pub fn source_profile(shell: &mut Shell) {
-    if let Some(home) = shell.env.get("HOME") {
-        source_if_exists(shell, &std::path::Path::new(&home).join(".swagsh_profile"));
+    if !is_login && let Some(home) = &home {
+        source_if_exists(shell, &home.join(".swagshrc"));
     }
 }
 

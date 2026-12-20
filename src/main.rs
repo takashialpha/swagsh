@@ -8,7 +8,7 @@ use swagsh::env::Env;
 use swagsh::errfmt::{emit, strerror};
 use swagsh::eval::{Shell, SyntaxError};
 use swagsh::expand::shell_quote_always;
-use swagsh::{parser, repl, signal, stdin_script};
+use swagsh::{repl, signal, stdin_script};
 
 fn main() -> Result<()> {
     swagsh::mark_stack_start();
@@ -50,28 +50,24 @@ fn main() -> Result<()> {
     }
 
     let is_login = cli.login || Cli::is_login_shell(&argv0);
-    if let Some(cmd) = &cli.command {
-        let mut shell = Shell::new(env, false);
-        shell.arg0 = dollar_zero.unwrap_or(shell.arg0);
+    // POSIX: a shell reading commands from a terminal is interactive; with
+    // `-c` or a script, only when `-i` says so.
+    let reads_stdin = cli.command.is_none() && script.is_none();
+    let interactive = cli.interactive
+        || (reads_stdin && std::io::stdin().is_terminal() && std::io::stderr().is_terminal());
+    let mut shell = Shell::new(env, interactive);
+    shell.login = is_login;
+    shell.arg0 = dollar_zero.unwrap_or(shell.arg0);
+    let src = if let Some(cmd) = &cli.command {
         shell.command_string = Some(cmd.clone());
-        shell.login = is_login;
-        apply_set_options(&mut shell, &set_options);
-        if is_login && !cli.no_rc {
-            repl::source_profile(&mut shell);
-        }
-        return run_and_exit(&mut shell, cmd, &cli);
-    }
-
-    if let Some(path) = &script {
-        let mut shell = Shell::new(env, false);
-        shell.arg0 = dollar_zero.unwrap_or(shell.arg0);
+        Some(cmd.clone())
+    } else if let Some(path) = &script {
         shell.script = true;
-        shell.login = is_login;
         shell
             .sources
             .push(swagsh::bytes::from_os(path.as_os_str()).into());
-        let src = match std::fs::read(path) {
-            Ok(bytes) => swagsh::bytes::decode_owned(bytes),
+        match std::fs::read(path) {
+            Ok(bytes) => Some(swagsh::bytes::decode_owned(bytes)),
             Err(e) => {
                 let status = if e.kind() == std::io::ErrorKind::NotFound {
                     127
@@ -81,22 +77,17 @@ fn main() -> Result<()> {
                 emit(format!("{}: {}", path.display(), strerror(e)));
                 std::process::exit(status);
             }
-        };
-        apply_set_options(&mut shell, &set_options);
-        if is_login && !cli.no_rc {
-            repl::source_profile(&mut shell);
         }
-        return run_and_exit(&mut shell, &src, &cli);
-    }
-
-    // POSIX: interactive when standard input and error are terminals.
-    let interactive =
-        cli.interactive || (std::io::stdin().is_terminal() && std::io::stderr().is_terminal());
-    let mut shell = Shell::new(env, interactive);
-    shell.login = is_login;
+    } else {
+        None
+    };
     apply_set_options(&mut shell, &set_options);
+    shell.noexec |= cli.no_execute;
     if !cli.no_rc {
         repl::source_startup_files(&mut shell, is_login);
+    }
+    if let Some(src) = src {
+        run_and_exit(&mut shell, &src);
     }
     if !interactive {
         stdin_script::run(&mut shell);
@@ -140,16 +131,9 @@ fn apply_set_options(shell: &mut Shell, options: &[String]) {
     }
 }
 
-/// Parses and runs `src` (unless `--dry-run`) and exits with its status.
-/// Errors go through `errfmt::emit`, as at the prompt, not `main`'s `Error:`.
-fn run_and_exit(shell: &mut Shell, src: &str, cli: &Cli) -> Result<()> {
-    if cli.no_execute {
-        if let Err(e) = parser::parse(src) {
-            emit(e);
-            std::process::exit(2);
-        }
-        return Ok(());
-    }
+/// Runs `src` and exits with its status. Errors go through
+/// `errfmt::emit`, as at the prompt, not `main`'s `Error:`.
+fn run_and_exit(shell: &mut Shell, src: &str) -> ! {
     match shell.run_source(src, "") {
         Ok(status) => shell.exit(status.0),
         Err(e) => {

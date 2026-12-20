@@ -1,5 +1,7 @@
 use std::fmt;
 
+use rustc_hash::{FxBuildHasher, FxHashMap};
+
 // Bytes from 0x80 up are part of a multi-byte UTF-8 character.
 const UTF8_CONT_START: u8 = 0x80;
 const UTF8_CONT_END: u8 = 0xBF;
@@ -187,12 +189,12 @@ pub struct Lexer<'src> {
     /// after the parser looked ahead past the newline) still gets its body.
     bodies_due: bool,
     heredoc_bodies: Vec<String>,
-    /// Where here-doc bodies were read: the offset just past the newline
-    /// before them, then the offset and line just past each. After a
+    /// Where here-doc bodies were read: by the offset just past the newline
+    /// before them, the offset and line just past each. After a
     /// [`Lexer::rewind`] the newline is lexed again with only the here-docs
     /// after the rewind point pending, the last of those bodies: the ones
     /// before must be skipped rather than read as commands.
-    read_bodies: Vec<(usize, Vec<(usize, usize)>)>,
+    read_bodies: FxHashMap<usize, Vec<(usize, usize)>>,
     /// A here-doc body running into the end of input is reported through
     /// [`Lexer::heredoc_ran_out`] instead of with a warning.
     hold_unterminated: bool,
@@ -215,7 +217,7 @@ impl<'src> Lexer<'src> {
             pending_heredocs: Vec::new(),
             bodies_due: false,
             heredoc_bodies: Vec::new(),
-            read_bodies: Vec::new(),
+            read_bodies: FxHashMap::with_hasher(FxBuildHasher),
             hold_unterminated: false,
             heredoc_ran_out: false,
             subscript_closes: Vec::new(),
@@ -260,7 +262,7 @@ impl<'src> Lexer<'src> {
             return;
         }
         let again = self.pending_heredocs.len();
-        if let Some((_, ends)) = self.read_bodies.iter().find(|r| r.0 == self.pos) {
+        if let Some(ends) = self.read_bodies.get(&self.pos) {
             let skipped = ends.len().saturating_sub(again);
             if let Some(&(end, line)) = skipped.checked_sub(1).and_then(|i| ends.get(i)) {
                 self.pos = end;
@@ -272,7 +274,9 @@ impl<'src> Lexer<'src> {
         }
         let start = self.pos;
         let ends = self.read_pending_heredocs();
-        self.read_bodies.push((start, ends));
+        if !ends.is_empty() {
+            self.read_bodies.insert(start, ends);
+        }
     }
 
     /// Reads the pending here-docs' bodies: where each ends, and the line

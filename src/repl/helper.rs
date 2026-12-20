@@ -186,6 +186,7 @@ pub struct ShellHelper {
     editing: Mutex<(String, usize)>,
     /// `None` with highlighting off.
     styles: Option<Styles>,
+    /// With `color` as its ANSI sequence.
     suggestions: Suggestions,
 }
 
@@ -208,7 +209,6 @@ impl ShellHelper {
                 style(&h.error),
                 style(&h.bracket),
             ],
-            suggestion: style(&h.suggestion),
         });
         Self {
             names: Arc::new(Mutex::new(Names {
@@ -222,9 +222,9 @@ impl ShellHelper {
             editing: Mutex::default(),
             styles,
             suggestions: Suggestions {
-                enabled: config.suggestions.enabled,
                 history: config.suggestions.history,
                 completions: config.suggestions.completions,
+                color: style(&config.suggestions.color),
             },
         }
     }
@@ -1072,7 +1072,7 @@ impl Hinter for ShellHelper {
         // The editor asks for a hint each time it draws the line.
         *self.editing.lock().unwrap_or_else(PoisonError::into_inner) = (line.to_owned(), pos);
         let s = &self.suggestions;
-        if !s.enabled || line.is_empty() || pos < line.len() {
+        if !(s.history || s.completions) || line.is_empty() || pos < line.len() {
             return None;
         }
         let names = lock(&self.names);
@@ -1111,11 +1111,11 @@ impl Highlighter for ShellHelper {
     }
 
     fn highlight_hint<'h>(&self, hint: &'h str) -> Cow<'h, str> {
-        match &self.styles {
-            Some(styles) if !styles.suggestion.is_empty() && !crate::paint::no_color() => {
-                Cow::Owned(format!("{}{hint}\x1b[0m", styles.suggestion))
-            }
-            _ => Cow::Borrowed(hint),
+        let color = &self.suggestions.color;
+        if color.is_empty() || crate::paint::no_color() {
+            Cow::Borrowed(hint)
+        } else {
+            Cow::Owned(format!("{color}{hint}\x1b[0m"))
         }
     }
 

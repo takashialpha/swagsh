@@ -22,11 +22,48 @@ pub enum Word {
     /// An assignment, before a command or as an argument of `declare` and
     /// the other declaration commands.
     Assign(Box<Assign>),
-    /// A word that brace expansion makes several of, with the word as
+    /// A word with a brace expression: its lexed text, which brace
+    /// expansion makes several words of when it first runs, and the word as
     /// written for when `set +B` has turned brace expansion off. Only in
     /// lists of words, never inside another word.
-    Braced { words: Vec<Self>, plain: Box<Self> },
+    Braced {
+        raw: String,
+        plain: Box<Self>,
+        words: BraceWords,
+    },
 }
+
+/// The words a [`Word::Braced`] expands to, made once, when it first runs:
+/// as in bash, words that never run cost nothing to brace-expand. Words
+/// differing only here are the same word.
+#[derive(Debug, Clone, Default)]
+pub struct BraceWords(std::cell::OnceCell<std::rc::Rc<[Word]>>);
+
+impl BraceWords {
+    /// The words, made by `make` the first time.
+    ///
+    /// # Errors
+    ///
+    /// Returns what `make` returns, and tries again the next time.
+    pub fn get_or_make<E>(
+        &self,
+        make: impl FnOnce() -> Result<Vec<Word>, E>,
+    ) -> Result<&[Word], E> {
+        if let Some(words) = self.0.get() {
+            return Ok(words);
+        }
+        let words = make()?;
+        Ok(self.0.get_or_init(|| words.into()))
+    }
+}
+
+impl PartialEq for BraceWords {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for BraceWords {}
 
 /// `name=value`, `name+=value`, `name[index]=value` or `name=(items)`.
 #[derive(Debug, Clone, PartialEq, Eq)]

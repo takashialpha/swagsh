@@ -347,8 +347,8 @@ fn heredoc_delimiter(body: &str) -> String {
 
 /// A word as source text.
 pub(crate) fn word(w: &Word) -> String {
-    if let Word::Braced { words, plain } = w {
-        return braced(words, plain);
+    if let Word::Braced { raw, plain, .. } = w {
+        return braced(raw, plain);
     }
     let text = WordPrinter::print(w, Extra::Nothing);
     // `name[` with no `]` to close it reads on past the end of the word,
@@ -364,19 +364,21 @@ pub(crate) fn word(w: &Word) -> String {
     }
 }
 
-/// A brace word as written. `$$` and `${$}` parse alike, but brace
-/// expansion takes a `{` after `$$` as the start of a `${...}`, so the one
-/// printed is the one that expands to the same `words`.
-fn braced(words: &[Word], plain: &Word) -> String {
+/// A brace word as written, from its lexed text `raw`. `$$` and `${$}`
+/// parse alike, but brace expansion takes a `{` after `$$` as the start of
+/// a `${...}`, so the one printed is the one that expands to the same words.
+fn braced(raw: &str, plain: &Word) -> String {
     let text = WordPrinter::print(plain, Extra::Braces);
     if !text.contains("${$}") {
         return text;
     }
-    let printed = |words: &[Word]| words.iter().map(word).collect::<Vec<_>>();
-    let expands_alike = |src: &str| {
-        matches!(parse_word(src), Some(Word::Braced { words: again, .. })
-            if printed(&again) == printed(words))
+    let printed = |raw: &str| {
+        crate::parser::brace_words(raw, None)
+            .ok()
+            .map(|words| words.iter().map(word).collect::<Vec<_>>())
     };
+    let want = printed(raw);
+    let expands_alike = |src: &str| matches!(parse_word(src), Some(Word::Braced { raw: again, .. }) if printed(&again) == want);
     if expands_alike(&text) {
         return text;
     }

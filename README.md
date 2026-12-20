@@ -234,28 +234,29 @@ touches keep their defaults; a value that would let Tab run programs is
 turned off instead. Scripts never read it.
 
 ```toml
-[banner]
-enabled = true       # the logo and version at startup
-tips = true          # and a tip under them
+[startup]
+banner = "tip"       # the greeting: "tip" (the logo, the version and a tip),
+                     # "logo" (no tip) or "none"
+run = []             # commands run next, before the first prompt, as if
+                     # typed, such as ["fastfetch"]
 
 [prompt]
-keys = "emacs"       # how the line is edited: "emacs" or "vi"; `set -o vi`
-                     # and `set -o emacs` switch too
 format = ""          # the prompt, written as $PS1 is, with \g for git and \c
                      # for how long the last command took; empty for
                      # swagsh's own. $PS1 comes first when it is set
 newline = true       # swagsh's own prompt: the symbol on a line of its own
 symbol = "❯"         # what swagsh's own prompt ends in
-directory = "bold cyan"
-success = "bold green"  # the symbol after a command that worked
-failure = "bold red"    # and after one that failed
+directory_color = "bold cyan"
+success_color = "bold green"  # the symbol after a command that worked
+failure_color = "bold red"    # and after one that failed
 
 [prompt.git]
-enabled = true       # the branch, inside a repository
-status = false       # and its state: * changed, + staged, ? untracked,
-                     # ↑ ahead, ↓ behind. Runs `git status` at each prompt,
-                     # which can run commands a repository's own config
-                     # names: turn on only if you trust the repos you enter
+show = "branch"      # inside a repository: "branch", "status" (the branch
+                     # and its state: * changed, + staged, ? untracked,
+                     # ↑ ahead, ↓ behind) or "none". "status" runs
+                     # `git status` at each prompt, which can run commands a
+                     # repository's own config names: use it only if you
+                     # trust the repos you enter
 color = "magenta"
 
 [prompt.duration]
@@ -264,6 +265,8 @@ min = 2.0            # if it took at least this many seconds
 color = "yellow"
 
 [editor]
+keys = "emacs"       # how the line is edited: "emacs" or "vi"; `set -o vi`
+                     # and `set -o emacs` switch too
 command = ""         # the program Ctrl-X Ctrl-E (`v` with vi keys) and fc
                      # open, such as "nvim" or "code --wait"; empty for
                      # $VISUAL, then $EDITOR, then vi
@@ -275,30 +278,29 @@ man = true           # complete other programs' options from their man pages
 help = true          # or, with none, from their --help (compiled programs only)
 never_ask = []       # programs not to run for that, such as ["mytool"]
 
-[suggestions]        # the rest of the line, in grey, as you type; → takes it
-enabled = true
+[suggestions]        # the rest of the line, suggested as you type; Right takes it
 history = true       # from commands typed before, if what they name still exists
 completions = true   # else the rest of a word with only one completion
+color = "dim"
 
 [highlight]
 enabled = true
 command = "green"    # a command that exists
 unknown = "red"      # one that does not
-keyword = "magenta"
+keyword = "magenta"  # if, for, done, ...
 string = "yellow"
 variable = "cyan"
-operator = "bold"
-option = "blue"
+operator = "bold"    # |, &&, ;, redirections
+option = "blue"      # -x, --flag
 comment = "dim"
 path = "underline"   # an argument naming a file that exists
 error = "bold red"   # an unclosed quote, and the like
-bracket = "bold reverse"
-suggestion = "dim"
+bracket = "bold reverse"  # the bracket matching the one at the cursor
 
 [history]
-size = 1000          # $HISTSIZE overrides it
-ignore_dups = true
-ignore_space = true  # a command starting with a space is not kept
+size = 1000          # commands kept; $HISTSIZE overrides it
+ignore_dups = true   # don't keep a command repeating the one before
+ignore_space = true  # don't keep a command starting with a space
 ```
 
 A color is any mix of names (`red`, `bright-blue`), attributes (`bold`,
@@ -330,11 +332,14 @@ space before it, and is empty when there is nothing to show:
 
 So `format = "\\w\\g\\c \\$ "` gives `~/code/swagsh main * 3.2s $` (TOML
 doubles the backslashes). The branch is read from `.git` directly, so
-`status = false` keeps the prompt instant in a very large repository.
+`show = "branch"` keeps the prompt instant in a very large repository.
 
 Startup files are still sourced as before: `~/.swagsh_profile` for a login
 shell (`-l`, with `-c` or a script too), then `$ENV` and `~/.swagshrc` for an
-interactive one. `--no-rc` skips them all.
+interactive one (`-i` included). `--no-rc` skips them all. `startup.run` comes
+after them, so it can use what they define, and only at a prompt: a greeting
+such as `fastfetch` belongs there rather than in `~/.swagshrc`, which
+`swagsh -ic` reads too.
 
 ---
 

@@ -97,6 +97,18 @@ mod parsing {
         assert_eq!(sh.env.get("m").as_deref(), Some("yes"));
     }
 
+    // As in bash, brace expansion waits for the word to run: one that never
+    // runs costs nothing, however many words it would make.
+    #[test]
+    fn brace_expansion_waits_for_the_word_to_run() {
+        let src = format!("f() {{ echo {}; }}; ok=1", "{a,b}".repeat(40));
+        assert_eq!(var(&src, "ok"), "1");
+        let sh =
+            run("g() { s=; for i in {1..3}{a,b}; do s+=$i; done; }; g; g; set +B; t=$(echo {x,y})");
+        assert_eq!(sh.env.get("s").as_deref(), Some("1a1b2a2b3a3b"));
+        assert_eq!(sh.env.get("t").as_deref(), Some("{x,y}"));
+    }
+
     #[test]
     fn reserved_words_and_negations() {
         let sh = run(
@@ -1823,24 +1835,70 @@ mod config_file {
         let dir = TempDir::new("config");
         let config_dir = dir.path().join("swagsh");
         assert!(std::fs::create_dir(&config_dir).is_ok());
-        let text = "[prompt]\ndirectory = \"no-such-color\"\n[prompt.git]\nenabled = false\n\
-                    status = true\n[history]\nsize = [\n  1,\n  2,\n]\nignore_dups = false\nbogus = 1\n\
+        let text = "[prompt]\ndirectory_color = \"no-such-color\"\n[prompt.git]\n\
+                    show = \"status\"\n[history]\nsize = [\n  1,\n  2,\n]\nignore_dups = false\nbogus = 1\n\
                     [nope]\nx = 1\n[completion]\nnever_ask = [\"mytool\", 3]\nhelp = \"no\"\n";
         assert!(std::fs::write(config_dir.join("config.toml"), text).is_ok());
         let sh = run(&format!("XDG_CONFIG_HOME={}", dir.path().display()));
         let (config, note) = crate::repl::config::load(&sh.env);
-        assert!(config.prompt.git.status && !config.prompt.git.enabled);
+        assert_eq!(config.prompt.git.show, crate::repl::config::GitShow::Status);
         assert!(!config.history.ignore_dups);
         // What lets Tab run programs fails closed.
         assert_eq!(config.completion.never_ask, ["mytool"]);
         assert!(!config.completion.help);
         let defaults = crate::repl::config::Config::default();
         assert_eq!(config.history.size, defaults.history.size);
-        assert_eq!(config.prompt.directory, defaults.prompt.directory);
+        assert_eq!(
+            config.prompt.directory_color,
+            defaults.prompt.directory_color
+        );
         let note = note.unwrap_or_default();
-        for problem in ["history.size", "history.bogus", "nope", "prompt.directory"] {
+        for problem in [
+            "history.size",
+            "history.bogus",
+            "nope",
+            "prompt.directory_color",
+        ] {
             assert!(note.contains(problem), "{problem} not in {note}");
         }
+    }
+
+    #[test]
+    fn startup_section_and_template() {
+        use crate::repl::config::{Banner, TEMPLATE, load};
+        let dir = TempDir::new("config-startup");
+        let config_dir = dir.path().join("swagsh");
+        assert!(std::fs::create_dir(&config_dir).is_ok());
+        let file = config_dir.join("config.toml");
+        let sh = run(&format!("XDG_CONFIG_HOME={}", dir.path().display()));
+        assert!(std::fs::write(&file, TEMPLATE).is_ok());
+        let (config, note) = load(&sh.env);
+        assert_eq!(note, None);
+        assert_eq!(config.startup.banner, Banner::Tip);
+        assert_eq!(config.startup.run, Vec::<String>::new());
+        let text =
+            "[startup]\nbanner = \"none\"\nrun = [\"fastfetch\", 3]\n[banner]\ntips = true\n";
+        assert!(std::fs::write(&file, text).is_ok());
+        let (config, note) = load(&sh.env);
+        assert_eq!(config.startup.banner, Banner::None);
+        assert_eq!(config.startup.run, ["fastfetch"]);
+        let note = note.unwrap_or_default();
+        assert!(
+            note.contains("startup.run") && note.contains("banner"),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn startup_commands_run_in_order_past_a_failure() {
+        let mut sh = run("g() { out+=\"[$1]\"; }");
+        let commands = ["g a", "nope_cmd_xyz 2>/dev/null", "g 'b c'", "false"].map(String::from);
+        crate::repl::run_startup(&mut sh, &commands);
+        assert_eq!(sh.env.get("out").as_deref(), Some("[a][b c]"));
+        assert_eq!(sh.last_status.0, 1);
+        sh.noexec = true;
+        crate::repl::run_startup(&mut sh, &commands);
+        assert_eq!(sh.env.get("out").as_deref(), Some("[a][b c]"));
     }
 
     #[test]
@@ -1947,7 +2005,6 @@ mod highlighting {
     fn partial_lines_with_multibyte_text() {
         let styles = Styles {
             styles: Default::default(),
-            suggestion: String::new(),
         };
         for line in [
             "echo `é",

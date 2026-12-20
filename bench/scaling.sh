@@ -25,6 +25,7 @@ many-funcs|i=0; while [ $i -lt N ]; do eval "f$i() { :; }"; i=$((i+1)); done
 locals|f() { local a=$1 b=$2; }; i=0; while [ $i -lt N ]; do f $i $i; i=$((i+1)); done
 read-lines|seq N > SEQ; n=0; while read -r l; do n=$((n+1)); done < SEQ
 mapfile|seq N > SEQ; mapfile -t a < SEQ; for v in "${a[@]}"; do :; done
+long-script|seq -f 'x=%g' N0 > SEQ; . SEQ
 '
 
 seconds() {

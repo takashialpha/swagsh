@@ -9,7 +9,7 @@ use crate::expand::{
     parse_param_op,
 };
 use crate::lexer::{QUOTE_END, QUOTE_START};
-use crate::parser::{parse, parse_word};
+use crate::parser::{brace_words, parse, parse_word};
 
 use super::param::{Conditional, Expansion};
 use super::{Shell, is_assignment_word};
@@ -233,7 +233,9 @@ impl Shell {
                 let path = self.expand_proc_sub(cmd, *output)?;
                 fields.push_quoted(&path);
             }
-            Word::Braced { words, .. } if self.braceexpand => {
+            Word::Braced { raw, words, .. } if self.braceexpand => {
+                let aliases = self.env.aliases();
+                let words = words.get_or_make(|| brace_words(raw, Some(&aliases)))?;
                 for (i, word) in words.iter().enumerate() {
                     if i > 0 {
                         fields.finish(false);

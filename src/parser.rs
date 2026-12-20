@@ -2,8 +2,8 @@ use std::fmt;
 use std::rc::Rc;
 
 use crate::ast::{
-    AndOrItem, AndOrList, AndOrOp, ArrayItem, Assign, AssignValue, Command, Pipeline, Program,
-    Redirect, RedirectKind, SimpleCmd, TimeFormat, Word,
+    AndOrItem, AndOrList, AndOrOp, ArrayItem, Assign, AssignValue, BraceWords, Command, Pipeline,
+    Program, Redirect, RedirectKind, SimpleCmd, TimeFormat, Word,
 };
 use crate::expand::{find_unnested, is_name};
 use crate::lexer::{
@@ -755,27 +755,17 @@ impl<'src> Parser<'src> {
         })
     }
 
-    /// Parses `raw` onto `words`, with the words its brace expansion makes
-    /// if it makes any: whether they are used is up to `set -B` when the
-    /// command runs.
+    /// Parses `raw` onto `words`, as a [`Word::Braced`] if it has a brace
+    /// expression: whether that expands is up to `set -B` when it runs.
     pub(super) fn push_words(&self, raw: String, words: &mut Vec<Word>) -> ParseResult<()> {
-        if !raw.contains('{') {
+        if !raw.contains('{') || !crate::brace::expands(&raw) {
             words.push(self.parse_word_str(raw)?);
             return Ok(());
         }
-        let expanded = crate::brace::expand(&raw)
-            .ok_or_else(|| self.err("brace expansion makes too many words"))?;
-        if expanded.len() == 1 && expanded[0] == raw {
-            words.push(self.parse_word_str(raw)?);
-            return Ok(());
-        }
-        let braced = expanded
-            .into_iter()
-            .map(|raw| self.parse_word_str(raw))
-            .collect::<ParseResult<_>>()?;
         words.push(Word::Braced {
-            words: braced,
-            plain: Box::new(self.parse_word_str(raw)?),
+            plain: Box::new(self.parse_word_str(raw.clone())?),
+            raw,
+            words: BraceWords::default(),
         });
         Ok(())
     }
@@ -862,28 +852,11 @@ impl<'src> Parser<'src> {
     }
 
     fn parse_word_str(&self, raw: String) -> ParseResult<Word> {
-        let bytes = raw.as_bytes();
-
-        if !bytes.iter().any(|&b| {
-            matches!(
-                b,
-                b'$' | b'`' | b'"' | b'\\' | QUOTE_START_BYTE | QUOTE_END_BYTE
-            )
-        }) {
-            return Ok(Word::Literal(raw));
-        }
-
         let nest = Nest {
             depth: self.depth,
             aliases: self.aliases.as_ref(),
         };
-        let mut parts = decompose_word(&raw, nest, false)?;
-        if parts.len() == 1
-            && let Some(part) = parts.pop()
-        {
-            return Ok(part);
-        }
-        Ok(Word::Compound(parts))
+        parse_lexed_word(raw, nest)
     }
 
     fn parse_redirect(&mut self) -> ParseResult<Redirect> {
@@ -1293,6 +1266,42 @@ fn expansion_source(fragment: &str) -> String {
         }
     }
     out
+}
+
+/// Parses `raw`, a word as the lexer gives it.
+fn parse_lexed_word(raw: String, nest: Nest<'_>) -> ParseResult<Word> {
+    let bytes = raw.as_bytes();
+    if !bytes.iter().any(|&b| {
+        matches!(
+            b,
+            b'$' | b'`' | b'"' | b'\\' | QUOTE_START_BYTE | QUOTE_END_BYTE
+        )
+    }) {
+        return Ok(Word::Literal(raw));
+    }
+    let mut parts = decompose_word(&raw, nest, false)?;
+    if parts.len() == 1
+        && let Some(part) = parts.pop()
+    {
+        return Ok(part);
+    }
+    Ok(Word::Compound(parts))
+}
+
+/// The words brace expansion makes of `raw`, the lexed text of a
+/// [`Word::Braced`].
+///
+/// # Errors
+///
+/// Returns an error if there would be too many, or one does not parse.
+pub(crate) fn brace_words(raw: &str, aliases: Option<&Rc<Aliases>>) -> anyhow::Result<Vec<Word>> {
+    let expanded = crate::brace::expand(raw)
+        .ok_or_else(|| anyhow::anyhow!("brace expansion makes too many words"))?;
+    let nest = Nest { depth: 0, aliases };
+    Ok(expanded
+        .into_iter()
+        .map(|raw| parse_lexed_word(raw, nest))
+        .collect::<ParseResult<_>>()?)
 }
 
 /// Parses `raw`, already-lexed word text such as a `${var:-word}` operand,

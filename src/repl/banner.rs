@@ -36,15 +36,16 @@ const TIPS: &[&str] = &[
     "`local -` in a function keeps its `set` changes to itself",
     "`printf '%(%H:%M)T\\n'` prints the time",
     "colors, this banner and more are set in ~/.config/swagsh/config.toml",
-    "`set -o vi` gives vi keys, as does `prompt.keys = \"vi\"` in the config file",
+    "`startup.run` in the config file runs commands, such as fastfetch, at startup",
+    "`set -o vi` gives vi keys, as does `editor.keys = \"vi\"` in the config file",
     "Ctrl-X Ctrl-E edits the line in your editor, then runs it",
     "`prompt.format` in the config file sets the prompt, with `\\g` for git",
 ];
 
 /// The banner, or nothing when it is turned off.
 #[must_use]
-pub fn render(banner: &Banner, color: bool) -> String {
-    if !banner.enabled {
+pub fn render(banner: Banner, color: bool) -> String {
+    if banner == Banner::None {
         return String::new();
     }
     let (on, dim, off) = if color {
@@ -53,7 +54,7 @@ pub fn render(banner: &Banner, color: bool) -> String {
         ("", "", "")
     };
     let mut side = vec![format!("swagsh {}", env!("CARGO_PKG_VERSION"))];
-    if banner.tips {
+    if banner == Banner::Tip {
         side.push(format!("{dim}tip: {}{off}", pick(TIPS)));
     }
     let mut out = String::new();

@@ -5,7 +5,7 @@ use rustix::process::getuid;
 use crate::env::Env;
 use crate::eval::Shell;
 use crate::expand::expand_tilde;
-use crate::repl::config::{self, ansi};
+use crate::repl::config::{self, GitShow, ansi};
 use crate::repl::git;
 use crate::sys::strftime_now;
 
@@ -65,15 +65,15 @@ pub fn build_prompt(
     let took = took_part(took, &settings.duration, "took ");
     let between = if settings.newline { "\n" } else { " " };
     if getuid().is_root() {
-        let red = style(&settings.failure);
+        let red = style(&settings.failure_color);
         format!("{red}{cwd}{RESET}{git}{took}{between}{red}#{RESET} ")
     } else {
         let symbol = style(if shell.last_status.is_success() {
-            &settings.success
+            &settings.success_color
         } else {
-            &settings.failure
+            &settings.failure_color
         });
-        let directory = style(&settings.directory);
+        let directory = style(&settings.directory_color);
         format!(
             "{directory}{cwd}{RESET}{git}{took}{between}{symbol}{}{RESET} ",
             settings.symbol
@@ -91,13 +91,13 @@ fn part(label: &str, text: &str, spec: &str) -> String {
 /// The git branch and its state, after `label`; empty outside a
 /// repository.
 fn git_part(shell: &Shell, settings: &config::Git, label: &str) -> String {
-    if !settings.enabled {
+    if settings.show == GitShow::None {
         return String::new();
     }
     let Ok(dir) = std::env::current_dir() else {
         return String::new();
     };
-    git::info(&dir, settings.status, &shell.env).map_or_else(String::new, |info| {
+    git::info(&dir, settings.show == GitShow::Status, &shell.env).map_or_else(String::new, |info| {
         part(label, &info.render(), &settings.color)
     })
 }

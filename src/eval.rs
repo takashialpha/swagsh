@@ -3,7 +3,7 @@ use std::rc::Rc;
 
 use anyhow::{Error, Result};
 use rustix::process::{Pid, Signal, getpid, setpgid};
-use rustix::termios::{OptionalActions, Termios, tcgetattr, tcsetattr, tcsetpgrp};
+use rustix::termios::{OptionalActions, Termios, tcgetattr, tcgetpgrp, tcsetattr, tcsetpgrp};
 
 use crate::ast::{Command, Program, Redirect, RedirectKind, SimpleCmd, Word};
 use crate::builtins::flow::ExitRequest;
@@ -135,6 +135,10 @@ pub struct Shell {
     pub env: Env,
     pub jobs: JobTable,
     pub pgid: Pid,
+    /// The process group `set -m` took the terminal from, outside an
+    /// interactive shell: given it back on exit, as bash does, or the job
+    /// that ran this shell would be left in the background.
+    terminal_owner: Option<Pid>,
     pub last_status: ExitStatus,
     pub interactive: bool,
     /// `$0`: the shell's name, the script's path, or the name given after a
@@ -415,6 +419,7 @@ impl Shell {
             env,
             jobs: JobTable::default(),
             pgid,
+            terminal_owner: None,
             last_status: ExitStatus::SUCCESS,
             interactive,
             arg0: std::env::args_os()
@@ -484,16 +489,32 @@ impl Shell {
             for sig in [Signal::TTOU, Signal::TTIN, Signal::TSTP] {
                 self.was_ignored_on_entry(sig.as_raw());
             }
-            let _ = setpgid(Some(self.pgid), Some(self.pgid));
-            let _ = tcsetpgrp(std::io::stdin(), self.pgid);
+            // Ignored first: a group of our own is in the background until
+            // it has the terminal, and asking for it from there stops us.
             // SAFETY: the shell is single-threaded.
             unsafe {
                 let _ = sigaction(Signal::TTOU, SigHandler::Ignore);
                 let _ = sigaction(Signal::TTIN, SigHandler::Ignore);
                 let _ = sigaction(Signal::TSTP, SigHandler::Ignore);
             }
+            // A subshell is not the process its `pgid` came from.
+            self.pgid = getpid();
+            let _ = setpgid(None, None);
+            if let Ok(owner) = tcgetpgrp(std::io::stdin())
+                && owner != self.pgid
+                && tcsetpgrp(std::io::stdin(), self.pgid).is_ok()
+            {
+                self.terminal_owner = Some(owner);
+            }
         }
         self.monitor = enable;
+    }
+
+    /// Gives the terminal back to the process group `set -m` took it from.
+    fn give_back_terminal(&mut self) {
+        if let Some(owner) = self.terminal_owner.take() {
+            let _ = tcsetpgrp(std::io::stdin(), owner);
+        }
     }
 
     /// Whether signal `sig` was ignored when the shell started, in a shell
@@ -586,6 +607,7 @@ impl Shell {
         }
         let _ = std::io::Write::flush(&mut std::io::stdout());
         crate::sys::give_back_read_ahead();
+        self.give_back_terminal();
         // SAFETY: the shell is single-threaded; the default disposition
         // installs no handler.
         let _ = unsafe { sigaction_raw(sig, SigHandler::Default) };
@@ -605,6 +627,7 @@ impl Shell {
                 emit(e);
             }
         }
+        self.give_back_terminal();
         std::process::exit(code);
     }
 
@@ -700,6 +723,7 @@ impl Shell {
         }
         self.interactive = false;
         self.monitor = false;
+        self.terminal_owner = None;
         self.subshell += 1;
     }
 

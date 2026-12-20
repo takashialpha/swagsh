@@ -22,6 +22,13 @@ pub fn expand(raw: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
+/// Whether lexed word `raw` has a brace expression, which [`expand`] makes
+/// other words of.
+#[must_use]
+pub fn expands(raw: &str) -> bool {
+    first_brace(raw, 0).is_some()
+}
+
 /// Expands `raw`, whose first `from` bytes hold no brace expression.
 fn expand_into(raw: &str, from: usize, out: &mut Vec<String>, bytes: &mut usize) -> Option<()> {
     if crate::sys::stack_exhausted() {

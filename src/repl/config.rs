@@ -11,7 +11,7 @@ use crate::env::Env;
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    pub banner: Banner,
+    pub startup: Startup,
     pub prompt: Prompt,
     pub editor: Editor,
     pub completion: Completion,
@@ -20,22 +20,24 @@ pub struct Config {
     pub history: History,
 }
 
-/// The greeting shown when an interactive shell starts.
-#[derive(Debug, Deserialize)]
+/// What an interactive shell does before its first prompt, after the
+/// startup files.
+#[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct Banner {
-    pub enabled: bool,
-    /// A tip on using swagsh under the logo.
-    pub tips: bool,
+pub struct Startup {
+    pub banner: Banner,
+    /// Commands run after the banner, as if typed.
+    pub run: Vec<String>,
 }
 
-impl Default for Banner {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            tips: true,
-        }
-    }
+/// The greeting: swagsh's logo and version, with a tip or without.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Banner {
+    #[default]
+    Tip,
+    Logo,
+    None,
 }
 
 /// The key bindings of the prompt.
@@ -47,12 +49,10 @@ pub enum Keys {
     Vi,
 }
 
-/// The prompt, and how the line typed at it is edited.
+/// The prompt.
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Prompt {
-    /// `set -o vi` and `set -o emacs` change it from the shell.
-    pub keys: Keys,
     /// The prompt, written as `$PS1` is, with `\g` for git and `\c` for
     /// how long the last command took; empty for swagsh's own. `$PS1`
     /// comes first when it is set.
@@ -62,11 +62,11 @@ pub struct Prompt {
     pub newline: bool,
     /// What swagsh's own prompt ends in.
     pub symbol: String,
-    pub directory: String,
-    /// The symbol after a command that worked.
-    pub success: String,
-    /// The symbol after a command that failed.
-    pub failure: String,
+    pub directory_color: String,
+    /// The symbol's color after a command that worked.
+    pub success_color: String,
+    /// The symbol's color after a command that failed.
+    pub failure_color: String,
     pub git: Git,
     pub duration: Duration,
 }
@@ -74,23 +74,24 @@ pub struct Prompt {
 impl Default for Prompt {
     fn default() -> Self {
         Self {
-            keys: Keys::Emacs,
             format: String::new(),
             newline: true,
             symbol: "❯".to_owned(),
-            directory: "bold cyan".to_owned(),
-            success: "bold green".to_owned(),
-            failure: "bold red".to_owned(),
+            directory_color: "bold cyan".to_owned(),
+            success_color: "bold green".to_owned(),
+            failure_color: "bold red".to_owned(),
             git: Git::default(),
             duration: Duration::default(),
         }
     }
 }
 
-/// The editor program a line can be opened in.
+/// How the line typed at the prompt is edited.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Editor {
+    /// `set -o vi` and `set -o emacs` change it from the shell.
+    pub keys: Keys,
     /// The program Ctrl-X Ctrl-E (`v` with vi keys) and `fc` open, with
     /// arguments if it needs them; empty for `$VISUAL`, then `$EDITOR`,
     /// then `vi`.
@@ -157,20 +158,20 @@ impl Default for Completion {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Suggestions {
-    pub enabled: bool,
     /// From the commands typed before, leaving out those naming a command
     /// or file that is no longer there.
     pub history: bool,
     /// Else the rest of a word that has one completion.
     pub completions: bool,
+    pub color: String,
 }
 
 impl Default for Suggestions {
     fn default() -> Self {
         Self {
-            enabled: true,
             history: true,
             completions: true,
+            color: "dim".to_owned(),
         }
     }
 }
@@ -179,23 +180,30 @@ impl Default for Suggestions {
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Git {
-    /// Show the branch, read from `.git` without running git.
-    pub enabled: bool,
-    /// Also show its state, from `git status`, which runs at each prompt.
-    /// Off by default: a repository's own config can make `git status` run
-    /// commands (`core.fsmonitor`, clean filters).
-    pub status: bool,
+    pub show: GitShow,
     pub color: String,
 }
 
 impl Default for Git {
     fn default() -> Self {
         Self {
-            enabled: true,
-            status: false,
+            show: GitShow::Branch,
             color: "magenta".to_owned(),
         }
     }
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GitShow {
+    /// The branch, read from `.git` without running git.
+    #[default]
+    Branch,
+    /// The branch and its state, from `git status`, which runs at each
+    /// prompt. Not the default: a repository's own config can make
+    /// `git status` run commands (`core.fsmonitor`, clean filters).
+    Status,
+    None,
 }
 
 /// Syntax highlighting of the line being typed, and its colors.
@@ -226,8 +234,6 @@ pub struct Highlight {
     pub error: String,
     /// The bracket matching the one at the cursor.
     pub bracket: String,
-    /// A suggestion from history.
-    pub suggestion: String,
 }
 
 impl Default for Highlight {
@@ -246,7 +252,6 @@ impl Default for Highlight {
             path: style("underline"),
             error: style("bold red"),
             bracket: style("bold reverse"),
-            suggestion: style("dim"),
         }
     }
 }
@@ -282,28 +287,29 @@ pub const TEMPLATE: &str = r#"# swagsh's settings for interactive use. Scripts n
 # italic, underline, reverse), a 256-color number and #rrggbb, separated by
 # spaces: "bold #ff8800".
 
-[banner]
-enabled = true       # the logo and version at startup
-tips = true          # and a tip next to them
+[startup]
+banner = "tip"       # the greeting: "tip" (the logo, the version and a tip),
+                     # "logo" (no tip) or "none"
+run = []             # commands run next, before the first prompt, as if
+                     # typed, such as ["fastfetch"]
 
 [prompt]
-keys = "emacs"       # how the line is edited: "emacs" or "vi"; `set -o vi`
-                     # and `set -o emacs` switch too
 format = ""          # the prompt, written as $PS1 is, with \g for git and \c
                      # for how long the last command took; empty for
                      # swagsh's own. $PS1 comes first when it is set
 newline = true       # swagsh's own prompt: the symbol on a line of its own
 symbol = "❯"         # what swagsh's own prompt ends in
-directory = "bold cyan"
-success = "bold green"  # the symbol after a command that worked
-failure = "bold red"    # and after one that failed
+directory_color = "bold cyan"
+success_color = "bold green"  # the symbol after a command that worked
+failure_color = "bold red"    # and after one that failed
 
 [prompt.git]
-enabled = true       # the branch, inside a repository
-status = false       # and its state: * changed, + staged, ? untracked,
-                     # ↑ ahead, ↓ behind. Runs `git status` at each prompt,
-                     # which can run commands a repository's own config
-                     # names: turn on only if you trust the repos you enter
+show = "branch"      # inside a repository: "branch", "status" (the branch
+                     # and its state: * changed, + staged, ? untracked,
+                     # ↑ ahead, ↓ behind) or "none". "status" runs
+                     # `git status` at each prompt, which can run commands a
+                     # repository's own config names: use it only if you
+                     # trust the repos you enter
 color = "magenta"
 
 [prompt.duration]
@@ -312,6 +318,8 @@ min = 2.0            # if it took at least this many seconds
 color = "yellow"
 
 [editor]
+keys = "emacs"       # how the line is edited: "emacs" or "vi"; `set -o vi`
+                     # and `set -o emacs` switch too
 command = ""         # the program Ctrl-X Ctrl-E (`v` with vi keys) and fc
                      # open, such as "nvim" or "code --wait"; empty for
                      # $VISUAL, then $EDITOR, then vi
@@ -323,10 +331,10 @@ man = true           # complete other programs' options from their man pages
 help = true          # or, with none, from their --help (compiled programs only)
 never_ask = []       # programs not to run for that, such as ["mytool"]
 
-[suggestions]        # the rest of the line, in grey, as you type; Right takes it
-enabled = true
+[suggestions]        # the rest of the line, suggested as you type; Right takes it
 history = true       # from commands typed before, if what they name still exists
 completions = true   # else the rest of a word with only one completion
+color = "dim"
 
 [highlight]
 enabled = true
@@ -341,7 +349,6 @@ comment = "dim"
 path = "underline"   # an argument naming a file that exists
 error = "bold red"   # an unclosed quote, and the like
 bracket = "bold reverse"  # the bracket matching the one at the cursor
-suggestion = "dim"
 
 [history]
 size = 1000          # commands kept; $HISTSIZE overrides it
@@ -494,9 +501,21 @@ impl Config {
         let defaults = Self::default();
         let (p, d) = (&mut self.prompt, &defaults.prompt);
         let mut colors = vec![
-            ("prompt.directory", &mut p.directory, &d.directory),
-            ("prompt.success", &mut p.success, &d.success),
-            ("prompt.failure", &mut p.failure, &d.failure),
+            (
+                "prompt.directory_color",
+                &mut p.directory_color,
+                &d.directory_color,
+            ),
+            (
+                "prompt.success_color",
+                &mut p.success_color,
+                &d.success_color,
+            ),
+            (
+                "prompt.failure_color",
+                &mut p.failure_color,
+                &d.failure_color,
+            ),
             ("prompt.git.color", &mut p.git.color, &d.git.color),
             (
                 "prompt.duration.color",
@@ -504,6 +523,11 @@ impl Config {
                 &d.duration.color,
             ),
         ];
+        colors.push((
+            "suggestions.color",
+            &mut self.suggestions.color,
+            &defaults.suggestions.color,
+        ));
         colors.extend(self.highlight.colors_mut(&defaults.highlight));
         colors
             .into_iter()
@@ -521,7 +545,7 @@ impl Highlight {
     const fn colors_mut<'a>(
         &'a mut self,
         defaults: &'a Self,
-    ) -> [(&'static str, &'a mut String, &'a String); 12] {
+    ) -> [(&'static str, &'a mut String, &'a String); 11] {
         let d = defaults;
         [
             ("highlight.command", &mut self.command, &d.command),
@@ -535,7 +559,6 @@ impl Highlight {
             ("highlight.path", &mut self.path, &d.path),
             ("highlight.error", &mut self.error, &d.error),
             ("highlight.bracket", &mut self.bracket, &d.bracket),
-            ("highlight.suggestion", &mut self.suggestion, &d.suggestion),
         ]
     }
 }

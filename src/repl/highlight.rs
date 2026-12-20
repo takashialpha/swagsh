@@ -532,7 +532,6 @@ pub fn matching(s: &[u8], at: usize) -> Option<usize> {
 /// The styles to draw each kind in, as ANSI sequences.
 pub struct Styles {
     pub styles: [String; 11],
-    pub suggestion: String,
 }
 
 impl Styles {
