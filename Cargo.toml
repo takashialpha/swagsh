@@ -4,7 +4,7 @@ version = "1.0.1"
 edition = "2024"
 # The stable of the day, not a support floor (see rust-toolchain.toml): an
 # older toolchain fails with a clear message. Raise it with the channel.
-rust-version = "1.100"
+rust-version = "1.101"
 description = "A fast, minimal, modern Linux shell. Named after swag, slang for stylish flair."
 authors = ["takashialpha <dev@takashialpha.com>"]
 license = "GPL-3.0-or-later"

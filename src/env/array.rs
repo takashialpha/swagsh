@@ -38,7 +38,7 @@ impl Array {
     }
 
     #[must_use]
-    pub fn len(&self) -> usize {
+    pub const fn len(&self) -> usize {
         match self {
             Self::Indexed(m) => m.len(),
             Self::Assoc(m) => m.len(),
@@ -46,7 +46,7 @@ impl Array {
     }
 
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
