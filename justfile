@@ -2,23 +2,19 @@
 # run and the pipeline check the same thing. `fuzz/` is a separate crate (see
 # fuzz/README.md), hence its own recipes.
 
+# the supported target that is not the usual host: 32-bit, statically linked
+i686 := "i686-unknown-linux-musl"
+
 # list what there is to run
 default:
     @just --list --unsorted
 
 # build the shell; TARGET is optional (e.g. x86_64-unknown-linux-gnu)
 build target="":
-    #!/bin/sh
-    set -eu
-    # The release workflow passes a target triple; a local build does not.
-    if [ -n "{{ target }}" ]; then
-        cargo build --release --target "{{ target }}"
-    else
-        cargo build --release
-    fi
+    cargo build --release {{ if target == "" { "" } else { "--target " + target } }}
 
 # everything CI runs
-check: fmt lint test boundaries deps fuzz-build
+check: fmt lint (lint i686) test (test i686) boundaries deps fuzz-build
 
 # time swagsh against bash and dash; NAMES picks workloads from bench/
 bench *names: build
@@ -32,19 +28,19 @@ bench-scaling: build
 fmt:
     cargo fmt --all -- --check
 
-# lint with the crate's own strict lint set
-lint:
-    cargo clippy --all-targets -- -D warnings
+# lint with the crate's own strict lint set; TARGET is optional
+lint target="":
+    cargo clippy --all-targets {{ if target == "" { "" } else { "--target " + target } }} -- -D warnings
 
-# run the test suite (doctests only today)
-test:
-    cargo test --verbose
+# run the test suite; TARGET is optional, and must be one this machine can run
+test target="":
+    cargo test --verbose {{ if target == "" { "" } else { "--target " + target } }}
 
 # check for unused dependencies
 deps:
     cargo shear
 
-# keep unsafe code (libc, raw fds, unchecked std calls) inside src/sys.rs
+# keep unsafe code inside src/sys.rs, and interactive features out of scripts' way
 boundaries:
     #!/bin/sh
     set -eu
@@ -54,6 +50,18 @@ boundaries:
         src --include='*.rs' | grep -v ': *//' | grep -v '^src/sys\.rs:' || true)
     if [ -n "$stray" ]; then
         echo "error: unsafe code outside src/sys.rs:" >&2
+        echo "$stray" | sed 's/^/  /' >&2
+        exit 1
+    fi
+    # The interpreter must not reach the interactive layer or the startup
+    # files, nor what colors its output reach the interpreter.
+    stray=$( {
+        grep -rnE '\b(repl|startup)::' src --include='*.rs' \
+            | grep -vE '^src/(repl/.*|repl|startup|main|tests)\.rs:'
+        grep -nE '\b(eval|builtins|repl)::' src/paint.rs src/env.rs
+    } | grep -v ': *//' || true)
+    if [ -n "$stray" ]; then
+        echo "error: a lower layer uses a higher one:" >&2
         echo "$stray" | sed 's/^/  /' >&2
         exit 1
     fi

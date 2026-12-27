@@ -4,7 +4,7 @@
 //! It needs no variable values, so the parser does it on each word's lexed
 //! text, leaving quotes and expansions alone.
 
-use crate::lexer::{QUOTE_END, QUOTE_START, quoted_end};
+use crate::lexer::{QUOTE_END, QUOTE_START, Scanner};
 
 /// The most words, and bytes in them, one word may expand to. Brace
 /// expansion grows as the product of a word's brace expressions, so a short
@@ -77,9 +77,10 @@ fn first_brace(raw: &str, from: usize) -> Option<(usize, usize, Vec<String>)> {
 fn brace_pairs(bytes: &[u8], from: usize) -> Vec<(usize, usize)> {
     let mut pairs = Vec::new();
     let mut open = Vec::new();
+    let mut scan = Scanner::new(bytes);
     let mut i = from;
     while i < bytes.len() {
-        if let Some(next) = skip_opaque(bytes, i) {
+        if let Some(next) = skip_opaque(bytes, &mut scan, i) {
             i = next;
             continue;
         }
@@ -100,7 +101,7 @@ fn brace_pairs(bytes: &[u8], from: usize) -> Vec<(usize, usize)> {
 
 /// Skips the quoted text or expansion starting at `bytes[i]`, returning
 /// the offset just past it, or `None` if nothing starts there.
-fn skip_opaque(bytes: &[u8], i: usize) -> Option<usize> {
+fn skip_opaque(bytes: &[u8], scan: &mut Scanner<'_>, i: usize) -> Option<usize> {
     let mut j = i;
     match bytes[i] {
         b'\\' => Some((i + 2).min(bytes.len())),
@@ -110,9 +111,9 @@ fn skip_opaque(bytes: &[u8], i: usize) -> Option<usize> {
             }
             Some((j + 1).min(bytes.len()))
         }
-        b'"' | b'`' => Some(quoted_end(bytes, i).unwrap_or(bytes.len())),
+        b'"' | b'`' => Some(scan.quoted(i, false).unwrap_or(bytes.len())),
         b'$' if matches!(bytes.get(i + 1), Some(b'{' | b'(')) => {
-            Some(quoted_end(bytes, i).unwrap_or(bytes.len()))
+            Some(scan.quoted(i, false).unwrap_or(bytes.len()))
         }
         _ => None,
     }
@@ -122,10 +123,11 @@ fn skip_opaque(bytes: &[u8], i: usize) -> Option<usize> {
 fn top_level_commas(inner: &str) -> Vec<usize> {
     let bytes = inner.as_bytes();
     let mut commas = Vec::new();
+    let mut scan = Scanner::new(bytes);
     let mut depth = 0usize;
     let mut i = 0;
     while i < bytes.len() {
-        if let Some(next) = skip_opaque(bytes, i) {
+        if let Some(next) = skip_opaque(bytes, &mut scan, i) {
             i = next;
             continue;
         }

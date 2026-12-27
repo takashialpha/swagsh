@@ -3,3 +3,5 @@
 # `rust-version` in Cargo.toml follows it.
 channel = "stable"
 components = ["rustfmt", "clippy"]
+# The supported targets besides the host's (see "Supported targets" in the README).
+targets = ["i686-unknown-linux-musl"]

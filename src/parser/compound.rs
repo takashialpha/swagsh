@@ -61,8 +61,16 @@ impl Parser<'_> {
             }
         };
 
+        self.check_loop_name(&var)?;
         let (items, body) = self.parse_for_rest()?;
         Ok(Command::For(Box::new(ForClause { var, items, body })))
+    }
+
+    fn check_loop_name(&self, name: &str) -> ParseResult<()> {
+        if crate::expand::is_name(name) {
+            return Ok(());
+        }
+        Err(self.err("a loop variable must be a plain name"))
     }
 
     /// What follows a `for` or `select` loop's name: `in words` if there,
@@ -268,6 +276,7 @@ impl Parser<'_> {
         let Token::Word(var) = self.take() else {
             return Err(self.err("expected a name after `select`"));
         };
+        self.check_loop_name(&var)?;
         let (items, body) = self.parse_for_rest()?;
         Ok(Command::Select(Box::new(ForClause { var, items, body })))
     }

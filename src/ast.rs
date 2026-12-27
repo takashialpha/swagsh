@@ -316,6 +316,8 @@ impl Program {
         if self.body.len() == 1 && self.body[0].items.len() == 1 && !self.body[0].is_async {
             let mut pl = self.body.swap_remove(0).items.swap_remove(0).command;
             if pl.commands.len() == 1
+                && !pl.negated
+                && pl.timed.is_none()
                 && let Some(cmd) = pl.commands.pop()
             {
                 return cmd;

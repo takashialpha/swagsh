@@ -271,7 +271,7 @@ impl Shell {
                 Expansion::One(s) => vec![s],
                 Expansion::List { items, .. } => items,
             } {
-                items.push(crate::prompt::expand_prompt(self, &item));
+                items.push(self.expand_prompt(&item));
             }
             return Ok(if list {
                 Expansion::List { items, star }
@@ -839,7 +839,7 @@ fn expansion_end(s: &str, i: usize) -> Option<usize> {
         return None;
     }
     match bytes.get(i + 1)? {
-        b'(' | b'{' => crate::lexer::quoted_end(bytes, i),
+        b'(' | b'{' => crate::lexer::Scanner::new(bytes).quoted(i, false),
         b'@' | b'*' | b'#' | b'?' | b'$' | b'!' | b'-' | b'0'..=b'9' => Some(i + 2),
         b if b.is_ascii_alphabetic() || *b == b'_' => {
             let len = bytes[i + 1..]

@@ -36,7 +36,7 @@ pub const STYLES: Styles = Styles::styled()
 /// terminal, and `$NO_COLOR` is unset.
 #[must_use]
 pub fn color(shell: &Shell) -> bool {
-    crate::paint::stdout(shell)
+    crate::paint::stdout(&shell.env)
 }
 
 /// `text` in `style`.

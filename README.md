@@ -148,6 +148,23 @@ just build   # binary at target/release/swagsh
 
 Build with the latest stable Rust: swagsh tracks the stable channel rather than supporting a minimum version, and uses new language features as they land. If cargo reports your toolchain is too old, run `rustup update stable`.
 
+### Supported targets
+
+| Target | Release archive | |
+|:---|:---|:---|
+| `x86_64-unknown-linux-gnu` | `x86_64-linux` | |
+| `i686-unknown-linux-musl` | `i686-linux-musl` | 32-bit, one static binary that needs nothing else installed: for small or emulated machines |
+
+CI tests and lints both, and every release has an archive of each. The second
+needs no C toolchain, only `rustup target add i686-unknown-linux-musl`; in a
+checkout, `just build i686-unknown-linux-musl` does the rest. `cargo install`
+does not read the checkout's settings, so tell it which linker to use:
+
+```sh
+CARGO_TARGET_I686_UNKNOWN_LINUX_MUSL_LINKER=rust-lld \
+    cargo install swagsh --target i686-unknown-linux-musl
+```
+
 ---
 
 ## Compatibility notes
@@ -346,7 +363,8 @@ local run and a green pipeline cannot mean two different things. `just` on its
 own lists what there is; `just check` is the whole gate:
 
 ```sh
-just check          # fmt + lint + test + boundaries + deps + fuzz-build
+just check          # fmt, lint and test on both targets, boundaries, deps, fuzz-build
+just test i686-unknown-linux-musl  # one step, on one target
 just bench          # time swagsh against bash and dash (needs hyperfine)
 just bench-scaling  # fail if a common idiom grows faster than linearly
 just fuzz parse     # fuzz one target (needs nightly and cargo-fuzz)
@@ -356,14 +374,15 @@ just clean          # target/, and the corpus/artifacts cargo does not own
 ### Interactive features stay interactive
 
 Highlighting, completion, the banner and the configuration file must never
-change how a script runs, or how fast. They live in `src/repl/` and
-`src/prompt.rs`, which only an interactive shell reaches (apart from
-sourcing the startup files). Outside them, swagsh's own output (errors, job
+change how a script runs, or how fast. They live in `src/repl.rs` and
+`src/repl/`, which use the interpreter and which only `main` starts. The
+interpreter never uses them, nor `src/startup.rs`, which sources the startup
+files: `just boundaries` fails if it does. What both need sits lower:
+`src/eval/prompt.rs` expands prompt escapes (for `${x@P}` and `$PS4` too),
+and `src/paint.rs` decides on color. swagsh's own output (errors, job
 states, `set -o` and `shopt` listings, help pages) is colored only through
-`src/paint.rs` and the help page styles, and only when it goes to a
-terminal with `$NO_COLOR` unset, so what a script pipes or captures stays
-plain text. Nothing enforces this at the type level, so keep it in mind
-when touching those modules.
+that and the help page styles, and only when it goes to a terminal with
+`$NO_COLOR` unset, so what a script pipes or captures stays plain text.
 
 ### One module owns the unsafe
 

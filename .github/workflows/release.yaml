@@ -14,12 +14,21 @@ env:
 
 jobs:
   build:
+    name: Build ${{ matrix.target }}
     runs-on: ubuntu-latest
 
+    strategy:
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            platform: x86_64-linux
+          - target: i686-unknown-linux-musl
+            platform: i686-linux-musl
+
     env:
-      target: x86_64-unknown-linux-gnu
-      artifact_name: swagsh-x86_64-unknown-linux-gnu
-      archive_name: swagsh-${{ github.ref_name }}-x86_64-linux.tar.gz
+      target: ${{ matrix.target }}
+      artifact_name: swagsh-${{ matrix.target }}
+      archive_name: swagsh-${{ github.ref_name }}-${{ matrix.platform }}.tar.gz
 
     steps:
       - name: Checkout code
@@ -60,10 +69,11 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Download built archive
+      - name: Download built archives
         uses: actions/download-artifact@v8
         with:
-          name: swagsh-x86_64-unknown-linux-gnu
+          pattern: swagsh-*
+          merge-multiple: true
           path: artifacts
 
       - name: Create draft GitHub Release
@@ -73,5 +83,7 @@ jobs:
           name: swagsh ${{ github.ref_name }}
           draft: true
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             artifacts/swagsh-${{ github.ref_name }}-x86_64-linux.tar.gz
+            artifacts/swagsh-${{ github.ref_name }}-i686-linux-musl.tar.gz

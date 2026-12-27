@@ -802,6 +802,7 @@ pub fn is_name(s: &str) -> bool {
 #[must_use]
 pub fn find_unnested(s: &str, stop: impl Fn(char) -> bool) -> Option<usize> {
     let mut depth = 0usize;
+    let mut scan = crate::lexer::Scanner::new(s.as_bytes());
     let mut chars = s.char_indices().peekable();
     let mut dquote = false;
     while let Some((i, c)) = chars.next() {
@@ -820,7 +821,7 @@ pub fn find_unnested(s: &str, stop: impl Fn(char) -> bool) -> Option<usize> {
             // A substitution's source may hold bytes that read as quote markers
             // here, or a `"`, so it is skipped whole, as the lexer reads it.
             _ if c == '`' || (c == '$' && s[i + 1..].starts_with(['(', '{'])) => {
-                let end = crate::lexer::quoted_end(s.as_bytes(), i)?;
+                let end = scan.quoted(i, false)?;
                 while chars.next_if(|&(j, _)| j < end).is_some() {}
             }
             // Quoted text neither stops the search nor nests.

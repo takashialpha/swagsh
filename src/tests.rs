@@ -433,6 +433,60 @@ mod unparse {
         );
     }
 
+    // `coproc name` is only for a compound command, and a function's own
+    // name would be taken for the coprocess's.
+    #[test]
+    fn coproc_names_only_what_can_have_one() {
+        for (src, printed) in [
+            ("coproc { a; }", "coproc COPROC { \n        a\n    }"),
+            ("coproc [[ a ]]", "coproc [[ a ]]"),
+            (
+                "coproc function g { a; }",
+                "coproc function g () \n    { \n        a\n    }",
+            ),
+            ("coproc >x a while", "coproc a 'while' >x"),
+        ] {
+            assert_eq!(
+                round_trip(src),
+                Some(format!("f () \n{{ \n    {printed}\n}}"))
+            );
+        }
+    }
+
+    // Redirections are printed last, which can put a word where it would be
+    // read as something else.
+    #[test]
+    fn words_after_a_redirection_stay_words() {
+        for (src, printed) in [
+            ("time >x -p", "time '-p' >x"),
+            ("[[ !< a ]]", "[[ '!' < a ]]"),
+            ("[[ ]]< a ]]", "[[ ']]' < a ]]"),
+        ] {
+            assert_eq!(
+                round_trip(src),
+                Some(format!("f () \n{{ \n    {printed}\n}}"))
+            );
+        }
+    }
+
+    // The parentheses of a regular expression still group when a blank
+    // beside them has to be quoted.
+    #[test]
+    fn regex_groups_stay_unquoted() {
+        assert_eq!(
+            round_trip("[[ $x =~ ^(a b|c)$ ]]").as_deref(),
+            Some("f () \n{ \n    [[ ${x} =~ ^(a' 'b|c)$ ]]\n}")
+        );
+        let src = r#"f() { [[ $1 =~ ^(a b|c)$ ]]; }; eval "$(declare -f f)"; f "a b"; a=$?"#;
+        assert_eq!(super::var(src, "a"), "0");
+    }
+
+    #[test]
+    fn nested_subscripts_print_in_linear_time() {
+        let src = format!("{}1{}", "a[$(".repeat(40), ")]=2".repeat(40));
+        assert!(round_trip(&src).is_some());
+    }
+
     // A brace word prints as the lexer read it, whatever follows a `$` or
     // `}` in it, so the text the braces leave is what was written. Only
     // `$"..."` changes, to the `"..."` it is read as.
@@ -1524,9 +1578,11 @@ mod bash_details {
 
     #[test]
     fn no_color_for_dumb_terminals() {
-        assert!(crate::paint::refused(&run("TERM=dumb")));
-        assert!(crate::paint::refused(&run("TERM=xterm NO_COLOR=1")));
-        assert!(!crate::paint::refused(&run("TERM=xterm; unset NO_COLOR")));
+        assert!(crate::paint::refused(&run("TERM=dumb").env));
+        assert!(crate::paint::refused(&run("TERM=xterm NO_COLOR=1").env));
+        assert!(!crate::paint::refused(
+            &run("TERM=xterm; unset NO_COLOR").env
+        ));
     }
 
     #[test]
@@ -2833,4 +2889,319 @@ mod terminal {
             assert_eq!(lines, [">outer", ">inner"]);
         }
     }
+}
+
+/// Finding where a `$(...)` ends without parsing it.
+mod scanning {
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    use super::var;
+    use crate::lexer::dollar_paren_len;
+    use crate::parser::{Aliases, parse, parse_with_aliases};
+
+    /// Whether `src`, if it is a whole script, is measured whole as the
+    /// inside of a `$(...)`.
+    fn measured_whole(src: &str) -> bool {
+        let no_aliases = Rc::new(Aliases::default());
+        if parse_with_aliases(src, no_aliases).is_err() {
+            return true;
+        }
+        // The blank keeps `((` from starting a `$((`.
+        let text = format!(" {src}\n) ) ] }} ' \" `\n)");
+        dollar_paren_len(text.as_bytes()) == Some(src.len() + 2)
+    }
+
+    #[test]
+    fn a_substitution_ends_where_its_script_does() {
+        let pieces = [
+            " ",
+            " ",
+            " ",
+            " ",
+            "\n",
+            ";",
+            "&&",
+            "|",
+            "&",
+            "(",
+            ")",
+            "((",
+            "))",
+            "{ ",
+            "}",
+            "<<",
+            "a",
+            "x=",
+            "a[",
+            "]",
+            "]=",
+            "=(",
+            "[1<<2]=",
+            "#",
+            "@(",
+            "!(#",
+            "*",
+            "$",
+            "$((",
+            "$(",
+            "${x",
+            "\\\n",
+            "\\",
+            "'",
+            "\"",
+            "`",
+            "[[ ",
+            " ]]",
+            " =~ ",
+            "(#|;)",
+            "(a|b)",
+            "!",
+            "case ",
+            " in ",
+            " esac",
+            ";; ",
+            "a) ",
+            "(case) ",
+            "for ",
+            "for i ",
+            "do ",
+            " done",
+            "((i=1<<2;;)) ",
+            "if ",
+            " then ",
+            " fi",
+            "while ",
+            "time ",
+            "-p ",
+            "coproc ",
+            "f() ",
+            "function f ",
+            "<(",
+            ">",
+            "2>&1",
+            "&>",
+            "<<<",
+            "<<E\n)\nE\n",
+            "<",
+            "\r",
+            "case a in ",
+            "[[ a =~ ",
+            "x=(",
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % n as u64).unwrap_or(0)
+        };
+        for _ in 0..300_000 {
+            let src: String = (0..=next(9)).map(|_| pieces[next(pieces.len())]).collect();
+            assert!(measured_whole(&src), "{src:?}");
+        }
+    }
+
+    // Each has text that would end the substitution early, or never, read
+    // by the rules of another construct: a `#` as a comment, a `<<` as a
+    // here-document, a `case` as a reserved word.
+    #[test]
+    fn constructs_in_a_substitution_keep_their_own_rules() {
+        for (src, want) in [
+            ("x=$(set -f; echo !(#*))", "!(#*)"),
+            ("x=$(a[1<<2]=5; echo ${a[4]}\n)", "5"),
+            ("x=$(a=([1<<2]=q); echo ${a[4]}\n)", "q"),
+            ("x=$(a=(\ncase\nin\n); echo ${#a[@]})", "2"),
+            ("x=$(for ((i=1<<2; i<6; i++)); do echo -n $i\ndone)", "45"),
+            ("x=$([[ '#a' =~ ^(#|;) ]] && echo yes)", "yes"),
+            ("x=$([[ ab =~ `echo a b | tr -d ' '` ]] && echo yes)", "yes"),
+            ("x=$(case b in a) ;; case) ;; b) echo B;; esac)", "B"),
+            ("x=$(case b in (case) ;; (b) echo B;; esac)", "B"),
+            ("x=$(for i do case a in a) ;; esac; done; echo k)", "k"),
+        ] {
+            assert_eq!(var(src, "x"), want, "{src}");
+        }
+    }
+
+    #[test]
+    fn a_reserved_word_after_an_assignment_is_the_command() {
+        assert!(parse("a=1 done b=(c)").is_err());
+        assert!(parse("a=1 b=(c) done").is_ok());
+    }
+
+    // A `$((` that is no command is read twice. Nested, or one after
+    // another, that must not double the work each time.
+    #[test]
+    fn unclosed_arithmetic_is_measured_in_one_pass() {
+        let start = Instant::now();
+        for src in [
+            "[$([$&([\x01$((\0[${()".repeat(100),
+            "$((k$((o$(($((R$(($".repeat(200),
+            "$((".repeat(100_000),
+            "\"${".repeat(100_000),
+            "a[$(".repeat(100_000),
+        ] {
+            assert!(parse(&format!("echo {src}")).is_err());
+            assert!(crate::expand::eval_arith(&format!("a[{src}")).is_err());
+        }
+        assert!(start.elapsed() < Duration::from_secs(20));
+    }
+}
+
+/// Commands run in a forked stage behave as they do in the shell itself.
+mod forked_stages {
+    use super::var;
+
+    fn check(cases: &[(&str, &str)]) {
+        for (src, want) in cases {
+            assert_eq!(var(&format!("x=$({src})"), "x"), *want, "{src}");
+        }
+    }
+
+    #[test]
+    fn functions_have_their_scope() {
+        check(&[
+            (
+                "f() { local fsv=1; echo $fsv $#; }; f a b | cat; echo [$fsv]",
+                "1 2\n[]",
+            ),
+            ("f() { local v=1; echo $v; }; f & wait", "1"),
+            ("f() { g; }; g() { echo ${FUNCNAME[*]}; }; f | cat", "g f"),
+            ("f() { trap 'echo r' RETURN; }; f | cat", "r"),
+            ("f() { echo $v; local v; echo $v; }; v=7 f | cat", "7\n7"),
+        ]);
+    }
+
+    #[test]
+    fn an_assignment_has_its_substitutions_status() {
+        check(&[
+            ("v=$(exit 3) | :; echo ${PIPESTATUS[0]}", "3"),
+            ("v=$(exit 3) & wait $!; echo $?", "3"),
+        ]);
+    }
+
+    #[test]
+    fn a_substitution_keeps_its_negation() {
+        check(&[
+            ("v=$(! true); echo $?", "1"),
+            ("v=$(! false); echo $?", "0"),
+        ]);
+    }
+
+    #[test]
+    fn a_substitution_is_one_subshell() {
+        check(&[
+            ("echo $BASH_SUBSHELL", "1"),
+            ("echo $(:; echo $BASH_SUBSHELL)", "2"),
+            ("cat <(:; echo $BASH_SUBSHELL)", "2"),
+        ]);
+    }
+
+    #[test]
+    fn debug_traps_run_before_each_stage() {
+        check(&[("trap 'echo d >&2' DEBUG; { : | :; } 2>&1", "d\nd")]);
+    }
+}
+
+/// What `set -e` and the `ERR` trap make of a compound command's status.
+mod compound_failures {
+    use super::var;
+
+    fn output(src: &str) -> String {
+        var(&format!("x=$({src})"), "x")
+    }
+
+    #[test]
+    fn a_failure_tested_inside_does_not_count_outside() {
+        for src in [
+            "{ false && :; }",
+            "if :; then false && :; fi",
+            "for i in 1; do false && :; done",
+            "case a in a) false && :;; esac",
+            "{ { false && :; }; } >/dev/null",
+            "time { false && :; } 2>/dev/null",
+        ] {
+            let ran = output(&format!("trap 'echo err' ERR; set -e; {src}\necho after"));
+            assert_eq!(ran, "after", "{src}");
+        }
+    }
+
+    #[test]
+    fn a_failure_counts_once() {
+        for src in [
+            "{ { false; }; }",
+            "if :; then false; fi",
+            "for i in 1; do (exit 2); done",
+            "(false && :)",
+            "{ ((0)); }",
+            "f() { false && :; }; f",
+            "{ :; } </nope/x",
+            "{ { :; } </nope/x; }",
+        ] {
+            let ran = output(&format!("trap 'echo err' ERR; {{ {src}\n}} 2>/dev/null"));
+            assert_eq!(ran, "err", "{src}");
+            let ran = output(&format!("set -e; {{ {src}\n}} 2>/dev/null; echo after"));
+            assert_eq!(ran, "", "{src}");
+        }
+    }
+
+    #[test]
+    fn errtrace_reaches_a_lone_command_in_a_substitution() {
+        assert_eq!(output("set -E; trap 'echo err' ERR; echo $(false)"), "err");
+    }
+}
+
+#[test]
+fn a_local_of_a_prefix_assignment_starts_with_its_value() {
+    let src = "x=$(f() { local v; printf [$v]; v=8; }; unset v; v=7 f; printf [$v]; export v=6; f; v=5 f; printf [$v])";
+    assert_eq!(var(src, "x"), "[7][][][5][6]");
+}
+
+#[test]
+fn a_prefix_assignment_to_exec_is_undone() {
+    assert_eq!(var("x=$(unset v; v=7 exec 2>&1; echo [$v])", "x"), "[]");
+}
+
+#[test]
+fn a_loop_variable_is_a_plain_name() {
+    use crate::parser::parse;
+    for name in ["1x", "a.b", "$x", "\"a\"", "<(:)", "a[1]"] {
+        assert!(
+            parse(&format!("for {name} in a; do :; done")).is_err(),
+            "{name}"
+        );
+        assert!(
+            parse(&format!("select {name} in a; do :; done")).is_err(),
+            "{name}"
+        );
+    }
+    assert!(parse("for if in a; do :; done").is_ok());
+}
+
+#[test]
+fn times_past_2038_are_formatted() {
+    let src = "x=$(TZ=UTC printf '%(%Y-%m-%d)T' 4102444800)";
+    assert_eq!(var(src, "x"), "2100-01-01");
+}
+
+#[test]
+fn a_dollar_before_quoted_text_in_a_pattern_stays_apart() {
+    for (cond, printed) in [
+        ("a =~ $\\&", "$\\&"),
+        ("a =~ $\\ b", "$\\ b"),
+        ("a =~ a$\\'b", "a$\\'b"),
+        ("a =~ ($\n)", "('$\n')"),
+        ("a =~ ^a$", "^a$"),
+    ] {
+        let src = format!("f() {{ [[ {cond} ]]; }}; x=$(declare -f f)");
+        let once = var(&src, "x");
+        assert!(once.contains(&format!("=~ {printed} ]]")), "{once}");
+        assert_eq!(var(&format!("{once}\nx=$(declare -f f)"), "x"), once);
+    }
+}
+
+#[test]
+fn a_new_timezone_is_used_at_once() {
+    let src = "x=$(export TZ=UTC; printf '%(%H)T ' 0; TZ=JST-9; printf '%(%H)T ' 0; TZ=UTC printf '%(%H)T' 0)";
+    assert_eq!(var(src, "x"), "00 09 00");
 }

@@ -347,6 +347,21 @@ impl Shell {
         })
     }
 
+    /// Runs the body of a substitution in the process forked for it, and
+    /// exits. A list of commands runs here, not in a subshell of its own.
+    fn run_substitution(&mut self, cmd: &Command) -> ! {
+        let result = match cmd {
+            Command::Group(group) => self.run_list(&group.body),
+            other => self.run_command(other),
+        };
+        let status = result.unwrap_or_else(super::status_of_unwinding);
+        if !matches!(cmd, Command::Group(_)) && !super::compound::checks_itself(cmd) {
+            let negated = matches!(cmd, Command::Pipeline(p) if p.negated);
+            self.check_errexit(status, negated);
+        }
+        self.exit(status.0)
+    }
+
     fn expand_cmd_sub(&mut self, cmd: &Command) -> Result<String> {
         let (read_fd, write_fd) = raw_pipe()?;
         self.reap_exited();
@@ -364,11 +379,7 @@ impl Shell {
                 if !self.shopt.inherit_errexit {
                     self.errexit = false;
                 }
-                let status = match self.run_command(cmd) {
-                    Ok(s) => s,
-                    Err(e) => super::status_of_unwinding(e),
-                };
-                self.exit(status.0);
+                self.run_substitution(cmd);
             }
             Fork::ParentOf(child) => {
                 close_raw(write_fd);
@@ -440,11 +451,7 @@ impl Shell {
                 let _ = dup2_raw(theirs, target);
                 close_raw(theirs);
                 self.reset_traps_for_subshell();
-                let status = match self.run_command(cmd) {
-                    Ok(s) => s,
-                    Err(e) => super::status_of_unwinding(e),
-                };
-                self.exit(status.0);
+                self.run_substitution(cmd);
             }
             Fork::ParentOf(child) => {
                 close_raw(theirs);

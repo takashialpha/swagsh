@@ -3,6 +3,10 @@ use std::fmt;
 
 use rustc_hash::{FxBuildHasher, FxHashMap};
 
+pub use scan::Scanner;
+
+mod scan;
+
 // Bytes from 0x80 up are part of a multi-byte UTF-8 character.
 const UTF8_CONT_START: u8 = 0x80;
 const UTF8_CONT_END: u8 = 0xBF;
@@ -200,10 +204,11 @@ pub struct Lexer<'src> {
     /// [`Lexer::heredoc_ran_out`] instead of with a warning.
     hold_unterminated: bool,
     heredoc_ran_out: bool,
-    /// What [`subscript_close`] gives from each offset just past a `[`
+    /// What [`Scanner::subscript`] gives from each offset just past a `[`
     /// that an earlier scan crossed, sorted by offset: without it, a line
     /// of `name[` words is scanned to its end once per word.
     subscript_closes: Vec<(usize, Option<usize>)>,
+    scan: Scanner<'src>,
 }
 
 impl<'src> Lexer<'src> {
@@ -222,6 +227,7 @@ impl<'src> Lexer<'src> {
             hold_unterminated: false,
             heredoc_ran_out: false,
             subscript_closes: Vec::new(),
+            scan: Scanner::new(src.as_bytes()),
         }
     }
 
@@ -484,12 +490,12 @@ impl<'src> Lexer<'src> {
     /// The rest of a `$(...)`, after its `(`. In a word (`marked`), marker
     /// bytes in it are escaped (see [`push_source`]).
     fn lex_cmd_sub(&mut self, buf: &mut String, marked: bool) -> Result<(), LexError> {
-        let Some(len) = dollar_paren_len(&self.src[self.pos..]) else {
+        let Some(close) = self.scan.dollar_paren(self.pos) else {
             while self.advance().is_some() {}
             return Err(self.err_incomplete("unterminated command substitution"));
         };
         let start = self.pos;
-        for _ in 0..=len {
+        while self.pos <= close {
             self.advance();
         }
         buf.push_str("$(");
@@ -507,12 +513,12 @@ impl<'src> Lexer<'src> {
         in_dquotes: bool,
         marked: bool,
     ) -> Result<(), LexError> {
-        let Some(len) = param_len(&self.src[self.pos..], in_dquotes) else {
+        let Some(close) = self.scan.braces(self.pos, in_dquotes) else {
             while self.advance().is_some() {}
             return Err(self.err_incomplete("unterminated parameter expansion"));
         };
         let start = self.pos;
-        for _ in 0..=len {
+        while self.pos <= close {
             self.advance();
         }
         buf.push_str("${");
@@ -893,9 +899,7 @@ impl<'src> Lexer<'src> {
             }
         }
         let after = |n: usize| self.src.get(self.pos + n).copied();
-        let ends = |b: Option<u8>| {
-            b.is_none_or(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b')'))
-        };
+        let ends = |b: Option<u8>| b.is_none_or(ends_cond_word);
         let (token, len) = match self.peek() {
             None => return Err(self.err_incomplete("unterminated `[[`")),
             Some(b']') if after(1) == Some(b']') && ends(after(2)) => (CondToken::End, 2),
@@ -924,9 +928,7 @@ impl<'src> Lexer<'src> {
     /// The right side of `=~` inside `[[ ... ]]`: one word, in which `(`,
     /// `)` and `|` belong to the regular expression.
     pub fn cond_regex(&mut self) -> Result<String, LexError> {
-        while matches!(self.peek(), Some(b' ' | b'\t')) {
-            self.advance();
-        }
+        self.skip_whitespace();
         let mut buf = String::new();
         let mut depth = 0usize;
         while let Some(b) = self.peek() {
@@ -945,11 +947,21 @@ impl<'src> Lexer<'src> {
                     self.lex_double_quoted(&mut buf, true)?;
                     continue;
                 }
+                b'`' => {
+                    self.advance();
+                    self.lex_backtick(&mut buf)?;
+                    continue;
+                }
                 b'$' if self.peek2() != Some(b')')
                     && self.peek2().is_some_and(|n| !n.is_ascii_whitespace()) =>
                 {
                     self.advance();
                     self.lex_dollar(&mut buf)?;
+                    continue;
+                }
+                b'\\' if self.peek2() == Some(b'\n') => {
+                    self.advance();
+                    self.advance();
                     continue;
                 }
                 b'\\' => {
@@ -1043,18 +1055,7 @@ impl<'src> Lexer<'src> {
     /// starts. `None` if the parentheses close some other way, as in the
     /// nested subshells `((cd /tmp) && ls)`.
     fn arith_command_end(&self) -> Option<usize> {
-        let mut depth = 0usize;
-        let mut i = self.pos + 2;
-        while let Some(&b) = self.src.get(i) {
-            match b {
-                b'(' => depth += 1,
-                b')' if depth > 0 => depth -= 1,
-                b')' => return (self.src.get(i + 1) == Some(&b')')).then_some(i),
-                _ => {}
-            }
-            i += 1;
-        }
-        None
+        scan::arith_end(self.src, self.pos + 2).map(|end| end - 2)
     }
 
     /// What follows a `$` in a word: `$'...'`, `$(...)`, `${...}`, or a
@@ -1200,15 +1201,12 @@ impl<'src> Lexer<'src> {
             // Behind the lexer: only a rewind asks there, and scans again.
             let passed = self.subscript_closes.partition_point(|&(i, _)| i < start);
             self.subscript_closes.drain(..passed);
-            let close = subscript_close_noting(self.src, start, &mut self.subscript_closes);
+            let close = self.scan.subscript(start, &mut self.subscript_closes);
             self.subscript_closes.sort_unstable_by_key(|&(i, _)| i);
             self.subscript_closes.dedup_by_key(|&mut (i, _)| i);
             close
         };
-        close.is_some_and(|close| {
-            let rest = &self.src[close + 1..];
-            rest.starts_with(b"=") || rest.starts_with(b"+=")
-        })
+        close.is_some_and(|close| scan::assigns(&self.src[close + 1..]))
     }
 
     /// The items of an array assignment, from its `(` to its `)`. They may
@@ -1384,6 +1382,10 @@ fn keyword_or_word(buf: String) -> Token {
         "case" => Token::Case,
         "esac" => Token::Esac,
         "function" => Token::Function,
+        // Followed by a line continuation, so not seen to stand alone.
+        "{" => Token::LBrace,
+        "}" => Token::RBrace,
+        "!" => Token::Bang,
         _ => Token::Word(buf),
     }
 }
@@ -1402,6 +1404,11 @@ const fn ends_word(b: u8) -> bool {
         b,
         b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>'
     )
+}
+
+/// What may follow a `]]`, or a `!` inside `[[ ]]`.
+const fn ends_cond_word(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b')')
 }
 
 /// A word so far ending in one of `? * + @ !` (not a `$?`, `$*`, ... before
@@ -1429,322 +1436,6 @@ fn escape_markers(buf: &mut String, from: usize, to: usize) {
         }
     }
     buf.replace_range(from..to, &escaped);
-}
-
-/// Where a `case` inside a command substitution is, for [`cmd_sub_len`].
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CaseState {
-    /// Between `case` and `in`.
-    Subject,
-    /// In a pattern list, with this many `(` of an extended pattern open.
-    Pattern(usize),
-    /// In the commands of a case item.
-    Body,
-}
-
-/// The reserved words that `case` statements in a command substitution
-/// are told apart by, so that the `)` ending a pattern is not taken for
-/// the substitution's own.
-#[derive(Default)]
-struct CaseTracker {
-    cases: Vec<CaseState>,
-    /// At the start of a command, where `case` and `esac` are reserved.
-    command_start: bool,
-    /// At the start of a pattern, where `(` is optional and `esac` can end
-    /// the `case`.
-    pattern_start: bool,
-}
-
-impl CaseTracker {
-    fn in_pattern(&self) -> bool {
-        matches!(self.cases.last(), Some(CaseState::Pattern(_)))
-    }
-
-    /// A newline, `&` or `|`.
-    fn separator(&mut self) {
-        self.command_start = true;
-        self.pattern_start = self.in_pattern();
-    }
-
-    /// A `;`, or with `ends_item` a `;;`, `;&` or `;;&`.
-    fn semicolon(&mut self, ends_item: bool) {
-        if ends_item && self.cases.last() == Some(&CaseState::Body) {
-            self.cases.pop();
-            self.cases.push(CaseState::Pattern(0));
-            self.pattern_start = true;
-        }
-        self.command_start = true;
-    }
-
-    /// A `(`. False when it belongs to a pattern rather than nesting.
-    fn open_paren(&mut self) -> bool {
-        let start = std::mem::take(&mut self.pattern_start);
-        self.command_start = true;
-        match self.cases.last_mut() {
-            Some(CaseState::Pattern(open)) => {
-                if !start {
-                    *open += 1;
-                }
-                false
-            }
-            _ => true,
-        }
-    }
-
-    /// A `)`. False when it belongs to a pattern rather than nesting.
-    fn close_paren(&mut self) -> bool {
-        self.command_start = true;
-        match self.cases.last_mut() {
-            Some(CaseState::Pattern(open)) if *open > 0 => *open -= 1,
-            Some(state @ CaseState::Pattern(_)) => *state = CaseState::Body,
-            _ => return true,
-        }
-        false
-    }
-
-    /// An unquoted word, or the start of one.
-    fn word(&mut self, word: &[u8]) {
-        let pattern_start = std::mem::take(&mut self.pattern_start);
-        match self.cases.last() {
-            _ if self.command_start && word == b"case" => self.cases.push(CaseState::Subject),
-            Some(CaseState::Subject) if word == b"in" => {
-                self.cases.pop();
-                self.cases.push(CaseState::Pattern(0));
-                self.pattern_start = true;
-                self.command_start = false;
-                return;
-            }
-            Some(CaseState::Pattern(0)) if pattern_start && word == b"esac" => {
-                self.cases.pop();
-            }
-            Some(CaseState::Body) if self.command_start && word == b"esac" => {
-                self.cases.pop();
-            }
-            _ => {}
-        }
-        self.command_start = matches!(
-            word,
-            b"do"
-                | b"done"
-                | b"then"
-                | b"else"
-                | b"elif"
-                | b"fi"
-                | b"if"
-                | b"while"
-                | b"until"
-                | b"{"
-                | b"}"
-                | b"!"
-                | b"time"
-                | b"esac"
-        );
-    }
-
-    /// Anything else.
-    const fn other(&mut self) {
-        self.command_start = false;
-        self.pattern_start = false;
-    }
-}
-
-/// The length of the unquoted text at `s[i]`, told to `cases`; `word_start`
-/// says whether it starts a word.
-fn plain_text(s: &[u8], i: usize, word_start: bool, cases: &mut CaseTracker) -> usize {
-    let len = s[i..]
-        .iter()
-        .position(|c| b" \t\n;&|()<>'\"`\\$".contains(c))
-        .unwrap_or(s.len() - i);
-    // Only a whole word can be a reserved one: not `case` in `case'{'in`,
-    // which goes on past the quote.
-    let goes_on = s.get(i + len).is_some_and(|c| b"'\"`\\$".contains(c));
-    if word_start && !goes_on {
-        cases.word(&s[i..i + len]);
-    } else {
-        cases.other();
-    }
-    len
-}
-
-/// The length of the inside of a `$(...)` whose text after the `$(` is
-/// `s`: the offset of the `)` that closes it, or `None` if none does.
-///
-/// Quoted text, escapes, comments and nested expansions are skipped, and
-/// the `)` ending a `case` pattern does not close it.
-#[must_use]
-pub fn cmd_sub_len(s: &[u8]) -> Option<usize> {
-    if crate::sys::stack_exhausted() {
-        return None;
-    }
-    let mut i = 0;
-    let mut depth = 0usize;
-    let mut cases = CaseTracker {
-        command_start: true,
-        ..CaseTracker::default()
-    };
-    // Between words, where a `#` starts a comment.
-    let mut word_start = true;
-    // Here-documents whose bodies start after the next newline.
-    let mut heredocs: Vec<(Vec<u8>, bool)> = Vec::new();
-    while let Some(&b) = s.get(i) {
-        match b {
-            b' ' | b'\t' => {}
-            b'\n' => {
-                for (delim, strip_tabs) in std::mem::take(&mut heredocs) {
-                    i = heredoc_body_end(s, i + 1, &delim, strip_tabs)? - 1;
-                }
-                cases.separator();
-            }
-            b'<' if s[i..].starts_with(b"<<<") => {
-                cases.other();
-                i += 3;
-                continue;
-            }
-            b'<' if s.get(i + 1) == Some(&b'<') => {
-                let (delim, strip_tabs, end) = heredoc_delimiter(s, i + 2);
-                heredocs.push((delim, strip_tabs));
-                cases.other();
-                i = end;
-                continue;
-            }
-            b'&' | b'|' => cases.separator(),
-            b';' => {
-                let ends_item = matches!(s.get(i + 1), Some(b';' | b'&'));
-                if ends_item {
-                    i += 1;
-                    if s.get(i + 1) == Some(&b'&') {
-                        i += 1;
-                    }
-                }
-                cases.semicolon(ends_item);
-            }
-            b'(' if cases.command_start && s.get(i + 1) == Some(&b'(') => {
-                if let Some(end) = arith_end(s, i + 2) {
-                    cases.other();
-                    i = end;
-                    word_start = false;
-                    continue;
-                }
-                cases.open_paren();
-                depth += 1;
-            }
-            // A process substitution is read whole, here-documents and all,
-            // as the lexer reads it, and the word goes on after its `)`.
-            b'(' if i > 0 && matches!(s[i - 1], b'<' | b'>') => {
-                cases.other();
-                i += 1 + dollar_paren_len(&s[i + 1..])? + 1;
-                word_start = false;
-                continue;
-            }
-            b'(' => {
-                if cases.open_paren() {
-                    depth += 1;
-                }
-            }
-            b')' => {
-                if cases.close_paren() {
-                    if depth == 0 {
-                        return Some(i);
-                    }
-                    depth -= 1;
-                }
-            }
-            b'#' if word_start => {
-                while s.get(i + 1).is_some_and(|&c| c != b'\n') {
-                    i += 1;
-                }
-            }
-            b'<' | b'>' => cases.other(),
-            b'\\' | b'\'' | b'"' | b'`' | b'$' => {
-                cases.other();
-                i = skip_quoted(s, i, false)?;
-                word_start = false;
-                continue;
-            }
-            _ => {
-                i += plain_text(s, i, word_start, &mut cases);
-                word_start = false;
-                continue;
-            }
-        }
-        word_start = true;
-        i += 1;
-    }
-    None
-}
-
-/// The length of the inside of a `${...}` whose text after the `${` is
-/// `s`: the offset of the `}` that closes it, or `None` if none does.
-/// Inside double quotes (`in_dquotes`), a `'` in it is an ordinary
-/// character.
-#[must_use]
-pub fn param_len(s: &[u8], in_dquotes: bool) -> Option<usize> {
-    skip_braces(s, 0, in_dquotes).map(|end| end - 1)
-}
-
-/// The offset just past the quoted string or expansion that starts at
-/// `s[i]` in unquoted text, or `None` if nothing ends it.
-#[must_use]
-pub fn quoted_end(s: &[u8], i: usize) -> Option<usize> {
-    skip_quoted(s, i, false)
-}
-
-/// The offset just past the escape, quoted string or expansion starting at
-/// `s[i]` (a `\\`, quote, backquote or `$`), inside double quotes or not.
-fn skip_quoted(s: &[u8], i: usize, in_dquotes: bool) -> Option<usize> {
-    match s[i] {
-        b'\\' => Some(i + 2),
-        b'\'' if !in_dquotes => skip_past(s, i + 1, b'\''),
-        b'"' => skip_double_quoted(s, i + 1),
-        b'`' => skip_backtick(s, i + 1),
-        b'$' => skip_dollar(s, i + 1, in_dquotes),
-        _ => Some(i + 1),
-    }
-}
-
-/// Past what the `$` before `s[i]` starts, read as [`Lexer::lex_dollar`]
-/// reads it: after any line continuations, a `$(...)`, `${...}`, `$'...'`
-/// or `$$`. A `$` before anything else starts nothing.
-fn skip_dollar(s: &[u8], mut i: usize, in_dquotes: bool) -> Option<usize> {
-    while s.get(i..i + 2) == Some(b"\\\n") {
-        i += 2;
-    }
-    match s.get(i) {
-        Some(b'(') => Some(i + 1 + dollar_paren_len(&s[i + 1..])? + 1),
-        Some(b'{') => skip_braces(s, i + 1, in_dquotes),
-        Some(b'\'') if !in_dquotes => skip_ansi_c_quoted(s, i + 1),
-        Some(b'$') => Some(i + 1),
-        _ => Some(i),
-    }
-}
-
-/// Past the `'` closing a `$'...'` whose text starts at `s[i]`, where a
-/// backslash escapes the byte after it.
-fn skip_ansi_c_quoted(s: &[u8], mut i: usize) -> Option<usize> {
-    loop {
-        match *s.get(i)? {
-            b'\'' => return Some(i + 1),
-            b'\\' => i += 2,
-            _ => i += 1,
-        }
-    }
-}
-
-/// The length of the inside of a `$(...)` or `$((...))` whose text after
-/// the `$(` is `s`: the offset of the `)` that closes it. An arithmetic
-/// expansion is one when its parentheses end in `))`, read no further than
-/// one byte past where the command substitution would end: counting
-/// parentheses only, it would read on through the text after it.
-#[must_use]
-pub fn dollar_paren_len(s: &[u8]) -> Option<usize> {
-    let cmd = cmd_sub_len(s);
-    if s.first() == Some(&b'(') {
-        let limit = cmd.map_or(s.len(), |close| (close + 2).min(s.len()));
-        if let Some(end) = arith_end(&s[..limit], 1) {
-            return Some(end - 1);
-        }
-    }
-    cmd
 }
 
 /// Pushes `text`, the source of a `$(...)` or `${...}`, onto `buf`. In a word
@@ -1966,178 +1657,33 @@ fn copy_backticks(out: &mut String, raw: &str, mut i: usize) -> usize {
     i
 }
 
-/// The offset of the `]` closing a subscript whose inside starts at
-/// `s[i]`, read as [`Lexer::lex_group`] reads it: quotes, escapes and
-/// substitutions are skipped whole, and a newline outside them ends it.
+/// The offset of the `]` closing a subscript whose inside starts `s`, read
+/// as [`Lexer::lex_group`] reads it: quotes, escapes and substitutions are
+/// skipped whole, and a newline outside them ends it.
 #[must_use]
-pub fn subscript_close(s: &[u8], i: usize) -> Option<usize> {
-    subscript_close_noting(s, i, &mut Vec::new())
+pub fn subscript_close(s: &[u8]) -> Option<usize> {
+    Scanner::new(s).subscript(0, &mut Vec::new())
 }
 
-/// [`subscript_close`], noting in `closes` its answer from just past each
-/// `[` it crosses: the same scan, started there, ends at the same place.
-fn subscript_close_noting(
-    s: &[u8],
-    start: usize,
-    closes: &mut Vec<(usize, Option<usize>)>,
-) -> Option<usize> {
-    let mut open: Vec<usize> = Vec::new();
-    let mut i = start;
-    let found = loop {
-        let Some(&b) = s.get(i) else { break None };
-        match b {
-            b'\n' => break None,
-            b'\\' | b'\'' | b'"' | b'$' | b'`' => {
-                match skip_quoted(s, i, false) {
-                    Some(next) => i = next,
-                    None => break None,
-                }
-                continue;
-            }
-            b'[' => open.push(i + 1),
-            b']' => match open.pop() {
-                Some(inner) => closes.push((inner, Some(i))),
-                None => break Some(i),
-            },
-            _ => {}
-        }
-        i += 1;
-    };
-    closes.extend(open.into_iter().map(|inner| (inner, None)));
-    closes.push((start, found));
-    found
+/// The length of the inside of a `${...}` whose text after the `${` is
+/// `s`: the offset of the `}` that closes it, or `None` if none does.
+/// Inside double quotes (`in_dquotes`), a `'` in it is an ordinary
+/// character.
+#[must_use]
+pub fn param_len(s: &[u8], in_dquotes: bool) -> Option<usize> {
+    Scanner::new(s).braces(0, in_dquotes)
 }
 
-/// The delimiter of the here-document whose operator `<<` ends just before
-/// `s[i]`, with its quotes removed; whether it is `<<-`; and the offset
-/// just past it.
-fn heredoc_delimiter(s: &[u8], mut i: usize) -> (Vec<u8>, bool, usize) {
-    let strip_tabs = s.get(i) == Some(&b'-');
-    if strip_tabs {
-        i += 1;
-    }
-    while matches!(s.get(i), Some(b' ' | b'\t')) {
-        i += 1;
-    }
-    let mut delim = Vec::new();
-    let mut quote = None;
-    while let Some(&b) = s.get(i) {
-        match (quote, b) {
-            (None, b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>') => break,
-            (None, b'\'' | b'"') => quote = Some(b),
-            (Some(q), _) if q == b => quote = None,
-            // As in `Lexer::lex_heredoc`: a line continuation is dropped.
-            (None, b'\\') if s.get(i + 1) == Some(&b'\n') => i += 1,
-            (None, b'\\') => {
-                i += 1;
-                delim.extend(s.get(i));
-            }
-            (Some(b'"'), b'\\') if matches!(s.get(i + 1), Some(b'"' | b'\\' | b'$' | b'`')) => {
-                i += 1;
-                delim.extend(s.get(i));
-            }
-            _ => delim.push(b),
-        }
-        i += 1;
-    }
-    (delim, strip_tabs, i)
-}
-
-/// The offset just past the line that ends a here-document body starting
-/// at `s[i]`, or `None` if no line does.
-fn heredoc_body_end(s: &[u8], mut i: usize, delim: &[u8], strip_tabs: bool) -> Option<usize> {
-    while i < s.len() {
-        let end = s[i..]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map_or(s.len(), |n| i + n);
-        let mut line = &s[i..end];
-        if strip_tabs {
-            while let [b'\t', rest @ ..] = line {
-                line = rest;
-            }
-        }
-        if line == delim {
-            return Some((end + 1).min(s.len()));
-        }
-        i = end + 1;
-    }
-    None
+/// The length of the inside of a `$(...)` or `$((...))` whose text after
+/// the `$(` is `s`; see [`Scanner::dollar_paren`].
+#[must_use]
+pub fn dollar_paren_len(s: &[u8]) -> Option<usize> {
+    Scanner::new(s).dollar_paren(0)
 }
 
 /// Whether `s`, the text after a `$((`, is an arithmetic expression that
 /// its last `))` closes, rather than a command substitution.
 #[must_use]
 pub fn is_arith(s: &[u8]) -> bool {
-    arith_end(s, 0) == Some(s.len())
-}
-
-/// The offset just past the `))` closing an arithmetic expression whose
-/// inside starts at `i`, read as the lexer reads one: counting parentheses
-/// only. `None` when the parentheses do not end in `))`, as in `$((a) )`,
-/// which is a command substitution instead.
-fn arith_end(s: &[u8], mut i: usize) -> Option<usize> {
-    let mut depth = 0usize;
-    loop {
-        match *s.get(i)? {
-            b'(' => depth += 1,
-            b')' if depth > 0 => depth -= 1,
-            b')' => return (s.get(i + 1) == Some(&b')')).then_some(i + 2),
-            _ => {}
-        }
-        i += 1;
-    }
-}
-
-/// The offset just past the next `close` in `s` from `i`.
-fn skip_past(s: &[u8], i: usize, close: u8) -> Option<usize> {
-    s.get(i..)?
-        .iter()
-        .position(|&c| c == close)
-        .map(|n| i + n + 1)
-}
-
-/// The offset just past the `"` closing a double-quoted string whose
-/// inside starts at `i`.
-fn skip_double_quoted(s: &[u8], mut i: usize) -> Option<usize> {
-    loop {
-        match *s.get(i)? {
-            b'"' => return Some(i + 1),
-            b'\\' | b'`' | b'$' => i = skip_quoted(s, i, true)?,
-            _ => i += 1,
-        }
-    }
-}
-
-/// The offset just past the backquote closing a command substitution whose
-/// inside starts at `i`.
-fn skip_backtick(s: &[u8], mut i: usize) -> Option<usize> {
-    loop {
-        match *s.get(i)? {
-            b'`' => return Some(i + 1),
-            b'\\' => i += 2,
-            _ => i += 1,
-        }
-    }
-}
-
-/// The offset just past the `}` closing a `${...}` whose inside starts at
-/// `i`.
-fn skip_braces(s: &[u8], mut i: usize, in_dquotes: bool) -> Option<usize> {
-    let mut depth = 0usize;
-    loop {
-        match *s.get(i)? {
-            b'}' if depth == 0 => return Some(i + 1),
-            b'}' => {
-                depth -= 1;
-                i += 1;
-            }
-            b'{' => {
-                depth += 1;
-                i += 1;
-            }
-            b'\\' | b'\'' | b'"' | b'`' | b'$' => i = skip_quoted(s, i, in_dquotes)?,
-            _ => i += 1,
-        }
-    }
+    scan::arith_end(s, 0) == Some(s.len())
 }

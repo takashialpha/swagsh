@@ -4,14 +4,29 @@ use std::fmt::Write as _;
 use anyhow::Result;
 
 use crate::ast::{
-    AndOrList, AndOrOp, ArithForClause, CaseArm, CaseClause, CaseEnd, ForClause, GroupCmd,
-    IfClause, WhileClause,
+    AndOrList, AndOrOp, ArithForClause, CaseArm, CaseClause, CaseEnd, Command, ForClause, GroupCmd,
+    IfClause, Pipeline, WhileClause,
 };
 use crate::errfmt::emit;
 use crate::expand::glob_match_case;
 use crate::jobs::ExitStatus;
 
 use super::{LoopSignal, Shell, is_break, is_continue, loop_signal_level};
+
+/// Whether `command` runs lists in this shell, each checked as it ends.
+pub(super) fn checks_itself(command: &Command) -> bool {
+    match command {
+        Command::If(_)
+        | Command::For(_)
+        | Command::ArithFor(_)
+        | Command::Select(_)
+        | Command::While(_)
+        | Command::Case(_) => true,
+        Command::Group(group) => !group.subshell,
+        Command::Redirected(inner, _) => checks_itself(inner),
+        _ => false,
+    }
+}
 
 impl Shell {
     pub(super) fn run_and_or(&mut self, aol: &AndOrList) -> Result<ExitStatus> {
@@ -65,10 +80,21 @@ impl Shell {
         }
         // `set -e` looks only at the list's last command, if it ran: the
         // operators test the ones before.
-        if last_executed == last_index {
+        if last_executed == last_index && !self.checked_inside(&items[last_index].command) {
             self.check_errexit(status, last_negated);
         }
         Ok(status)
+    }
+
+    /// Whether the status of `pipeline`, which just ran, is one that `set -e`
+    /// and the `ERR` trap saw inside it: that of a compound command other
+    /// than a subshell. In `if a; then b && c; fi`, `b` failing is tested.
+    fn checked_inside(&self, pipeline: &Pipeline) -> bool {
+        match pipeline.commands.as_slice() {
+            [Command::Redirected(inner, _)] => !self.redirect_failed && checks_itself(inner),
+            [command] => checks_itself(command),
+            _ => false,
+        }
     }
 
     /// # Errors

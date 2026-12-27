@@ -228,7 +228,7 @@ fn builtin_shopt(shell: &mut Shell, args: &[&str]) -> Result<ExitStatus> {
         if print {
             shell.outln(&format!("shopt {} {name}", if value { "-s" } else { "-u" }))?;
         } else {
-            let state = super::env::on_off(value, crate::paint::stdout(shell));
+            let state = super::env::on_off(value, crate::paint::stdout(&shell.env));
             shell.outln(&format!("{name:<20}\t{state}"))?;
         }
     }

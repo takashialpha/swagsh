@@ -7,11 +7,11 @@
 use std::fmt::Write as _;
 
 use crate::ast::{
-    AndOrList, AndOrOp, Assign, AssignValue, CaseClause, CaseEnd, Command, CondExpr, IfClause,
-    Pipeline, Program, Redirect, RedirectKind, SimpleCmd, TimeFormat, Word,
+    AndOrList, AndOrOp, AssignValue, CaseClause, CaseEnd, Command, CondExpr, IfClause, Pipeline,
+    Redirect, RedirectKind, SimpleCmd, TimeFormat, Word,
 };
-use crate::expand::{is_name, shell_quote_always};
-use crate::lexer::subscript_close;
+use crate::expand::{find_unnested, is_name, shell_quote_always};
+use crate::lexer::{Lexer, Token, subscript_close};
 use crate::parser::DECLARATION_COMMANDS;
 
 /// The definition of function `name`, laid out as bash prints it.
@@ -127,7 +127,7 @@ impl Printer {
 
     fn command(&mut self, command: &Command) {
         match command {
-            Command::Simple(sc) => self.simple(sc),
+            Command::Simple(sc) => self.simple(sc, false),
             Command::Pipeline(p) => self.pipeline(p),
             Command::If(ic) => self.if_clause(ic),
             Command::For(fc) | Command::Select(fc) => {
@@ -187,15 +187,20 @@ impl Printer {
                 self.out.push_str(expr);
                 self.out.push_str("))");
             }
-            // Only a compound command can follow a name: before a simple
-            // one, the name would be read as the command.
-            Command::Coproc(_, body) if matches!(**body, Command::Simple(_)) => {
-                self.out.push_str("coproc ");
-                self.command(body);
-            }
             Command::Coproc(name, body) => {
-                let _ = write!(self.out, "coproc {name} ");
-                self.command(body);
+                self.out.push_str("coproc ");
+                if takes_coproc_name(body) {
+                    self.out.push_str(name);
+                    self.out.push(' ');
+                } else if let Command::FunctionDef(_) = **body {
+                    // `coproc f ()` would be a coprocess named `f`.
+                    self.out.push_str("function ");
+                }
+                if let Command::Simple(sc) = &**body {
+                    self.simple(sc, true);
+                } else {
+                    self.command(body);
+                }
             }
             Command::Cond(expr) => {
                 self.out.push_str("[[ ");
@@ -245,7 +250,8 @@ impl Printer {
         self.out.push_str("esac");
     }
 
-    fn simple(&mut self, sc: &SimpleCmd) {
+    /// A simple command; `coproc` says whether it is the body of one.
+    fn simple(&mut self, sc: &SimpleCmd, coproc: bool) {
         // As in the parser, assignment words are read before the command
         // name, and after it when it is a declaration command.
         let mut assigning = true;
@@ -267,11 +273,13 @@ impl Printer {
             }
             words.push(text);
         }
-        // A command named like a reserved word was quoted to be one.
-        if let Some(first) = words.first_mut()
-            && RESERVED.contains(&first.as_str())
-        {
-            *first = shell_quote_always(first);
+        // A command named like a reserved word was quoted to be one, or came
+        // after a redirection, which is printed last. So did a `-p` after
+        // `time`, and a reserved word after what would be a coprocess's name.
+        for (i, word) in words.iter_mut().enumerate().take(1 + usize::from(coproc)) {
+            if RESERVED.contains(&word.as_str()) || (i == 0 && word == "-p") {
+                *word = shell_quote_always(word);
+            }
         }
         self.out.push_str(&words.join(" "));
         self.redirects(&sc.redirects);
@@ -318,6 +326,27 @@ impl Printer {
             }
             self.out.push_str(&target);
         }
+    }
+}
+
+/// Whether `coproc name` can come before `body`. Before any other command,
+/// the name would be read as the command.
+fn takes_coproc_name(body: &Command) -> bool {
+    match body {
+        Command::Redirected(inner, _) => takes_coproc_name(inner),
+        Command::Simple(_)
+        | Command::Pipeline(_)
+        | Command::Select(_)
+        | Command::Cond(_)
+        | Command::Coproc(..)
+        | Command::FunctionDef(_) => false,
+        Command::If(_)
+        | Command::For(_)
+        | Command::ArithFor(_)
+        | Command::While(_)
+        | Command::Case(_)
+        | Command::Group(_)
+        | Command::Arith(_) => true,
     }
 }
 
@@ -370,7 +399,7 @@ pub(crate) fn word(w: &Word) -> String {
 /// and changes nothing else.
 fn left_open(text: &str) -> Option<&str> {
     let (name, rest) = text.split_once('[')?;
-    (is_name(name) && subscript_close(rest.as_bytes(), 0).is_none()).then_some(name)
+    (is_name(name) && subscript_close(rest.as_bytes()).is_none()).then_some(name)
 }
 
 /// Whether `text` may be read as an assignment word: a name, then `=`,
@@ -388,27 +417,21 @@ fn assignment_shaped(text: &str) -> bool {
             || (rest.starts_with('[') && rest.contains('=')))
 }
 
-/// The subscript of an assignment to `name`, `[index]`, as source text.
-fn subscript(name: &str, index: &Word) -> String {
-    read_back_subscript(index, |text| parse_assign(&format!("{name}{text}="))?.index)
-}
-
-/// The subscript of an array item, `[index]` in `(...)`, as source text.
-fn item_subscript(index: &Word) -> String {
-    read_back_subscript(index, |text| item_index(&format!("x=({text}=)")))
-}
-
-/// `[index]` as source text, read back by `read` to the index it gives.
-fn read_back_subscript(index: &Word, read: impl Fn(&str) -> Option<Word>) -> String {
+/// `[index]` as source text, for an assignment or an array item.
+fn subscript(index: &Word) -> String {
     let text = format!("[{}]", word(index));
     // The lexer and the parser each find the subscript's end their own way,
     // skipping quoted text and nesting, and the word is no assignment unless
     // both end it at its `]`. The lexer may look on past the word, so its
-    // end is checked here, and the parser's by reading the text back.
+    // end is checked here, and the parser's on what the lexer makes of it.
     // Failing either, quoting every bracket and brace of the index leaves
     // nothing to count.
-    let lexer_ends = subscript_close(&text.as_bytes()[1..], 0) == Some(text.len() - 2);
-    if lexer_ends && read(&text).is_some_and(|i| word(&i) == word(index)) {
+    let lexer_ends = subscript_close(&text.as_bytes()[1..]) == Some(text.len() - 2);
+    let parser_ends = || {
+        let raw = lexed_item(&format!("{text}="))?;
+        Some(find_unnested(&raw[1..], |c| c == ']')? + "[]=".len() == raw.len())
+    };
+    if lexer_ends && parser_ends() == Some(true) {
         text
     } else {
         format!("[{}]", WordPrinter::print(index, Extra::Brackets))
@@ -423,8 +446,8 @@ fn plain_item(value: &Word) -> String {
     // `]=` later on the line.
     let opens = text
         .strip_prefix('[')
-        .is_some_and(|rest| subscript_close(rest.as_bytes(), 0).is_none());
-    if !opens && item_index(&format!("x=({text})")).is_none() {
+        .is_some_and(|rest| subscript_close(rest.as_bytes()).is_none());
+    if !opens && !is_indexed(&text) {
         return text;
     }
     // A brace word is printed as it was lexed, so only its `[` is quoted.
@@ -435,31 +458,24 @@ fn plain_item(value: &Word) -> String {
     }
 }
 
-/// The index of the one item of the array `src` assigns, if it has one.
-fn item_index(src: &str) -> Option<Word> {
-    let AssignValue::Array(items) = parse_assign(src)?.value else {
-        return None;
-    };
-    let [item] = items.as_slice() else {
-        return None;
-    };
-    item.index.clone()
+/// Whether array item `text` reads back as `[index]=value`.
+fn is_indexed(text: &str) -> bool {
+    lexed_item(text).is_some_and(|raw| {
+        raw.strip_prefix('[').is_some_and(|inner| {
+            find_unnested(inner, |c| c == ']').is_some_and(|close| {
+                let after = &inner[close + 1..];
+                after.starts_with('=') || after.starts_with("+=")
+            })
+        })
+    })
 }
 
-/// The assignment `src` parses to, when it is one assignment word alone.
-fn parse_assign(src: &str) -> Option<Assign> {
-    let Program { body } = crate::parser::parse(src).ok()?;
-    let [list] = body.as_slice() else { return None };
-    let [item] = list.items.as_slice() else {
+/// The array item `text` as the lexer reads it, if it is one item.
+fn lexed_item(text: &str) -> Option<String> {
+    let Token::ArrayAssign(array) = Lexer::new(&format!("x=({text})")).next_token().ok()? else {
         return None;
     };
-    let [Command::Simple(sc)] = item.command.commands.as_slice() else {
-        return None;
-    };
-    let [Word::Assign(assign)] = sc.words.as_slice() else {
-        return None;
-    };
-    Some(Assign::clone(assign))
+    <[String; 1]>::try_from(array.items).ok().map(|[item]| item)
 }
 
 /// What a word is printed with quoted beyond what its own text needs, so
@@ -505,9 +521,18 @@ impl WordPrinter {
     fn word(&mut self, w: &Word) {
         if matches!(self.extra, Extra::Pattern)
             && let Word::Literal(s) = w
-            && bare_in_pattern(s)
+            && !s.is_empty()
         {
-            self.bare(s);
+            // Only what would not read back the same is quoted: the rest
+            // has to stay a pattern.
+            for (i, c) in s.char_indices() {
+                let end = i + c.len_utf8();
+                if bare_in_pattern(c, &s[end..]) {
+                    self.bare(&s[i..end]);
+                } else {
+                    self.quoted.get_or_insert_default().push(c);
+                }
+            }
             return;
         }
         if let Some(text) = single_quoted(w, self.at_start()) {
@@ -576,9 +601,29 @@ impl WordPrinter {
     }
 
     fn flush(&mut self) {
-        if let Some(text) = self.quoted.take() {
-            self.out.push_str(&shell_quote_always(&text));
+        let Some(mut text) = self.quoted.take() else {
+            return;
+        };
+        // A `$` in a pattern would make `$'...'` of the quotes: a backslash
+        // keeps them apart, but for a newline, which it would remove.
+        if self.out.ends_with('$') {
+            match text.chars().next() {
+                None => return,
+                Some('\n' | '\x01'..='\x03') => {
+                    self.out.pop();
+                    text.insert(0, '$');
+                }
+                Some(c) => {
+                    self.out.push('\\');
+                    self.out.push(c);
+                    text.remove(0);
+                    if text.is_empty() {
+                        return;
+                    }
+                }
+            }
         }
+        self.out.push_str(&shell_quote_always(&text));
     }
 }
 
@@ -612,7 +657,7 @@ fn expansion(w: &Word) -> String {
         Word::Assign(assign) => {
             let mut out = assign.name.clone();
             if let Some(index) = &assign.index {
-                out.push_str(&subscript(&assign.name, index));
+                out.push_str(&subscript(index));
             }
             out.push_str(if assign.append { "+=" } else { "=" });
             match &assign.value {
@@ -626,7 +671,7 @@ fn expansion(w: &Word) -> String {
                                 |index| {
                                     format!(
                                         "{}{}{}",
-                                        item_subscript(index),
+                                        subscript(index),
                                         if item.append { "+=" } else { "=" },
                                         word(&item.value)
                                     )
@@ -716,27 +761,30 @@ fn in_double_quotes(w: &Word) -> String {
     }
 }
 
-/// Whether pattern text `s` reads back the same unquoted inside `[[ ]]`.
-fn bare_in_pattern(s: &str) -> bool {
-    !s.is_empty()
-        && !s.contains(|c: char| " \t\r\n;&'\"\\`\x01\x02\x03".contains(c))
-        && !s.match_indices('$').any(|(i, _)| {
-            s[i + 1..]
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_alphanumeric() || "_{(@*#?$!-".contains(c))
-        })
+/// Whether `c`, before `rest` in pattern text, reads back the same unquoted
+/// inside `[[ ]]`.
+fn bare_in_pattern(c: char, rest: &str) -> bool {
+    match c {
+        '$' => {
+            !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || "_{(@*#?$!-'\"".contains(c))
+        }
+        c => !" \t\r\n;&'\"\\`\x01\x02\x03".contains(c),
+    }
 }
 
 /// A `[[ ... ]]` expression as source text.
 fn cond(expr: &CondExpr) -> String {
     match expr {
-        CondExpr::Word(w) => word(w),
-        CondExpr::Unary(op, w) => format!("{op} {}", word(w)),
+        CondExpr::Word(w) => cond_word(w),
+        CondExpr::Unary(op, w) => format!("{op} {}", cond_word(w)),
         CondExpr::Binary(a, op, b) if matches!(op.as_str(), "==" | "=" | "!=" | "=~") => {
-            format!("{} {op} {}", word(a), WordPrinter::print(b, Extra::Pattern))
+            format!(
+                "{} {op} {}",
+                cond_word(a),
+                quote_cond_token(WordPrinter::print(b, Extra::Pattern))
+            )
         }
-        CondExpr::Binary(a, op, b) => format!("{} {op} {}", word(a), word(b)),
+        CondExpr::Binary(a, op, b) => format!("{} {op} {}", cond_word(a), cond_word(b)),
         CondExpr::Not(inner) => format!("! {}", cond_operand(inner)),
         CondExpr::And(a, b) => format!("{} && {}", cond_operand(a), cond_operand(b)),
         CondExpr::Or(a, b) => format!("{} || {}", cond_operand(a), cond_operand(b)),
@@ -749,5 +797,19 @@ fn cond_operand(expr: &CondExpr) -> String {
     match expr {
         CondExpr::And(..) | CondExpr::Or(..) => format!("( {} )", cond(expr)),
         _ => cond(expr),
+    }
+}
+
+/// An operand in a `[[ ... ]]`.
+fn cond_word(w: &Word) -> String {
+    quote_cond_token(word(w))
+}
+
+/// `text`, quoted if by itself it would negate the expression or end it.
+fn quote_cond_token(text: String) -> String {
+    if matches!(text.as_str(), "!" | "]]") {
+        shell_quote_always(&text)
+    } else {
+        text
     }
 }

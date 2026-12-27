@@ -495,10 +495,28 @@ pub fn epoch_seconds() -> i64 {
         .unwrap_or_default()
 }
 
-/// `time` as the C library takes it, if it fits: `time_t` is 32 bits on some
-/// targets, and its name is deprecated on others, so the caller infers it.
-fn as_time_t<T: TryFrom<i64>>(time: i64) -> Option<T> {
-    T::try_from(time).ok()
+/// Fills in `tm` with local time `time`. False if it does not fit.
+#[cfg(not(all(target_env = "musl", target_arch = "x86")))]
+fn local_time(time: i64, tm: &mut libc::tm) -> bool {
+    /// `time_t`, whose name is deprecated on some targets: the caller infers it.
+    fn as_time_t<T: TryFrom<i64>>(time: i64) -> Option<T> {
+        T::try_from(time).ok()
+    }
+    as_time_t(time).is_some_and(|time| {
+        // SAFETY: both pointers are valid for the call.
+        !unsafe { libc::localtime_r(&raw const time, tm) }.is_null()
+    })
+}
+
+/// As above. There the `libc` crate has musl's old functions, whose 32-bit
+/// `time_t` ends in 2038.
+#[cfg(all(target_env = "musl", target_arch = "x86"))]
+fn local_time(time: i64, tm: &mut libc::tm) -> bool {
+    unsafe extern "C" {
+        fn __localtime64_r(time: *const i64, tm: *mut libc::tm) -> *mut libc::tm;
+    }
+    // SAFETY: both pointers are valid for the call.
+    !unsafe { __localtime64_r(&raw const time, tm) }.is_null()
 }
 
 /// Seconds-since-the-epoch `time` in local time, formatted by
@@ -510,18 +528,12 @@ pub fn strftime_at(format: &str, time: i64) -> String {
     };
     // SAFETY: `tm` is a plain C struct, for which all-zero is valid.
     let mut tm: libc::tm = unsafe { core::mem::zeroed() };
-    // Out of range, of `tm` or of a 32-bit `time_t`: the epoch instead, as
-    // bash shows it.
-    let known = as_time_t(time).is_some_and(|time| {
-        // SAFETY: both pointers are valid for the call.
-        !unsafe { libc::localtime_r(&raw const time, &raw mut tm) }.is_null()
-    });
-    if !known {
-        let epoch = 0;
-        // SAFETY: as above.
-        if unsafe { libc::localtime_r(&raw const epoch, &raw mut tm) }.is_null() {
-            return String::new();
-        }
+    // `localtime_r` need not look at `TZ` again, which a script may have set.
+    // SAFETY: the shell is single-threaded, so the environment holds still.
+    unsafe { libc::tzset() };
+    // Out of range of `tm`: the epoch instead, as bash shows it.
+    if !local_time(time, &mut tm) && !local_time(0, &mut tm) {
+        return String::new();
     }
     let mut buf = [0u8; 256];
     // SAFETY: `buf` is writable for its length, `format` is a C string and

@@ -46,7 +46,7 @@ impl Builtin for HistoryBuiltin {
             .enumerate()
             .skip(skip)
             .collect();
-        let color = crate::paint::stdout(shell);
+        let color = crate::paint::stdout(&shell.env);
         for (i, entry) in entries {
             let number = format!("{:5}", i + 1);
             let number = crate::paint::paint(&number, crate::paint::DIM, color);

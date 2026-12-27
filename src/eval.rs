@@ -16,6 +16,7 @@ use crate::signal::{sig_interrupt_action, take_interrupted, take_pending_traps};
 use crate::sys::{SigHandler, restore_fds, save_fds, sigaction, sigaction_raw, write_raw};
 
 pub use assign::{ExpandedAssign, ExpandedValue};
+pub(crate) use prompt::current_dir_display;
 
 mod assign;
 mod compound;
@@ -23,6 +24,7 @@ mod cond;
 mod exec;
 mod expand;
 mod param;
+mod prompt;
 
 /// How many enclosing loops are left to unwind: each loop it passes takes
 /// one, and the loop that takes the last absorbs it.
@@ -191,8 +193,8 @@ pub struct Shell {
     pub errtrace: bool,
     /// `set -T`: functions inherit the `DEBUG` and `RETURN` traps.
     pub functrace: bool,
-    /// `set -o posix`: recorded for `set -o` and `$SHELLOPTS`-style checks;
-    /// it changes nothing.
+    /// `set -o posix`: assignments before a special builtin outlast it, and
+    /// its errors end a script. Nothing else changes.
     pub posix: bool,
     /// `set -H`: history expansion (`!!`) at the prompt. On by default in an
     /// interactive shell.
@@ -258,6 +260,9 @@ pub struct Shell {
     pub command_string: Option<String>,
     /// `$BASH_SUBSHELL`: how many subshells deep this one is.
     subshell: u32,
+    /// The last redirected compound command never ran: its redirection
+    /// failed.
+    redirect_failed: bool,
     /// `$BASH_COMMAND`: the command running, kept while `ERR` or `DEBUG`
     /// traps are set, for them to show.
     bash_command: String,
@@ -498,6 +503,7 @@ impl Shell {
             proc_subs: Vec::new(),
             reaped: Vec::new(),
             cmdsub_status: None,
+            redirect_failed: false,
             signals_checked: if interactive { u64::MAX } else { 0 },
             ignored_on_entry: 0,
             condition_depth: 0,
@@ -610,9 +616,6 @@ impl Shell {
             .collect()
     }
 
-    /// Exits the shell with `code`, running the `EXIT` trap first if one is
-    /// set. The exit status stays `code` unless the trap itself calls
-    /// `exit`.
     /// Runs the `EXIT` trap and dies of the signal [`fatal_action`] caught,
     /// if it caught one.
     ///
@@ -641,6 +644,9 @@ impl Shell {
         std::process::exit(128 + sig);
     }
 
+    /// Exits the shell with `code`, running the `EXIT` trap first if one is
+    /// set. The exit status stays `code` unless the trap itself calls
+    /// `exit`.
     pub fn exit(&mut self, code: i32) -> ! {
         self.run_pending_traps();
         if let Some(action) = self.traps.remove(&0)
@@ -982,12 +988,20 @@ impl Shell {
                 Ok(ExitStatus::SUCCESS)
             }
             Command::Redirected(inner, redirects) => {
-                self.with_redirects(redirects, false, |shell| shell.run_command(inner))
+                let mut ran = false;
+                let result = self.with_redirects(redirects, false, |shell| {
+                    ran = true;
+                    shell.run_command(inner)
+                });
+                self.redirect_failed = !ran;
+                result
             }
         }
     }
 
-    fn run_simple(&mut self, sc: &SimpleCmd) -> Result<ExitStatus> {
+    /// Notes the simple command about to run, for `$LINENO` and the traps
+    /// that show it, and runs the `DEBUG` trap.
+    fn before_simple(&mut self, sc: &SimpleCmd) {
         self.lineno = sc.line;
         if !self.traps.is_empty()
             && !self.in_trap
@@ -996,6 +1010,10 @@ impl Shell {
             self.bash_command = exec::describe_simple(sc);
             self.run_trap(TRAP_DEBUG);
         }
+    }
+
+    fn run_simple(&mut self, sc: &SimpleCmd) -> Result<ExitStatus> {
+        self.before_simple(sc);
         let (assignments, resolved) = self.resolve_simple(sc)?;
         if self.xtrace {
             self.print_xtrace(&assignments, &resolved);
@@ -1012,7 +1030,7 @@ impl Shell {
                 self.run_builtin(sc, f, &name, &args, &assignments, special)
             }
             Resolved::Function(name, body, args) => {
-                self.run_function(sc, name, &body, &args, &assignments)
+                self.run_function(sc.line, &sc.redirects, name, &body, &args, &assignments)
             }
             Resolved::External(words)
                 if self.interactive
@@ -1170,7 +1188,9 @@ impl Shell {
 
         // A bare `exec` keeps its redirects, so it cannot use `with_redirects`.
         if name == "exec" {
-            return self.run_exec_builtin(&arg_refs, &sc.redirects);
+            let result = self.run_exec_builtin(&arg_refs, &sc.redirects);
+            self.env.restore_temporary(saved_vars);
+            return result;
         }
 
         // A builtin's failure sets `$?` and the script goes on, as with a program;
@@ -1212,7 +1232,8 @@ impl Shell {
 
     fn run_function(
         &mut self,
-        sc: &SimpleCmd,
+        line: usize,
+        redirects: &[Redirect],
         name: String,
         body: &Command,
         args: &[String],
@@ -1232,11 +1253,11 @@ impl Shell {
         self.frames.push(Frame {
             name,
             file,
-            line: sc.line,
+            line,
             options: None,
         });
         let inherited = self.hide_traps_from_function();
-        let result = self.with_redirects(&sc.redirects, false, |shell| shell.run_command(body));
+        let result = self.with_redirects(redirects, false, |shell| shell.run_command(body));
         if let Some(Frame {
             options: Some((flags, pipefail)),
             ..

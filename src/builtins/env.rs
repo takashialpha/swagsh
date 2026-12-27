@@ -416,7 +416,7 @@ pub(super) fn on_off(on: bool, color: bool) -> std::borrow::Cow<'static, str> {
 /// `set -o` lists every option and whether it is on; `set +o` prints the
 /// `set` commands that would restore the current settings.
 fn print_set_o_status(shell: &mut Shell, human: bool) -> Result<()> {
-    let color = crate::paint::stdout(shell);
+    let color = crate::paint::stdout(&shell.env);
     for option in OPTIONS {
         let on = option_enabled(shell, option);
         if human {

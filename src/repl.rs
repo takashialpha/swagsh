@@ -2,7 +2,6 @@ use std::io::Write;
 use std::rc::Rc;
 
 use anyhow::Result;
-use rustix::process::{getegid, geteuid, getgid, getuid};
 use rustyline::config::Configurer;
 use rustyline::error::ReadlineError;
 use rustyline::highlight::Highlighter as _;
@@ -15,12 +14,14 @@ use crate::ast::Program;
 use crate::builtins::flow::ExitRequest;
 use crate::builtins::history::{default_editor, edit_in};
 use crate::cli::Cli;
+use crate::env::Env;
 use crate::errfmt::emit;
 use crate::eval::{Shell, is_interrupted};
 use crate::jobs::ExitStatus;
 use crate::parser::{Aliases, ParseError};
-use crate::prompt::{build_prompt, continuation_prompt, history_file};
 use crate::signal::take_interrupted;
+
+use prompt::{build_prompt, continuation_prompt};
 
 pub mod banner;
 pub mod config;
@@ -31,6 +32,7 @@ pub mod histexpand;
 pub mod manpage;
 pub mod menu;
 mod notify;
+mod prompt;
 pub mod usage;
 
 /// The line editor, with the shell's completion and highlighting.
@@ -138,6 +140,21 @@ pub fn run_interactive(mut shell: Shell, cli: &Cli) -> Result<()> {
     end_session(shell, &mut rl, history_path.as_deref(), cli, exit_code)
 }
 
+/// Where the history is kept: `$HISTFILE`, nowhere if that is empty, or
+/// `~/.swagsh_history`.
+fn history_file(env: &Env) -> Option<std::path::PathBuf> {
+    if let Some(raw) = env.get("HISTFILE") {
+        if raw.is_empty() {
+            return None;
+        }
+        return Some(std::path::PathBuf::from(
+            crate::expand::expand_tilde(&raw, env).into_owned(),
+        ));
+    }
+    env.get("HOME")
+        .map(|h| std::path::PathBuf::from(h).join(".swagsh_history"))
+}
+
 /// Saves the history and exits: with `exit_code`, 129 after a hangup (which
 /// goes on to the jobs), or the last status.
 fn end_session(
@@ -179,7 +196,7 @@ fn start(shell: &mut Shell) -> Result<(config::Config, LineEditor)> {
         .or_else(|| Some(settings.editor.keys == config::Keys::Vi));
     shell.editor = Some(settings.editor.command.trim().to_owned()).filter(|c| !c.is_empty());
     let rl = line_editor(shell, &settings)?;
-    let color = crate::paint::stdout(shell);
+    let color = crate::paint::stdout(&shell.env);
     print!("{}", banner::render(settings.startup.banner, color));
     run_startup(shell, &settings.startup.run);
     Ok((settings, rl))
@@ -504,58 +521,6 @@ fn expand_history(
         Err(msg) => {
             emit(msg);
             None
-        }
-    }
-}
-
-/// Sources the profile (login), then `$ENV` and the rc file (interactive).
-///
-/// A login shell reads the profile with `-c` and scripts too. `$ENV` comes
-/// after the profile so the profile can set it, and before the rc file so
-/// swagsh-specific settings win.
-pub fn source_startup_files(shell: &mut Shell, is_login: bool) {
-    let home = shell.env.get("HOME").map(std::path::PathBuf::from);
-    if is_login && let Some(home) = &home {
-        source_if_exists(shell, &home.join(".swagsh_profile"));
-    }
-    if !shell.interactive {
-        return;
-    }
-    source_env_file(shell);
-    if !is_login && let Some(home) = &home {
-        source_if_exists(shell, &home.join(".swagshrc"));
-    }
-}
-
-/// POSIX: an interactive shell parameter-expands `$ENV` and sources the
-/// file it names, unless the real and effective user or group IDs differ.
-fn source_env_file(shell: &mut Shell) {
-    if getuid() != geteuid() || getgid() != getegid() {
-        return;
-    }
-    let Some(raw) = shell.env.get("ENV").filter(|s| !s.is_empty()) else {
-        return;
-    };
-    match shell.expand_raw_text(&raw) {
-        Ok(path) if !path.is_empty() => source_if_exists(shell, &crate::bytes::path(&path)),
-        Ok(_) => {}
-        Err(e) => emit(format!("ENV: {e}")),
-    }
-}
-
-fn source_if_exists(shell: &mut Shell, path: &std::path::Path) {
-    let src = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
-        Err(e) => {
-            emit(format!("{}: {e}", path.display()));
-            return;
-        }
-    };
-    if let Err(e) = shell.run_source(&src, &format!("{}: ", path.display())) {
-        match e.downcast_ref() {
-            Some(ExitRequest(code)) => shell.exit(*code),
-            None => emit(e),
         }
     }
 }

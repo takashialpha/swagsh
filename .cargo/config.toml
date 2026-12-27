@@ -1,0 +1,4 @@
+# rustc ships all it takes to link this target, but looks for a C compiler
+# unless told to use its own linker.
+[target.i686-unknown-linux-musl]
+linker = "rust-lld"

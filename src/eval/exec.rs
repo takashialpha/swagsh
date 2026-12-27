@@ -20,7 +20,7 @@ use crate::sys::{
     set_cloexec, sigaction, write_raw,
 };
 
-use super::{Resolved, Shell, catch_return};
+use super::{Resolved, Shell};
 
 impl Shell {
     /// # Errors
@@ -245,6 +245,10 @@ impl Shell {
 
         for (idx, cmd) in pipeline.commands.iter().enumerate().take(count) {
             let is_last = idx == n - 1;
+            // Here rather than in the child, which has lost the trap.
+            if let Command::Simple(sc) = cmd {
+                self.before_simple(sc);
+            }
             let (pipe_read, pipe_write) = if is_last {
                 (None, None)
             } else {
@@ -406,20 +410,23 @@ impl Shell {
                 return 1;
             }
         };
+        let substituted = self.cmdsub_status.take().unwrap_or(ExitStatus::SUCCESS);
         if let Err(e) = self.apply_redirects(&sc.redirects) {
             emit(e);
             return 1;
         }
-        for a in &assignments {
-            let (k, v) = super::split_assignment(a);
-            self.env.export(k, v);
-        }
         if self.xtrace {
             self.print_xtrace(&assignments, &resolved);
         }
+        if !matches!(resolved, Resolved::Function(..)) {
+            for a in &assignments {
+                let (k, v) = super::split_assignment(a);
+                self.env.export(k, v);
+            }
+        }
 
         match resolved {
-            Resolved::AssignOnly => 0,
+            Resolved::AssignOnly => substituted.0,
             Resolved::Builtin(f, _, args) => {
                 let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
                 match f(self, &arg_refs) {
@@ -427,9 +434,8 @@ impl Shell {
                     Err(e) => child_error_status(e),
                 }
             }
-            Resolved::Function(_, body, args) => {
-                self.env.set_positional_args(args);
-                match catch_return(self.run_command(&body)) {
+            Resolved::Function(name, body, args) => {
+                match self.run_function(sc.line, &[], name, &body, &args, &assignments) {
                     Ok(s) => s.0,
                     Err(e) => child_error_status(e),
                 }

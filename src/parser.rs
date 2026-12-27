@@ -740,6 +740,8 @@ impl<'src> Parser<'src> {
             {
                 let text = text.to_owned();
                 self.advance();
+                assigning &= named;
+                named = true;
                 words.push(self.parse_word_str(text)?);
                 continue;
             }
@@ -1454,9 +1456,7 @@ pub fn parse(src: &str) -> ParseResult<Program> {
 ///
 /// Returns an error if `src` fails to lex or parse.
 pub fn parse_with_aliases(src: &str, aliases: Rc<Aliases>) -> ParseResult<Program> {
-    let mut parser = Parser::with_aliases(src, Some(aliases));
-    parser.lexer.hold_unterminated_heredocs();
-    parser.parse()
+    parse_with_aliases_at(src, aliases, 1)
 }
 
 /// [`parse_with_aliases`] for text that starts on line `line` of its
@@ -1466,10 +1466,10 @@ pub fn parse_with_aliases(src: &str, aliases: Rc<Aliases>) -> ParseResult<Progra
 ///
 /// Returns the first syntax error.
 pub fn parse_with_aliases_at(src: &str, aliases: Rc<Aliases>, line: usize) -> ParseResult<Program> {
-    let lexer = Lexer::new(src).starting_at_line(line);
-    let mut parser = Parser::with_lexer(lexer, 0, Some(aliases));
-    parser.lexer.hold_unterminated_heredocs();
-    parser.parse()
+    // Before the parser is made, which lexes ahead at once.
+    let mut lexer = Lexer::new(src).starting_at_line(line);
+    lexer.hold_unterminated_heredocs();
+    Parser::with_lexer(lexer, 0, Some(aliases)).parse()
 }
 
 /// An alias's value, lexed into the tokens that replace the aliased word.

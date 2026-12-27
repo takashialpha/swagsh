@@ -8,7 +8,7 @@ use swagsh::env::Env;
 use swagsh::errfmt::{emit, strerror};
 use swagsh::eval::{Shell, SyntaxError};
 use swagsh::expand::shell_quote_always;
-use swagsh::{repl, signal, stdin_script};
+use swagsh::{repl, signal, startup, stdin_script};
 
 fn main() -> Result<()> {
     swagsh::mark_stack_start();
@@ -84,7 +84,7 @@ fn main() -> Result<()> {
     apply_set_options(&mut shell, &set_options);
     shell.noexec |= cli.no_execute;
     if !cli.no_rc {
-        repl::source_startup_files(&mut shell, is_login);
+        startup::source_files(&mut shell, is_login);
     }
     if let Some(src) = src {
         run_and_exit(&mut shell, &src);

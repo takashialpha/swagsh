@@ -30,6 +30,9 @@ pub struct Env {
     /// Exported only for the command of a prefix assignment (`B=7 f`); an
     /// `export` while it runs makes it lasting.
     temp_exported: HashSet<String>,
+    /// The variables of the prefix assignments in effect, innermost last.
+    /// A `local` of one starts with its value, as in bash.
+    prefixed: Vec<String>,
     /// Functions `export -f` passes to programs, in bash's form.
     exported_functions: HashSet<String>,
     /// Each function's body, and the file it was read from.
@@ -210,6 +213,7 @@ impl Env {
             vars,
             exported,
             temp_exported: HashSet::default(),
+            prefixed: Vec::new(),
             exported_functions: HashSet::default(),
             optind_writes: 0,
             undynamic: [false; 2],
@@ -899,6 +903,11 @@ impl Env {
             || self.arrays.remove(name).map(Value::Array),
             |v| Some(Value::Scalar(v)),
         );
+        if let Some(Value::Scalar(v)) = &value
+            && self.prefixed.iter().any(|p| p == name)
+        {
+            self.vars.insert(name.to_owned(), v.clone());
+        }
         frame.push(SavedVar {
             name: name.to_owned(),
             value,
@@ -1172,6 +1181,7 @@ impl Env {
             exported: self.is_exported(name),
         };
         self.set(name, value);
+        self.prefixed.push(name.to_owned());
         if !saved.exported {
             self.mark_exported(name);
             if let Some(v) = self.get(name) {
@@ -1185,6 +1195,7 @@ impl Env {
     /// Undoes [`Env::assign_temporarily`], latest first.
     pub fn restore_temporary(&mut self, saved: Vec<TempVar>) {
         for var in saved.into_iter().rev() {
+            self.prefixed.pop();
             if !var.exported {
                 if !self.temp_exported.remove(&var.name) {
                     continue;

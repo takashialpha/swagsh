@@ -12,8 +12,15 @@ env:
 
 jobs:
   test:
-    name: Test, Fmt, Clippy
+    name: Test, Clippy (${{ matrix.target }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Every supported target. The runner's kernel runs 32-bit programs too.
+        target:
+          - x86_64-unknown-linux-gnu
+          - i686-unknown-linux-musl
 
     steps:
       - uses: actions/checkout@v7
@@ -21,7 +28,8 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy, rustfmt
+          components: clippy
+          targets: ${{ matrix.target }}
 
       - name: Install just
         uses: taiki-e/install-action@v2
@@ -33,30 +41,32 @@ jobs:
 
       # The commands live in the justfile, shared with local runs.
       - name: Test
-        run: just test
-
-      - name: Format check
-        run: just fmt
+        run: just test ${{ matrix.target }}
 
       - name: Clippy
-        run: just lint
+        run: just lint ${{ matrix.target }}
 
-      - name: Module boundaries
-        run: just boundaries
-
-  deps:
-    name: Unused dependencies
+  source:
+    name: Fmt, Boundaries, Dependencies
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
 
       - name: Install tools
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-shear, just
+
+      - name: Format check
+        run: just fmt
+
+      - name: Module boundaries
+        run: just boundaries
 
       - name: Unused dependencies
         run: just deps

@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::eval::Shell;
+use crate::env::Env;
 
 pub const ERROR: &str = "1;31";
 pub const GOOD: &str = "32";
@@ -16,15 +16,15 @@ pub const DIM: &str = "2";
 /// were started with.
 static NO_COLOR: AtomicBool = AtomicBool::new(false);
 
-/// Records whether `shell`'s variables refuse color.
-pub fn note(shell: &Shell) {
-    NO_COLOR.store(refused(shell), Ordering::Relaxed);
+/// Records whether the shell's variables refuse color.
+pub fn note(env: &Env) {
+    NO_COLOR.store(refused(env), Ordering::Relaxed);
 }
 
-/// Whether `$NO_COLOR` or `TERM=dumb` in `shell` rule color out.
+/// Whether `$NO_COLOR` or `TERM=dumb` in `env` rule color out.
 #[must_use]
-pub fn refused(shell: &Shell) -> bool {
-    shell.env.get("NO_COLOR").is_some() || shell.env.get("TERM").is_some_and(|t| t == "dumb")
+pub fn refused(env: &Env) -> bool {
+    env.get("NO_COLOR").is_some() || env.get("TERM").is_some_and(|t| t == "dumb")
 }
 
 /// Whether color is ruled out, as the shell last noted or the process
@@ -42,10 +42,11 @@ pub fn stderr() -> bool {
     !no_color() && rustix::termios::isatty(std::io::stderr())
 }
 
-/// Whether standard output should be in color, as `shell` sees it.
+/// Whether standard output should be in color, as the variables in `env`
+/// say.
 #[must_use]
-pub fn stdout(shell: &Shell) -> bool {
-    !refused(shell) && rustix::termios::isatty(std::io::stdout())
+pub fn stdout(env: &Env) -> bool {
+    !refused(env) && rustix::termios::isatty(std::io::stdout())
 }
 
 /// `text` in SGR style `sgr` when `on`.
