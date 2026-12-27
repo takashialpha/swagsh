@@ -230,7 +230,7 @@ what a POSIX script does. These few can:
   `case`, `[[ ]]` and the like.
 - A `for` or `select` variable that is not a plain name (`for 1x in ...`) is
   a syntax error, where bash reports it only when the loop runs.
-- `swagsh -h` is `--help`; `set -h` and `-o hashall` are as in bash.
+- `swagsh -h` is `--help`: use `-o hashall` for bash's `-h`.
 - `BASH_VERSION` is unset; scripts can check `SWAGSH_VERSION` instead.
 - `shopt` takes the options `shopt` lists, and rejects the rest by name.
 - `$-` lists only the options swagsh has.
