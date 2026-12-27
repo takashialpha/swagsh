@@ -470,11 +470,21 @@ pub fn strftime_now(format: &str) -> String {
     strftime_at(format, epoch_seconds())
 }
 
-/// The time now, in seconds since the epoch.
+/// The time now, in seconds since the epoch. Not `time(2)`, whose result is
+/// only as wide as the target's `time_t`.
 #[must_use]
 pub fn epoch_seconds() -> i64 {
-    // SAFETY: a null argument asks `time` only for its return value.
-    unsafe { libc::time(core::ptr::null_mut()) }
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|since| i64::try_from(since.as_secs()).ok())
+        .unwrap_or_default()
+}
+
+/// `time` as the C library takes it, if it fits: `time_t` is 32 bits on some
+/// targets, and its name is deprecated on others, so the caller infers it.
+fn as_time_t<T: TryFrom<i64>>(time: i64) -> Option<T> {
+    T::try_from(time).ok()
 }
 
 /// Seconds-since-the-epoch `time` in local time, formatted by
@@ -486,10 +496,14 @@ pub fn strftime_at(format: &str, time: i64) -> String {
     };
     // SAFETY: `tm` is a plain C struct, for which all-zero is valid.
     let mut tm: libc::tm = unsafe { core::mem::zeroed() };
-    // SAFETY: both pointers are valid for the call.
-    if unsafe { libc::localtime_r(&raw const time, &raw mut tm) }.is_null() {
-        // Out of range: the epoch instead, as bash shows it.
-        let epoch: libc::time_t = 0;
+    // Out of range, of `tm` or of a 32-bit `time_t`: the epoch instead, as
+    // bash shows it.
+    let known = as_time_t(time).is_some_and(|time| {
+        // SAFETY: both pointers are valid for the call.
+        !unsafe { libc::localtime_r(&raw const time, &raw mut tm) }.is_null()
+    });
+    if !known {
+        let epoch = 0;
         // SAFETY: as above.
         if unsafe { libc::localtime_r(&raw const epoch, &raw mut tm) }.is_null() {
             return String::new();

@@ -402,8 +402,6 @@ impl Shell {
         let pgid = getpid();
         let mut sane_termios = None;
         if interactive {
-            let _ = setpgid(Some(pgid), Some(pgid));
-            let _ = tcsetpgrp(std::io::stdin(), pgid);
             sane_termios = tcgetattr(std::io::stdin()).ok();
             // SAFETY: main shell process, single-threaded at startup.
             unsafe {
@@ -417,6 +415,11 @@ impl Shell {
                 let _ = sigaction(Signal::QUIT, SigHandler::Ignore);
                 let _ = sigaction(Signal::HUP, crate::signal::hangup_action());
             }
+            // After `SIGTTOU` is ignored: a group of our own is in the
+            // background until it has the terminal, and asking for it from
+            // there stops us. It is one when a script starts the shell.
+            let _ = setpgid(Some(pgid), Some(pgid));
+            let _ = tcsetpgrp(std::io::stdin(), pgid);
         }
         Self {
             env,

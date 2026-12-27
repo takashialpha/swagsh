@@ -1238,6 +1238,22 @@ mod returning {
     }
 
     #[test]
+    fn an_and_or_list_passes_on_each_status() {
+        for (src, want) in [
+            ("(exit 3) || out=$?", "3"),
+            ("false; (exit 3) || out=$?", "3"),
+            ("[[ a == b ]] || out=$?", "1"),
+            ("(( 0 )) || out=$?", "1"),
+            ("false | (exit 6) || out=$?", "6"),
+            ("! (exit 0) || out=$?", "1"),
+            ("false; (true) && out=$?", "0"),
+            ("(exit 4) || (exit 5) || out=$?", "5"),
+        ] {
+            assert_eq!(var(src, "out"), want, "{src}");
+        }
+    }
+
+    #[test]
     fn return_ends_only_the_sourced_file() {
         let (_dir, file) = sourced_file();
         let src = format!(

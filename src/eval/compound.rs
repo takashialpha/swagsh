@@ -43,6 +43,9 @@ impl Shell {
             status = result?;
             last_negated = items[i].command.negated;
             last_executed = i;
+            // Not only once the list ends: the next command in it may read
+            // `$?`, and a subshell, `[[ ]]` or `(( ))` sets it nowhere else.
+            self.last_status = status;
             match items[i].op {
                 None => break,
                 Some(AndOrOp::And) if !status.is_success() => {
@@ -60,7 +63,6 @@ impl Shell {
                 _ => i += 1,
             }
         }
-        self.last_status = status;
         // `set -e` looks only at the list's last command, if it ran: the
         // operators test the ones before.
         if last_executed == last_index {

@@ -326,6 +326,13 @@ impl Shell {
         // SAFETY: no other thread runs (`fork` joins one left running).
         match unsafe { fork()? } {
             Fork::Child => {
+                if self.monitor && !stage.background {
+                    // As for a simple command: the parent does this too, and
+                    // `SIGTTOU` is still ignored.
+                    let group = stage.pgid.unwrap_or_else(getpid);
+                    let _ = setpgid(None, Some(group));
+                    let _ = tcsetpgrp(std::io::stdin(), group);
+                }
                 // SAFETY: in the child, first thing after `fork`.
                 unsafe { restore_child_signals(self.interactive || self.monitor) };
                 if self.monitor {
@@ -463,12 +470,16 @@ impl Shell {
         // SAFETY: no other thread runs (`fork` joins one left running).
         match unsafe { fork()? } {
             Fork::Child => {
-                // SAFETY: in the child, first thing after `fork`.
-                unsafe { restore_child_signals(self.interactive || self.monitor) };
                 if self.monitor {
                     let my_pid = getpid();
                     let _ = setpgid(Some(my_pid), Some(my_pid));
+                    // The parent does this too, and either may run first: a
+                    // command that touches the terminal before it is handed
+                    // over is stopped. While `SIGTTOU` is still ignored.
+                    let _ = tcsetpgrp(std::io::stdin(), my_pid);
                 }
+                // SAFETY: in the child, first thing after `fork`.
+                unsafe { restore_child_signals(self.interactive || self.monitor) };
                 for a in assignments {
                     let (k, v) = super::split_assignment(a);
                     self.env.export(k, v);
