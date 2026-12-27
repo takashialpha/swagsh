@@ -62,6 +62,20 @@ pub unsafe fn fork() -> Result<Fork, Errno> {
 /// A thread that outlived the wait for it, joined before the next [`fork`].
 static LEFT_RUNNING: Mutex<Option<std::thread::JoinHandle<()>>> = Mutex::new(None);
 
+/// Holds this process still for a moment after every `fork`, so that the child
+/// is always ahead. Which of the two is, is otherwise up to the kernel, and the
+/// parent nearly always wins.
+#[cfg(test)]
+pub fn let_children_run_first() {
+    extern "C" fn wait() {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // SAFETY: `wait` only sleeps, and runs in the parent alone.
+    unsafe {
+        libc::pthread_atfork(None, Some(wait), None);
+    }
+}
+
 /// Lets `thread` finish on its own, as long as it is done before the shell
 /// next forks.
 pub fn leave_running(thread: std::thread::JoinHandle<()>) {

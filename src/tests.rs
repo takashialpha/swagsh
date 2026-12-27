@@ -2707,3 +2707,75 @@ mod completion {
         assert_eq!(complete(&sh, "unset ZQXV_").1, ["ZQXV_COMPLETION"]);
     }
 }
+
+/// The shell on a terminal, which takes a real one and a process of its own:
+/// `script` makes the terminal, and this program runs again on it, for
+/// [`terminal::shell`] alone.
+mod terminal {
+    use super::*;
+
+    /// What that shell is to run.
+    const SCRIPT: &str = "SWAGSH_TEST_SCRIPT";
+
+    /// Not a test but the shell of the others, started by `sh` like any
+    /// command in a script. Without a script there is nothing to do.
+    #[test]
+    fn shell() {
+        let Ok(script) = std::env::var(SCRIPT) else {
+            return;
+        };
+        crate::sys::let_children_run_first();
+        let mut shell = Shell::new(Env::from_process(), true);
+        assert!(shell.run_source(&script, "test").is_ok());
+    }
+
+    /// The lines `script` prints that start with `>`. With `tostop`, printing
+    /// from the background is enough to be stopped, so a line may be missing,
+    /// and when it is the shell that was stopped it is killed in the end.
+    fn printed(script: &str) -> Option<Vec<String>> {
+        if !has_program("script") || !has_program("timeout") {
+            return None;
+        }
+        let _lock = one_at_a_time();
+        let this = std::env::current_exe().ok()?;
+        // Set out here, because the shell puts the terminal back as it found it
+        // after every command.
+        let command = format!(
+            "stty tostop; '{}' --exact tests::terminal::shell; :",
+            this.display()
+        );
+        let output = Command::new("timeout")
+            .args(["-s", "KILL", "20", "script", "-qec", &command, "/dev/null"])
+            .env("SHELL", "/bin/sh")
+            .env(SCRIPT, script)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        let output = String::from_utf8_lossy(&output.stdout).replace('\r', "");
+        let lines = output.lines().filter(|line| line.starts_with('>'));
+        Some(lines.map(ToOwned::to_owned).collect())
+    }
+
+    /// A script's commands are in the script's process group. The shell makes
+    /// one of its own, which is in the background until it has the terminal,
+    /// and asking for it from there is only allowed with `SIGTTOU` ignored.
+    #[test]
+    fn a_script_can_start_the_shell() {
+        if let Some(lines) = printed("echo '>started'") {
+            assert_eq!(lines, [">started"]);
+        }
+    }
+
+    /// A command may use the terminal before the shell has got round to
+    /// handing it over, as `vi` does.
+    #[test]
+    fn a_command_has_the_terminal_from_the_start() {
+        let script = "/bin/echo '>command'
+             (echo '>subshell')
+             echo '>pipeline' | cat
+             /bin/echo '>last' | /bin/cat";
+        if let Some(lines) = printed(script) {
+            assert_eq!(lines, [">command", ">subshell", ">pipeline", ">last"]);
+        }
+    }
+}
