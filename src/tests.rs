@@ -16,7 +16,9 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("swagsh-test-{}-{name}", std::process::id()));
+        // Not `temp_dir`, which holds the environment's lock while it reads:
+        // a shell forked meanwhile by another test could never take it.
+        let dir = PathBuf::from(format!("/tmp/swagsh-test-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
             std::fs::create_dir_all(&dir).is_ok(),
@@ -2488,6 +2490,7 @@ mod manpage {
     #[test]
     fn slow_whatis_is_given_up() {
         use std::os::unix::fs::PermissionsExt as _;
+        let _lock = super::one_at_a_time();
         let dir = super::TempDir::new("whatis");
         let bin = dir.path().join("bin");
         let man1 = dir.path().join("share/man/man1");
@@ -2506,6 +2509,7 @@ mod manpage {
     #[test]
     fn a_pipe_held_past_the_kill_is_given_up() {
         use std::os::unix::fs::PermissionsExt as _;
+        let _lock = super::one_at_a_time();
         if !super::has_program("setsid") {
             return;
         }
@@ -2595,6 +2599,7 @@ Commands:
     #[test]
     fn programs_run_in_an_empty_private_directory() {
         use std::os::unix::fs::PermissionsExt as _;
+        let _lock = super::one_at_a_time();
         let scratch = crate::repl::usage::Scratch::new();
         assert!(scratch.is_some());
         let Some(scratch) = scratch else { return };
@@ -2610,6 +2615,7 @@ Commands:
     #[test]
     fn scripts_are_not_asked() {
         use std::os::unix::fs::PermissionsExt as _;
+        let _lock = super::one_at_a_time();
         let dir = super::TempDir::new("usage");
         let tool = dir.path().join("tool");
         let ran = dir.path().join("ran");
@@ -3163,6 +3169,44 @@ fn a_prefix_assignment_to_exec_is_undone() {
 }
 
 #[test]
+fn commands_need_a_separator() {
+    use crate::parser::parse;
+    for src in [
+        "echo \\*(b)",
+        "x=\\*(b)",
+        "[[ a == \\!(b) ]]",
+        "x=$(echo \\*(b))",
+        "x=$(echo a (b))",
+        "echo a (b)",
+        "{ :; } echo",
+        "(:) echo",
+        "if :; then (:) :; fi",
+        "f() { :; } :",
+    ] {
+        assert!(parse(src).is_err(), "{src}");
+    }
+    assert!(parse("[[ a == \\\\*(b) ]]; x=$(echo \\\\*(b))").is_ok());
+    assert!(parse("f() { (:); }; { f & f; } & if :; then { :; } fi; ((1)); (f)").is_ok());
+}
+
+#[test]
+fn noexec_runs_no_part_of_a_script() {
+    for src in [
+        "echo a | cat",
+        "echo a & wait",
+        "{ echo a; } | cat",
+        "echo $(echo a >&2) | cat",
+        "! echo a | cat",
+        "time echo a | cat",
+        "coproc echo a",
+        "f() { echo a; }; f | cat; f &",
+    ] {
+        assert_eq!(var(&format!("x=$(set -n; {src} 2>&1)"), "x"), "", "{src}");
+        assert_eq!(var(&format!("x=$(set -n\n{src}\n)"), "x"), "", "{src}");
+    }
+}
+
+#[test]
 fn a_loop_variable_is_a_plain_name() {
     use crate::parser::parse;
     for name in ["1x", "a.b", "$x", "\"a\"", "<(:)", "a[1]"] {
@@ -3191,6 +3235,10 @@ fn a_dollar_before_quoted_text_in_a_pattern_stays_apart() {
         ("a =~ $\\ b", "$\\ b"),
         ("a =~ a$\\'b", "a$\\'b"),
         ("a =~ ($\n)", "('$\n')"),
+        ("a =~ ('b'$\n)", "('b$\n')"),
+        ("a =~ 'b'$`:`", "'b$'$(:)"),
+        ("a =~ $\\$$b", "$\\$${b}"),
+        ("a =~ ($\\&$\n)", "($\\&'$\n')"),
         ("a =~ ^a$", "^a$"),
     ] {
         let src = format!("f() {{ [[ {cond} ]]; }}; x=$(declare -f f)");

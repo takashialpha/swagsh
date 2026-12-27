@@ -794,7 +794,7 @@ impl<'src> Lexer<'src> {
                 Some(b'(') if arrays && is_array_head(buf) => {
                     return self.lex_array_items().map(Some);
                 }
-                Some(b'(') if is_extglob_open(buf) => self.lex_group(buf, b'(', b')')?,
+                Some(b'(') if is_extglob_open(buf.as_bytes()) => self.lex_group(buf, b'(', b')')?,
                 Some(b @ (b'<' | b'>')) if buf.is_empty() && self.peek2() == Some(b'(') => {
                     // `<(cmd)` or `>(cmd)`: a process substitution.
                     buf.push(PROC_SUB);
@@ -1411,11 +1411,14 @@ const fn ends_cond_word(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b')')
 }
 
-/// A word so far ending in one of `? * + @ !` (not a `$?`, `$*`, ... before
-/// it), which a `(` turns into an extended pattern group.
-fn is_extglob_open(buf: &str) -> bool {
-    let mut rev = buf.chars().rev();
-    matches!(rev.next(), Some('?' | '*' | '+' | '@' | '!')) && rev.next() != Some('$')
+/// Whether the word so far ends in one of `? * + @ !`, neither escaped nor
+/// part of a `$?`, `$*`, ..., which a `(` turns into an extended pattern group.
+fn is_extglob_open(word: &[u8]) -> bool {
+    let [before @ .., b'?' | b'*' | b'+' | b'@' | b'!'] = word else {
+        return false;
+    };
+    let escapes = before.iter().rev().take_while(|&&b| b == b'\\').count();
+    before.last() != Some(&b'$') && escapes % 2 == 0
 }
 
 /// Rewrites each marker character in `buf[from..to]`, inside quote markers,

@@ -30,6 +30,10 @@ pub(super) fn checks_itself(command: &Command) -> bool {
 
 impl Shell {
     pub(super) fn run_and_or(&mut self, aol: &AndOrList) -> Result<ExitStatus> {
+        // Before anything forks: a pipeline or `&` goes no further either.
+        if self.noexec && !self.interactive {
+            return Ok(ExitStatus::SUCCESS);
+        }
         let items = &aol.items;
         let Some(last_index) = items.len().checked_sub(1) else {
             return Ok(ExitStatus::SUCCESS);

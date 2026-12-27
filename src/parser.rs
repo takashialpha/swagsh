@@ -560,7 +560,12 @@ impl<'src> Parser<'src> {
         let is_async = if self.eat(&Token::Ampersand) {
             true
         } else {
-            self.eat(&Token::Semi);
+            if !self.eat(&Token::Semi)
+                && *self.peek() != Token::Newline
+                && !self.at_list_terminator()
+            {
+                return Err(self.err(format!("unexpected token `{}`", self.peek())));
+            }
             false
         };
 

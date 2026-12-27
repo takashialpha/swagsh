@@ -505,6 +505,10 @@ struct WordPrinter {
     quoted: Option<String>,
     /// What is still to be quoted beyond what the text needs.
     extra: Extra,
+    /// `out` ends in a `$` that is not quoted, as only a pattern's can.
+    after_dollar: bool,
+    /// The last quoted text printed, and where in `out` it starts and ends.
+    printed: (String, usize, usize),
 }
 
 impl WordPrinter {
@@ -597,7 +601,13 @@ impl WordPrinter {
 
     fn bare(&mut self, text: &str) {
         self.flush();
+        // A `$` in a pattern would make `$$` or `$"` with what follows.
+        if self.after_dollar && text.starts_with(['$', '"']) {
+            let quoted = self.take_dollar();
+            self.push_quoted(quoted);
+        }
         self.out.push_str(text);
+        self.after_dollar = text.ends_with('$');
     }
 
     fn flush(&mut self) {
@@ -606,14 +616,12 @@ impl WordPrinter {
         };
         // A `$` in a pattern would make `$'...'` of the quotes: a backslash
         // keeps them apart, but for a newline, which it would remove.
-        if self.out.ends_with('$') {
+        if self.after_dollar {
             match text.chars().next() {
                 None => return,
-                Some('\n' | '\x01'..='\x03') => {
-                    self.out.pop();
-                    text.insert(0, '$');
-                }
+                Some('\n' | '\x01'..='\x03') => text.insert_str(0, &self.take_dollar()),
                 Some(c) => {
+                    self.after_dollar = false;
                     self.out.push('\\');
                     self.out.push(c);
                     text.remove(0);
@@ -623,7 +631,27 @@ impl WordPrinter {
                 }
             }
         }
+        self.push_quoted(text);
+    }
+
+    /// Takes back the bare `$` just printed, to be quoted, along with the
+    /// quoted text it follows: two pairs of quotes would read back as one.
+    fn take_dollar(&mut self) -> String {
+        self.out.pop();
+        let (before, start, end) = std::mem::take(&mut self.printed);
+        if end == self.out.len() && end > 0 {
+            self.out.truncate(start);
+            before + "$"
+        } else {
+            "$".to_owned()
+        }
+    }
+
+    fn push_quoted(&mut self, text: String) {
+        self.after_dollar = false;
+        let start = self.out.len();
         self.out.push_str(&shell_quote_always(&text));
+        self.printed = (text, start, self.out.len());
     }
 }
 

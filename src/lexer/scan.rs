@@ -13,11 +13,13 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 /// Scans one text, by offsets into it.
 pub struct Scanner<'s> {
     s: &'s [u8],
-    /// Where each `$(...)` met so far closes, by the offset just past its
-    /// `(`. A `$((` can fail as commands, having read on to the end, and
+    /// Where each `$(...)` inside another closes, by the offset just past
+    /// its `(`. A `$((` can fail as commands, having read on to the end, and
     /// still close early as arithmetic, after which the text is read again:
     /// measuring what is nested there anew each time would be exponential.
     subs: FxHashMap<usize, Option<usize>>,
+    /// How many substitutions enclose the text being scanned.
+    nesting: usize,
     /// An offset from which no `)` closes an arithmetic expression, so that
     /// none does from before it either, once a scan gets that far.
     arith_unclosed: usize,
@@ -29,6 +31,7 @@ impl<'s> Scanner<'s> {
         Self {
             s,
             subs: FxHashMap::with_hasher(FxBuildHasher),
+            nesting: 0,
             arith_unclosed: usize::MAX,
         }
     }
@@ -46,7 +49,9 @@ impl<'s> Scanner<'s> {
         if let Some(&known) = self.subs.get(&from) {
             return known;
         }
+        self.nesting += 1;
         let commands = self.commands(from);
+        self.nesting -= 1;
         let arith = if self.at(from) != Some(b'(') {
             None
         } else if let Some(close) = commands {
@@ -55,7 +60,10 @@ impl<'s> Scanner<'s> {
             self.arith_end(from + 1)
         };
         let close = arith.map_or(commands, |end| Some(end - 1));
-        self.subs.insert(from, close);
+        // One in no other is not read again, and most are in none.
+        if self.nesting > 0 {
+            self.subs.insert(from, close);
+        }
         close
     }
 
@@ -191,7 +199,7 @@ impl<'s> Scanner<'s> {
                     if arrays && is_array_head(&text) {
                         return self.array_items(i + 1);
                     }
-                    if !is_extglob_open(&text) {
+                    if !super::is_extglob_open(&text) {
                         break;
                     }
                     i = self.group(i, b'(', b')')?;
@@ -669,10 +677,6 @@ fn is_name(text: &[u8]) -> bool {
 
 fn is_array_head(text: &[u8]) -> bool {
     std::str::from_utf8(text).is_ok_and(super::is_array_head)
-}
-
-const fn is_extglob_open(text: &[u8]) -> bool {
-    matches!(text, [.., b'?' | b'*' | b'+' | b'@' | b'!']) && !matches!(text, [.., b'$', _])
 }
 
 /// The delimiter of the here-document whose operator `<<` ends just before
