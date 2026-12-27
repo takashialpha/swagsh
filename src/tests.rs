@@ -3253,3 +3253,36 @@ fn a_new_timezone_is_used_at_once() {
     let src = "x=$(export TZ=UTC; printf '%(%H)T ' 0; TZ=JST-9; printf '%(%H)T ' 0; TZ=UTC printf '%(%H)T' 0)";
     assert_eq!(var(src, "x"), "00 09 00");
 }
+
+mod braces {
+    use std::time::{Duration, Instant};
+
+    use crate::brace::expand;
+
+    #[test]
+    fn an_item_does_not_join_what_follows() {
+        let words = |raw| expand(raw).unwrap_or_default().join(" ");
+        assert_eq!(words("{a$,b}{c,d}"), "a$c a$d bc bd");
+        assert_eq!(words("{a,{b,c}{1..2}}x"), "ax b1x b2x c1x c2x");
+    }
+
+    // The limits are checked before the work is done, and nesting is read
+    // once, not once a level.
+    #[test]
+    fn too_many_words_are_refused_at_once() {
+        let start = Instant::now();
+        let deep = 100_000;
+        for raw in [
+            "{1..9999999}{a,b}{0001..9999}{1..9999999}".repeat(50),
+            "{a..z}".repeat(100),
+            "{,}".repeat(100),
+            format!("{{1..1048576}}{}", "x".repeat(100)),
+            "{a,".repeat(deep) + &"}".repeat(deep),
+        ] {
+            assert!(expand(&raw).is_none());
+        }
+        let nested = "{".repeat(deep) + "1..2" + &"}".repeat(deep);
+        assert_eq!(expand(&nested).map(|words| words.len()), Some(2));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+}
