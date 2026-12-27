@@ -24,7 +24,7 @@ use crate::eval::Shell;
 use crate::jobs::ExitStatus;
 
 use cli::dispatch;
-pub use env::restore_options;
+pub use env::{command_line_help, is_command_line_option, restore_options};
 use help::{HelpPage, hand_parsed, page};
 
 pub type BuiltinFn = fn(&mut Shell, &[&str]) -> anyhow::Result<ExitStatus>;

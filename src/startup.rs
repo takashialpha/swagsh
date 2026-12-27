@@ -7,7 +7,8 @@ use crate::builtins::flow::ExitRequest;
 use crate::errfmt::emit;
 use crate::eval::Shell;
 
-/// Sources the profile (login), then `$ENV` and the rc file (interactive).
+/// Sources the profile (login), then `$ENV` (interactive), then the rc file
+/// (interactive, but not login).
 ///
 /// A login shell reads the profile with `-c` and scripts too. `$ENV` comes
 /// after the profile so the profile can set it, and before the rc file so

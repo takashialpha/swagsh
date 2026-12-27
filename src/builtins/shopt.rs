@@ -17,7 +17,7 @@ const OPTIONS: &[(&str, &str)] = &[
         "Typing a directory's name at the prompt changes to it",
     ),
     ("dotglob", "Patterns match names starting with `.` too"),
-    ("expand_aliases", "Expand aliases (always on)"),
+    ("expand_aliases", "Expand aliases"),
     (
         "extglob",
         "Extended patterns: ?(...), *(...), +(...), @(...), !(...)",

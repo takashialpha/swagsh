@@ -103,12 +103,7 @@ impl Help for Set {
             "-o OPTION".to_owned(),
             "Turn on OPTION, by its long name".to_owned(),
         )];
-        for o in OPTIONS {
-            options.push(o.letter.map_or_else(
-                || (format!("-o {}", o.name), o.what.to_owned()),
-                |l| (format!("-{l}"), format!("{} ({})", o.what, o.name)),
-            ));
-        }
+        options.extend(OPTIONS.iter().map(|o| o.help_row(o.letter)));
         let options: Vec<(&str, &str)> = options
             .iter()
             .map(|(f, w)| (f.as_str(), w.as_str()))
@@ -242,6 +237,42 @@ struct ShellOption {
     what: &'static str,
 }
 
+impl ShellOption {
+    /// How a help page lists it: by `letter`, or else by its long name.
+    fn help_row(&self, letter: Option<char>) -> (String, String) {
+        letter.map_or_else(
+            || (format!("-o {}", self.name), self.what.to_owned()),
+            |l| (format!("-{l}"), format!("{} ({})", self.what, self.name)),
+        )
+    }
+}
+
+/// Whether the command line takes `letter` as `set` does. `-h` there is
+/// `--help`, but `+h` is still `set +h`.
+pub fn is_command_line_option(letter: char, enable: bool) -> bool {
+    OPTIONS.iter().any(|o| o.letter == Some(letter)) && !(enable && letter == 'h')
+}
+
+/// The `set` and `shopt` options, for `swagsh --help`, which lists `-n`
+/// itself.
+pub fn command_line_help() -> clap::builder::StyledStr {
+    let mut rows: Vec<_> = OPTIONS
+        .iter()
+        .filter(|o| o.letter != Some('n'))
+        .map(|o| o.help_row(o.letter.filter(|&l| is_command_line_option(l, true))))
+        .collect();
+    rows.push((
+        "-o OPTION".to_owned(),
+        "Turn on any `set` option, by its long name".to_owned(),
+    ));
+    rows.push((
+        "-O OPTION".to_owned(),
+        "Turn on a `shopt` option (`help shopt` lists them)".to_owned(),
+    ));
+    let rows: Vec<(&str, &str)> = rows.iter().map(|(f, w)| (f.as_str(), w.as_str())).collect();
+    super::help::section("Shell options (`+` instead of `-` turns one off)", &rows)
+}
+
 /// Every `set` option this shell implements, in `set -o` listing order.
 const OPTIONS: &[ShellOption] = &[
     ShellOption {
@@ -250,14 +281,14 @@ const OPTIONS: &[ShellOption] = &[
         what: "Export every variable that is assigned",
     },
     ShellOption {
+        letter: Some('B'),
+        name: "braceexpand",
+        what: "Expand `{a,b}` braces",
+    },
+    ShellOption {
         letter: None,
         name: "emacs",
         what: "Emacs keys at the prompt (the opposite of `vi`)",
-    },
-    ShellOption {
-        letter: Some('B'),
-        name: "braceexpand",
-        what: "Expand `{a,b}` braces (always on)",
     },
     ShellOption {
         letter: Some('e'),
@@ -277,7 +308,7 @@ const OPTIONS: &[ShellOption] = &[
     ShellOption {
         letter: Some('h'),
         name: "hashall",
-        what: "Remember where commands are found (always on)",
+        what: "Remember where commands are found",
     },
     ShellOption {
         letter: Some('H'),

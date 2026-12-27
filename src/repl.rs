@@ -86,7 +86,7 @@ pub fn run_interactive(mut shell: Shell, cli: &Cli) -> Result<()> {
                     continue;
                 };
                 if shell.verbose {
-                    crate::errfmt::eprint_bytes(&full_text);
+                    crate::errfmt::echo_source(&full_text);
                 }
                 // One history entry for the whole command, however many lines it took.
                 let entry = if settings.history.ignore_space {

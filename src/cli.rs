@@ -1,5 +1,7 @@
 use clap::Parser;
 
+use crate::builtins::is_command_line_option;
+
 /// A fast, minimal, modern Linux shell. Named after swag, slang for stylish flair.
 // Each bool is a separate flag, never built positionally.
 #[allow(clippy::struct_excessive_bools)]
@@ -7,17 +9,16 @@ use clap::Parser;
 #[command(
     name = "swagsh",
     version,
-    after_help = "Also takes the options of `set` (-e, -u, -x, -o NAME, +o NAME, ...) and of \
-                  `shopt` (-O NAME, +O NAME)"
+    after_help = crate::builtins::command_line_help()
 )]
 pub struct Cli {
-    /// Execute CMD then exit. The first remaining positional becomes $0, the
-    /// rest $1, $2, ...
+    /// Run CMD, then exit.
     #[arg(short = 'c', value_name = "CMD")]
     pub command: Option<String>,
 
     /// Check syntax without running anything.
-    #[arg(long = "dry-run")]
+    // `-n` goes through `split_set_options`: named here for `--help`.
+    #[arg(short = 'n', long = "dry-run")]
     pub no_execute: bool,
 
     /// Skip sourcing startup files.
@@ -68,9 +69,6 @@ impl Cli {
     }
 }
 
-/// The letters of the `set` options that may be given on the command line.
-const SET_LETTERS: &str = "aBbCEefHmnTuvx";
-
 /// Splits the shell's arguments (without `argv[0]`) into those for [`Cli`]
 /// and the `set` and `shopt` options among them (`-e`, `+x`,
 /// `-o pipefail`, `-O extglob`).
@@ -102,11 +100,14 @@ pub fn split_set_options(args: impl IntoIterator<Item = String>) -> (Vec<String>
         };
         let own = if sign == '-' { "csil" } else { "" };
         let letters = &arg[1..];
-        if !letters
+        // `set` reports a bad `+` option: clap takes `+` words as operands.
+        let unknown = letters
             .chars()
-            .all(|c| SET_LETTERS.contains(c) || c == 'o' || c == 'O' || own.contains(c))
+            .find(|&c| !(is_command_line_option(c, true) || "oO".contains(c) || own.contains(c)));
+        if sign == '-'
+            && let Some(unknown) = unknown
         {
-            cli.push(arg);
+            cli.push(format!("-{unknown}"));
             continue;
         }
         for c in letters.chars() {

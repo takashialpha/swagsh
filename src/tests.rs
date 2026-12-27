@@ -3286,3 +3286,37 @@ mod braces {
         assert!(start.elapsed() < Duration::from_secs(5));
     }
 }
+
+#[test]
+fn help_lists_every_command_line_option_once() {
+    use clap::CommandFactory as _;
+    let help = crate::cli::Cli::command().render_help().to_string();
+    assert!(help.contains("-n, --dry-run"), "{help}");
+    let mut seen = std::collections::HashSet::new();
+    for line in help.lines().filter(|l| l.trim_start().starts_with('-')) {
+        let flags = line.trim().split("  ").next().unwrap_or_default();
+        for flag in flags.split(", ") {
+            assert!(seen.insert(flag.to_owned()), "{flag} twice: {help}");
+        }
+    }
+    for letter in ('a'..='z').chain('A'..='Z') {
+        if crate::builtins::is_command_line_option(letter, true) {
+            assert!(seen.contains(&format!("-{letter}")), "-{letter}: {help}");
+        }
+    }
+}
+
+#[test]
+fn unknown_command_line_options_are_not_operands() {
+    let split = |args: &[&str]| crate::cli::split_set_options(args.iter().map(|&a| a.to_owned()));
+    let words = |words: &[&str]| words.iter().map(|&w| w.to_owned()).collect::<Vec<_>>();
+    assert_eq!(split(&["+Z", "x"]), (words(&["--", "x"]), words(&["+Z"])));
+    assert_eq!(split(&["+h", "x"]), (words(&["--", "x"]), words(&["+h"])));
+    assert_eq!(split(&["-eZ", "x"]).0, words(&["-Z", "--", "x"]));
+}
+
+#[test]
+fn verbose_echoes_whole_lines() {
+    let src = "verbose_out=$({ set -v; eval 'echo b'; } 2>&1)";
+    assert_eq!(var(src, "verbose_out"), "echo b\nb");
+}

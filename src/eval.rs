@@ -890,7 +890,7 @@ impl Shell {
             // What was read before `set -v` is not echoed once it is on.
             let end = parser.consumed_offset().max(echoed);
             if self.verbose {
-                crate::errfmt::eprint_bytes(&src[echoed..end]);
+                crate::errfmt::echo_source(&src[echoed..end]);
             }
             echoed = end;
             match next {

@@ -27,7 +27,7 @@ $ swagsh
 hello, takashi
 ~/code/swagsh on main
 ❯ files=(src/*.rs); echo "${#files[@]} files, the first is ${files[0]}"
-23 files, the first is src/ast.rs
+24 files, the first is src/ast.rs
 ~/code/swagsh on main
 ❯ [[ $PWD == */swagsh ]] && echo "counting to $(( 2 ** 3 ))"
 counting to 8
@@ -104,22 +104,23 @@ read-loop` just those.
 
 | Workload | vs bash | vs dash |
 |:---|:---:|:---:|
-| Building a string (`s="$s$i,"`) | **~33x faster** | **~1.8x faster** |
-| `while read` over a file | **~6x faster** | ~1.3x slower |
-| Recursive function calls | **~4.6x faster** | ~1.1x slower |
-| `[[ ]]` and `[ ]` conditions | **~3.2x faster** | (dash lacks `[[ ]]`) |
-| Parameter expansion (`${x##*/}`, `${x/a/b}`, ...) | **~3.1x faster** | (dash lacks `${x/a/b}`) |
-| Arrays (`a+=(x)`, `${#a[@]}`, iterating) | **~2.7x faster** | (dash lacks arrays) |
-| `case` pattern matching | **~2.7x faster** | **~1.3x faster** |
-| `eval` and many distinct variables | **~2.6x faster** | **~3.7x faster** |
-| Arithmetic and `[ ]` loops | **~2.5x faster** | **~1.3x faster** |
-| `printf -v` formatting | **~1.9x faster** | (dash lacks `-v`) |
-| Function calls with a redirect | **~1.8x faster** | about even |
-| Command substitution (`$(...)`) | **~1.4x faster** | ~1.2x slower |
-| Startup (`exit 0`) | **~1.3x faster** | ~1.4x slower |
-| Pipelines, running external commands | about even | about even |
+| Building a string (`s="$s$i,"`) | **~24x faster** | **~1.3x faster** |
+| `while read` over a file | **~5.3x faster** | ~1.4x slower |
+| Recursive function calls | **~4.2x faster** | ~1.1x slower |
+| Parameter expansion (`${x##*/}`, `${x/a/b}`, ...) | **~2.9x faster** | (dash lacks `${x/a/b}`) |
+| `[[ ]]` and `[ ]` conditions | **~2.9x faster** | (dash lacks `[[ ]]`) |
+| `case` pattern matching | **~2.6x faster** | **~1.3x faster** |
+| Arrays (`a+=(x)`, `${#a[@]}`, iterating) | **~2.5x faster** | (dash lacks arrays) |
+| `eval` and many distinct variables | **~2.4x faster** | **~3.4x faster** |
+| Arithmetic and `[ ]` loops | **~2.4x faster** | **~1.3x faster** |
+| `printf -v` formatting | **~1.7x faster** | (dash lacks `-v`) |
+| Function calls with a redirect | **~1.7x faster** | about even |
+| Command substitution (`$(...)`) | **~1.3x faster** | ~1.3x slower |
+| Startup (`exit 0`) | **~1.1x faster** | ~1.2x slower |
+| Pipelines | about even | about even |
+| Running external commands | about even | ~1.1x slower |
 | `mapfile` of 50,000 lines | ~1.2x slower | (dash lacks `mapfile`) |
-| Parsing a 40,000-function script | ~1.1x slower | **~1.6x faster** |
+| Parsing a 40,000-function script | ~1.1x slower | **~1.5x faster** |
 | Pathname expansion (`*/*.txt`, 2,000 files) | ~1.1x slower | ~1.4x slower |
 
 Where dash stays ahead, the cost is mostly `fork` (a larger process to
@@ -155,7 +156,8 @@ Build with the latest stable Rust: swagsh tracks the stable channel rather than 
 | `x86_64-unknown-linux-gnu` | `x86_64-linux` | |
 | `i686-unknown-linux-musl` | `i686-linux-musl` | 32-bit, one static binary that needs nothing else installed: for small or emulated machines |
 
-CI tests and lints both, and every release has an archive of each. The second
+CI tests and lints both, and every release from 1.0.2 on has an archive of
+each. The second
 needs no C toolchain, only `rustup target add i686-unknown-linux-musl`; in a
 checkout, `just build i686-unknown-linux-musl` does the rest. `cargo install`
 does not read the checkout's settings, so tell it which linker to use:
@@ -222,6 +224,13 @@ what a POSIX script does. These few can:
 
 - `.*` never matches `.` or `..` (as in bash 5.2 and later).
 - Associative arrays list their keys in sorted order.
+- A command substitution keeps `set -e`, as POSIX says and bash's POSIX mode
+  does. `shopt -u inherit_errexit` gives bash's default.
+- The `DEBUG` trap runs before simple commands only, not before `for`,
+  `case`, `[[ ]]` and the like.
+- A `for` or `select` variable that is not a plain name (`for 1x in ...`) is
+  a syntax error, where bash reports it only when the loop runs.
+- `swagsh -h` is `--help`; `set -h` and `-o hashall` are as in bash.
 - `BASH_VERSION` is unset; scripts can check `SWAGSH_VERSION` instead.
 - `shopt` takes the options `shopt` lists, and rejects the rest by name.
 - `$-` lists only the options swagsh has.
@@ -344,9 +353,14 @@ So `format = "\\w\\g\\c \\$ "` gives `~/code/swagsh main * 3.2s $` (TOML
 doubles the backslashes). The branch is read from `.git` directly, so
 `show = "branch"` keeps the prompt instant in a very large repository.
 
-Startup files are still sourced as before: `~/.swagsh_profile` for a login
-shell (`-l`, with `-c` or a script too), then `$ENV` and `~/.swagshrc` for an
-interactive one (`-i` included). `--no-rc` skips them all. `startup.run` comes
+Startup files are separate, and are shell scripts:
+
+- `~/.swagsh_profile`: a login shell (`-l`, with `-c` or a script too).
+- The file `$ENV` names: an interactive shell (`-i` included), login or not.
+- `~/.swagshrc`: an interactive shell that is not a login shell. To have it in
+  both, source it from `~/.swagsh_profile`, as is done with bash's.
+
+They are read in that order, and `--no-rc` skips them all. `startup.run` comes
 after them, so it can use what they define, and only at a prompt: a greeting
 such as `fastfetch` belongs there rather than in `~/.swagshrc`, which
 `swagsh -ic` reads too.
@@ -393,7 +407,8 @@ descriptor, defines an `unsafe fn` or calls an unchecked std function. It
 holds what rustix does not expose publicly (`fork`, `execve`, `sigaction`,
 `sigprocmask`, and a few C library services) and the safe descriptor
 wrappers everything else uses. Elsewhere, `unsafe` appears only around calls
-to its `fork`, `execve` and `sigaction`, whose contracts the caller must keep.
+to its own unsafe functions (`fork`, `execve`, and those that set signal
+handling), whose contracts the caller must keep.
 
 Everything else goes through rustix's stable public API.
 

@@ -77,7 +77,7 @@ pub fn run(shell: &mut Shell) -> ! {
             Ok(program) => program,
         };
         if shell.verbose {
-            crate::errfmt::eprint_bytes(&src);
+            crate::errfmt::echo_source(&src);
         }
         first_line += src.matches('\n').count();
         src.clear();
