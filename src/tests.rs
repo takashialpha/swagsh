@@ -1586,13 +1586,12 @@ mod bash_details {
 
     #[test]
     fn term_with_an_exit_trap_does_not_wait_for_a_substitution() {
-        let start = std::time::Instant::now();
+        // The shell's own clock: one out here would count the wait for the lock.
         let sh = run(
-            "out=$( (trap 'echo bye' EXIT; x=$(sleep 5); echo after) & sleep 0.3; kill -TERM $!; \
-             wait $!; echo $?)",
+            "SECONDS=0; out=$( (trap 'echo bye' EXIT; x=$(sleep 10); echo after) & sleep 0.3; \
+             kill -TERM $!; wait $!; echo $?); quick=$((SECONDS < 8))",
         );
-        all(&sh, &[("out", "bye\n143")]);
-        assert!(start.elapsed() < std::time::Duration::from_secs(3));
+        all(&sh, &[("out", "bye\n143"), ("quick", "1")]);
     }
 
     #[test]
@@ -1847,14 +1846,13 @@ mod bash_details {
 
     #[test]
     fn patterns_search_in_linear_time() {
-        let started = std::time::Instant::now();
         let sh = run(
-            "shopt -s extglob; x=$(printf '%.0sxya' {1..8000}); a=${x//a*b/}; a=${#a}; \
-             y=$(printf '%.0sbc' {1..1000}); b=${y//+(b)/c}; b=${#b}",
+            "SECONDS=0; shopt -s extglob; x=$(printf '%.0sxya' {1..8000}); a=${x//a*b/}; a=${#a}; \
+             y=$(printf '%.0sbc' {1..1000}); b=${y//+(b)/c}; b=${#b}; \
+             quick=$((SECONDS < 5))",
         );
-        all(&sh, &[("a", "24000"), ("b", "2000")]);
         // Quadratic, it took several seconds even optimized.
-        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        all(&sh, &[("a", "24000"), ("b", "2000"), ("quick", "1")]);
     }
 
     #[test]
@@ -2131,7 +2129,9 @@ mod config_file {
 
     #[test]
     fn startup_commands_run_in_order_past_a_failure() {
-        let mut sh = run("g() { out+=\"[$1]\"; }");
+        let _lock = one_at_a_time();
+        let mut sh = Shell::new(Env::from_process(), false);
+        assert!(sh.run_source("g() { out+=\"[$1]\"; }", "test").is_ok());
         let commands = ["g a", "nope_cmd_xyz 2>/dev/null", "g 'b c'", "false"].map(String::from);
         crate::repl::run_startup(&mut sh, &commands);
         assert_eq!(sh.env.get("out").as_deref(), Some("[a][b c]"));
@@ -2733,10 +2733,10 @@ mod terminal {
     /// from the background is enough to be stopped, so a line may be missing,
     /// and when it is the shell that was stopped it is killed in the end.
     fn printed(script: &str) -> Option<Vec<String>> {
+        let _lock = one_at_a_time();
         if !has_program("script") || !has_program("timeout") {
             return None;
         }
-        let _lock = one_at_a_time();
         let this = std::env::current_exe().ok()?;
         // Set out here, because the shell puts the terminal back as it found it
         // after every command.
