@@ -1602,6 +1602,24 @@ mod bash_details {
     }
 
     #[test]
+    fn a_job_that_stops_again_is_still_there() {
+        let sh = run(
+            "w=$(set -m; sh -c 'kill -STOP $$; kill -STOP $$; exit 7'; a=$?; fg; b=$?; fg; \
+             echo $a $b $?) 2>/dev/null",
+        );
+        all(&sh, &[("w", "147 147 7")]);
+    }
+
+    #[test]
+    fn fg_waits_for_all_of_a_pipeline() {
+        let sh = run(
+            "w=$(set -m; sh -c 'kill -STOP $$' | sh -c 'kill -STOP $$; sleep 0.2; exit 5'; fg; \
+             echo $?) 2>/dev/null",
+        );
+        all(&sh, &[("w", "5")]);
+    }
+
+    #[test]
     fn killing_a_stopped_job_continues_it() {
         let sh = run("sleep 30 & kill -STOP $!; sleep 0.2; kill %1; wait $!; a=$?");
         all(&sh, &[("a", "143")]);
@@ -2729,6 +2747,26 @@ mod terminal {
         assert!(shell.run_source(&script, "test").is_ok());
     }
 
+    /// The same in a fork, for what the shell does before it has the terminal.
+    /// A test has a thread besides its own, and gets a little further after a
+    /// stop than the shell would. A fork has one thread, like the shell.
+    #[test]
+    fn forked_shell() {
+        if std::env::var_os(SCRIPT).is_none() {
+            return;
+        }
+        // SAFETY: the other thread waits for this one, and holds nothing.
+        let forked = unsafe { crate::sys::fork() };
+        assert!(forked.is_ok(), "cannot fork");
+        if let Ok(crate::sys::Fork::ParentOf(child)) = forked {
+            let options = rustix::process::WaitOptions::empty();
+            assert!(rustix::process::waitpid(Some(child), options).is_ok());
+        } else {
+            shell();
+            std::process::exit(0);
+        }
+    }
+
     /// The lines `script` prints that start with `>`. With `tostop`, printing
     /// from the background is enough to be stopped, so a line may be missing,
     /// and when it is the shell that was stopped it is killed in the end.
@@ -2748,6 +2786,7 @@ mod terminal {
             .args(["-s", "KILL", "20", "script", "-qec", &command, "/dev/null"])
             .env("SHELL", "/bin/sh")
             .env(SCRIPT, script)
+            .env("SWAGSH_TEST_EXE", this)
             .stdin(std::process::Stdio::null())
             .output()
             .ok()?;
@@ -2776,6 +2815,22 @@ mod terminal {
              /bin/echo '>last' | /bin/cat";
         if let Some(lines) = printed(script) {
             assert_eq!(lines, [">command", ">subshell", ">pipeline", ">last"]);
+        }
+    }
+
+    /// One started with `&` stops, and the terminal stays with whoever is
+    /// using it. `fg` is what gives it the terminal.
+    #[test]
+    fn a_shell_in_the_background_leaves_the_terminal_alone() {
+        // Straight to the terminal, because what this program prints about its
+        // tests would be enough to stop it.
+        let script = format!(
+            "{SCRIPT}='echo \">inner\" >/dev/tty' \"$SWAGSH_TEST_EXE\" --exact \\
+                 tests::terminal::forked_shell >/dev/null 2>&1 &
+             sleep 0.5; /bin/echo '>outer'; fg"
+        );
+        if let Some(lines) = printed(&script) {
+            assert_eq!(lines, [">outer", ">inner"]);
         }
     }
 }

@@ -651,7 +651,11 @@ impl Shell {
     /// A script that gets `^C` meanwhile dies of it only once they are done,
     /// and not if one of them caught it, as in bash: a program that handles
     /// `^C` (an editor, a REPL) and goes on leaves the script running.
-    pub(super) fn wait_foreground(&mut self, pids: &[Pid]) -> Result<Vec<ExitStatus>> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying `waitpid` syscall fails.
+    pub fn wait_foreground(&mut self, pids: &[Pid]) -> Result<Vec<ExitStatus>> {
         let holds = !self.interactive
             && !self.traps.contains_key(&SIGINT)
             && !self.was_ignored_on_entry(SIGINT);

@@ -2,7 +2,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use anyhow::{Error, Result};
-use rustix::process::{Pid, Signal, getpid, setpgid};
+use rustix::process::{Pid, Signal, getpgrp, getpid, kill_current_process_group, setpgid};
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcgetpgrp, tcsetattr, tcsetpgrp};
 
 use crate::ast::{Command, Program, Redirect, RedirectKind, SimpleCmd, Word};
@@ -396,12 +396,29 @@ pub struct GetoptsState {
     pub optind_writes: u64,
 }
 
+/// Stops until the terminal is this process group's, as a shell started with
+/// `&` has to: taking it would be taking it from whoever is typing. Whoever
+/// started it gives it the terminal with `fg`.
+fn wait_for_the_terminal() {
+    // Nobody can continue a group whose parents are gone, so stopping it does
+    // nothing, and asking for ever would be a loop.
+    for _ in 0..16 {
+        match tcgetpgrp(std::io::stdin()) {
+            Ok(owner) if owner != getpgrp() => {
+                let _ = kill_current_process_group(Signal::TTIN);
+            }
+            _ => break,
+        }
+    }
+}
+
 impl Shell {
     #[must_use]
     pub fn new(env: Env, interactive: bool) -> Self {
         let pgid = getpid();
         let mut sane_termios = None;
         if interactive {
+            wait_for_the_terminal();
             sane_termios = tcgetattr(std::io::stdin()).ok();
             // SAFETY: main shell process, single-threaded at startup.
             unsafe {

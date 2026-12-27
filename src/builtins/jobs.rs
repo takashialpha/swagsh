@@ -2,12 +2,11 @@
 
 use anyhow::{Result, anyhow};
 use clap::Parser;
-use rustix::io::Errno;
-use rustix::process::{Signal, WaitOptions, kill_process_group, waitpgid};
+use rustix::process::{Pid, Signal, kill_process_group};
 use rustix::termios::tcsetpgrp;
 
 use crate::eval::Shell;
-use crate::jobs::{ExitStatus, Job, JobState, decode_wait_status};
+use crate::jobs::{ExitStatus, Job, JobState};
 
 use super::Builtin;
 
@@ -74,6 +73,18 @@ impl Builtin for JobsBuiltin {
     }
 }
 
+/// Lets a stopped job go on. Marked first: it may be done, or stop again, as
+/// soon as it is let.
+fn continue_job(shell: &mut Shell, pgid: Pid) -> Result<()> {
+    if let Some(job) = shell.jobs.by_pgid_mut(pgid)
+        && job.state == JobState::Stopped
+    {
+        job.state = JobState::Running;
+        job.stop_announced = false;
+    }
+    Ok(kill_process_group(pgid, Signal::CONT)?)
+}
+
 #[derive(Parser)]
 #[command(name = "fg", about = "Move a job to the foreground")]
 pub struct FgBuiltin {
@@ -87,33 +98,27 @@ impl Builtin for FgBuiltin {
             return Err(anyhow!("fg: no job control"));
         }
         let id = parse_job_id(shell, self.job.as_deref());
-        let (pgid, cmd) = find_job(shell, id)
-            .map(|j| (j.pgid, j.command.clone()))
-            .ok_or_else(|| anyhow!("fg: no such job: {id}"))?;
-        eprintln!("{cmd}");
-        kill_process_group(pgid, Signal::CONT)?;
+        let job = find_job(shell, id).ok_or_else(|| anyhow!("fg: no such job: {id}"))?;
+        let pgid = job.pgid;
+        let left: Vec<Pid> = job
+            .pids
+            .iter()
+            .zip(&job.statuses)
+            .filter_map(|(&pid, status)| status.is_none().then_some(pid))
+            .collect();
+        eprintln!("{}", job.command);
+        // Before it goes on, or it may use the terminal too early and be
+        // stopped again.
         let _ = tcsetpgrp(std::io::stdin(), pgid);
-        let status = loop {
-            match waitpgid(pgid, WaitOptions::UNTRACED) {
-                Ok(Some((_, ws))) => {
-                    if let Some(exit) = decode_wait_status(ws) {
-                        break exit;
-                    } else if ws.stopped() {
-                        let _ = tcsetpgrp(std::io::stdin(), shell.pgid);
-                        shell.restore_terminal();
-                        break ExitStatus(
-                            128 + ws.stopping_signal().unwrap_or(crate::jobs::SIGTSTP),
-                        );
-                    }
-                }
-                Ok(None) => {}
-                Err(e) if e == Errno::INTR => {}
-                Err(e) => return Err(e.into()),
-            }
-        };
+        let waited = continue_job(shell, pgid).and_then(|()| shell.wait_foreground(&left));
         let _ = tcsetpgrp(std::io::stdin(), shell.pgid);
         shell.restore_terminal();
-        shell.jobs.remove(id);
+        let waited = waited?;
+        let status = match find_job(shell, id).map(|j| &j.state) {
+            Some(JobState::Done(status)) => *status,
+            _ => waited.last().copied().unwrap_or(ExitStatus::SUCCESS),
+        };
+        shell.jobs.remove_unless_stopped(id);
         Ok(status)
     }
 }
@@ -134,11 +139,7 @@ impl Builtin for BgBuiltin {
         let pgid = find_job(shell, id)
             .map(|j| j.pgid)
             .ok_or_else(|| anyhow!("bg: no such job: {id}"))?;
-        kill_process_group(pgid, Signal::CONT)?;
-        if let Some(job) = shell.jobs.by_pgid_mut(pgid) {
-            job.state = JobState::Running;
-            job.stop_announced = false;
-        }
+        continue_job(shell, pgid)?;
         eprintln!("[{id}]+ {pgid} &");
         Ok(ExitStatus::SUCCESS)
     }
