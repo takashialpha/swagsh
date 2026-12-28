@@ -13,6 +13,8 @@
 
 **A fast, minimal, modern Linux shell. Named after swag, slang for stylish flair.**
 
+**[▶ Try it in your browser](https://takashialpha.com/tty)**, nothing to install
+
 [![crates.io](https://img.shields.io/crates/v/swagsh?style=flat-square&color=64b4ff&labelColor=161616)](https://crates.io/crates/swagsh)
 [![License](https://img.shields.io/crates/l/swagsh?style=flat-square&color=2E8B57&label=license&labelColor=161616&v=2)](LICENSE)
 
@@ -20,30 +22,11 @@
 
 ---
 
-```sh
-$ swagsh
-~/code/swagsh on main
-❯ greet() { echo "hello, ${1:-world}"; }; greet takashi
-hello, takashi
-~/code/swagsh on main
-❯ files=(src/*.rs); echo "${#files[@]} files, the first is ${files[0]}"
-24 files, the first is src/ast.rs
-~/code/swagsh on main
-❯ [[ $PWD == */swagsh ]] && echo "counting to $(( 2 ** 3 ))"
-counting to 8
-~/code/swagsh on main
-❯ cargo build --release
-    Finished `release` profile [optimized] target(s) in 24.31s
-~/code/swagsh on main took 24s
-❯ sleep 30 &
-[1] 9182
-~/code/swagsh on main
-❯ jobs
-[1]+  Running                    sleep 30 &
-~/code/swagsh on main
-❯ help -d cd
-cd - Change the shell working directory
-```
+## Try it in your browser
+
+**[takashialpha.com/tty](https://takashialpha.com/tty)** runs swagsh without installing anything. It is the real shell, not an imitation: a small Linux starts in the page, about 4 MB, and swagsh runs on that. What you do there stays in your browser.
+
+To have it on your own machine, see [Installation](#installation).
 
 ---
 
