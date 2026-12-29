@@ -66,11 +66,18 @@ Syntax highlighting, Tab completion in a menu you move through (other programs' 
 </td>
 </tr>
 <tr>
-<td colspan="2">
+<td>
 
 **Built-in help**
 
 `help` lists every builtin; `help NAME` (or `NAME --help`) shows its options, with examples, in color on a terminal.
+
+</td>
+<td>
+
+**Safe by design**
+
+Written in Rust. The unsafe code a shell can't do without lives in one small module, and the rest of swagsh only calls into it.
 
 </td>
 </tr>
