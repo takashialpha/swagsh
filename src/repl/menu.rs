@@ -457,7 +457,7 @@ pub fn printable(text: &str) -> std::borrow::Cow<'_, str> {
     out.into()
 }
 
-/// `text` cut to `room` columns, ending in `…` if cut.
+/// `text` cut to `room` columns, ending in an ellipsis if cut.
 #[must_use]
 pub fn cut(text: &str, room: usize) -> String {
     if text.width() <= room {

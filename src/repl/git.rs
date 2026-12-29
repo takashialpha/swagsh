@@ -26,7 +26,8 @@ pub struct Info {
 }
 
 impl Info {
-    /// The branch and its state as the prompt shows them: `main *+?↑1↓2`.
+    /// The branch and its state as the prompt shows them: `main *+?`, then
+    /// arrows with the commits ahead and behind.
     #[must_use]
     pub fn render(&self) -> String {
         let mut marks = String::new();

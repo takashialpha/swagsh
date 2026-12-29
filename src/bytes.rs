@@ -73,7 +73,7 @@ pub fn encode(text: &str) -> Cow<'_, [u8]> {
 }
 
 /// `text` with stand-ins that together make UTF-8 made that character:
-/// `$'\xc3'$'\xa9'` is `é`, one character, as in bash.
+/// `$'\xc3'$'\xa9'` is one character (U+00E9), as in bash.
 #[must_use]
 pub fn normalize(text: String) -> String {
     if !has_raw(&text) {

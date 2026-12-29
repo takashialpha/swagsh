@@ -483,7 +483,7 @@ enum Escapes {
 }
 
 /// Expands `echo -e` backslash escapes, into bytes: `\xc3\xa9` is the two
-/// bytes of `é`, and `\xff` a byte no text holds. Also returns whether a
+/// bytes of U+00E9, and `\xff` a byte no text holds. Also returns whether a
 /// `\c` was seen, which ends all output, `echo`'s newline included.
 #[must_use]
 pub fn unescape(s: &str) -> (Vec<u8>, bool) {
@@ -598,7 +598,7 @@ pub fn bytes_to_text(bytes: Vec<u8>) -> String {
 
 /// Decodes the inside of a `$'...'` string: the escapes of C, plus `\e`
 /// and `\E` for escape and `\cX` for control-X. Escapes are bytes, so
-/// `\xc3\xa9` is `é`. As in bash, a NUL ends the string.
+/// `\xc3\xa9` is U+00E9. As in bash, a NUL ends the string.
 #[must_use]
 pub fn ansi_c_unescape(s: &str) -> String {
     let mut out = Vec::with_capacity(s.len());

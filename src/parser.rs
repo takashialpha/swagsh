@@ -1147,7 +1147,7 @@ fn push_quoted(parts: &mut Vec<Word>, text: &str) {
     if let Some(Word::Quoted(prev)) = parts.last_mut()
         && let Word::Literal(prev) = prev.as_mut()
     {
-        // `$'\xc3'$'\xa9'` is `é`.
+        // `$'\xc3'$'\xa9'` is U+00E9.
         prev.push_str(text);
         *prev = crate::bytes::normalize(std::mem::take(prev));
     } else {

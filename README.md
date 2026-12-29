@@ -13,7 +13,7 @@
 
 **A fast, minimal, modern Linux shell. Named after swag, slang for stylish flair.**
 
-**[▶ Try it in your browser](https://takashialpha.com/swagsh)**, nothing to install
+**[Try it in your browser](https://takashialpha.com/swagsh)**, nothing to install
 
 [![crates.io](https://img.shields.io/crates/v/swagsh?style=flat-square&color=64b4ff&labelColor=161616)](https://crates.io/crates/swagsh)
 [![License](https://img.shields.io/crates/l/swagsh?style=flat-square&color=2E8B57&label=license&labelColor=161616&v=2)](LICENSE)
@@ -36,14 +36,14 @@ To have it on your own machine, see [Installation](#installation).
 <tr>
 <td width="50%">
 
-🔧 **Shell language**
+**Shell language**
 
 POSIX sh, plus bash's arrays, `[[ ]]`, `(( ))` and most of its other extensions; so all you expect.
 
 </td>
 <td width="50%">
 
-🔤 **Expansions**
+**Expansions**
 
 Parameter, brace, glob, arithmetic, and command and process substitution.
 
@@ -52,14 +52,14 @@ Parameter, brace, glob, arithmetic, and command and process substitution.
 <tr>
 <td>
 
-⚙️ **Job control**
+**Job control**
 
 Background jobs, `fg`/`bg`, signals and completion notices.
 
 </td>
 <td>
 
-💬 **Interactive**
+**Interactive**
 
 Syntax highlighting, Tab completion in a menu you move through (other programs' options and subcommands too, from their man pages or `--help`), suggestions from history and completions, vi or emacs keys, Ctrl-X Ctrl-E to edit the line in your editor, a prompt with git and timing (or your own `$PS1`), and persistent history; all set in one [config file](#configuration).
 
@@ -68,7 +68,7 @@ Syntax highlighting, Tab completion in a menu you move through (other programs' 
 <tr>
 <td colspan="2">
 
-📖 **Built-in help**
+**Built-in help**
 
 `help` lists every builtin; `help NAME` (or `NAME --help`) shows its options, with examples, in color on a terminal.
 
@@ -390,48 +390,4 @@ such as `fastfetch` belongs there rather than in `~/.swagshrc`, which
 
 ## Contributing
 
-Issues and pull requests are welcome. Open an issue before starting work on a large change.
-
-Every command CI runs is a [`just`](https://github.com/casey/just) recipe, and
-the workflows call those recipes rather than repeating the flags, so a green
-local run and a green pipeline cannot mean two different things. `just` on its
-own lists what there is; `just check` is the whole gate:
-
-```sh
-just check          # fmt, lint and test on both targets, boundaries, deps, fuzz-build
-just test i686-unknown-linux-musl  # one step, on one target
-just bench          # time swagsh against bash and dash (needs hyperfine)
-just bench-scaling  # fail if a common idiom grows faster than linearly
-just fuzz parse     # fuzz one target (needs nightly and cargo-fuzz)
-just clean          # target/, and the corpus/artifacts cargo does not own
-```
-
-### Interactive features stay interactive
-
-Highlighting, completion, the banner and the configuration file must never
-change how a script runs, or how fast. They live in `src/repl.rs` and
-`src/repl/`, which use the interpreter and which only `main` starts. The
-interpreter never uses them, nor `src/startup.rs`, which sources the startup
-files: `just boundaries` fails if it does. What both need sits lower:
-`src/eval/prompt.rs` expands prompt escapes (for `${x@P}` and `$PS4` too),
-and `src/paint.rs` decides on color. swagsh's own output (errors, job
-states, `set -o` and `shopt` listings, help pages) is colored only through
-that and the help page styles, and only when it goes to a terminal with
-`$NO_COLOR` unset, so what a script pipes or captures stays plain text.
-
-### One module owns the unsafe
-
-The syscall surface is deliberately confined, and `just boundaries` enforces it
-because Rust has no way to express it as a lint: **all unsafe code lives in
-`src/sys.rs`.** It is the only place that names `libc::`, converts a raw file
-descriptor, defines an `unsafe fn` or calls an unchecked std function. It
-holds what rustix does not expose publicly (`fork`, `execve`, `sigaction`,
-`sigprocmask`, and a few C library services) and the safe descriptor
-wrappers everything else uses. Elsewhere, `unsafe` appears only around calls
-to its own unsafe functions (`fork`, `execve`, and those that set signal
-handling), whose contracts the caller must keep.
-
-Everything else goes through rustix's stable public API.
-
-The parser and other pure interpreter internals are fuzz-tested; see
-[`fuzz/README.md`](fuzz/README.md) for targets and how to run them.
+See [CONTRIBUTING.md](CONTRIBUTING.md).

@@ -141,7 +141,7 @@ pub struct SimpleCmd {
 }
 
 /// A pipeline: `cmd1 | cmd2 | cmd3`.
-/// `negated` covers the `!` prefix (POSIX §2.9.2).
+/// `negated` covers the `!` prefix (POSIX 2.9.2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pipeline {
     pub commands: Vec<Command>,
