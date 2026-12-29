@@ -87,12 +87,10 @@ pub struct FcBuiltin {
 
 impl Builtin for FcBuiltin {
     fn run(self, shell: &mut Shell) -> Result<ExitStatus> {
-        // The `fc` command itself is the newest entry when typed at the
-        // prompt, and does not count.
         let len = shell
             .history
             .len()
-            .saturating_sub(usize::from(shell.interactive));
+            .saturating_sub(usize::from(shell.in_history));
         let history = &shell.history[..len];
         if self.rerun {
             let (replace, first) = match self.operands.as_slice() {
@@ -170,7 +168,7 @@ fn find_entry(history: &[String], spec: &str) -> Result<usize> {
 /// history.
 fn rerun(shell: &mut Shell, command: &str) -> Result<ExitStatus> {
     shell.outln(command)?;
-    if shell.interactive {
+    if shell.in_history {
         shell.history.pop();
         shell.history.push(command.to_owned());
         shell.history_changed = true;

@@ -67,6 +67,9 @@ pub fn run(shell: &mut Shell) -> ! {
     // A fatal signal ends the shell now, not at the next line.
     while let Some(line) = reader.line(&mut || shell.die_if_signalled()) {
         src.push_str(&crate::bytes::decode(&line));
+        if ends_in_continuation(&src) {
+            continue;
+        }
         let parsed = crate::parser::parse_with_aliases_at(&src, shell.env.aliases(), first_line);
         let program = match parsed {
             Err(e) if e.incomplete => continue,
@@ -96,6 +99,17 @@ pub fn run(shell: &mut Shell) -> ! {
     }
     let status = shell.last_status.0;
     shell.exit(status)
+}
+
+/// Whether the last line of `src` ends in a `\` that joins the next line to
+/// it, rather than an escaped one or one in a comment.
+pub(crate) fn ends_in_continuation(src: &str) -> bool {
+    let Some(text) = src.strip_suffix("\\\n") else {
+        return false;
+    };
+    let escapes = text.bytes().rev().take_while(|&b| b == b'\\').count();
+    // A quote opened there is left open, unless it is in a comment.
+    escapes % 2 == 0 && crate::parser::parse(&format!("{text}'")).is_err_and(|e| e.incomplete)
 }
 
 /// Reports `e` and exits, as a script does on an error that ends it.

@@ -1,6 +1,6 @@
 [package]
 name = "swagsh"
-version = "1.0.3"
+version = "1.1.0"
 edition = "2024"
 # The stable of the day, not a support floor (see rust-toolchain.toml): an
 # older toolchain fails with a clear message. Raise it with the channel.
@@ -32,6 +32,7 @@ rustix = { version = "1", features = [
   "pipe",
   "termios",
   "process",
+  "stdio",
 ] }
 # Only in src/sys.rs, for what rustix does not expose. Already pulled in by
 # rustyline.

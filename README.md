@@ -166,11 +166,41 @@ what a POSIX script does. These few can:
   keeps them as they are. Quote a brace to keep it.
 - `cmd &>file` sends output and errors to `file`, and `a |& b` pipes both;
   in POSIX, `&>` is `&` followed by `>`. Write `cmd & >file` for that.
+- A pattern can be an extended one (`@(a|b)`, `!(a)`) even when it comes
+  from a variable, where POSIX matches the characters as they are.
+  `shopt -u extglob` or `set -o posix` turns that off, except in `[[ ]]`;
+  bash scripts turn it on themselves.
+- An unquoted redirection target is split and expanded like any word, and
+  must give one word, as in bash: write `>"$file"`.
+- `$RANDOM` and `$SECONDS` change on their own, even once assigned, as do
+  `$EPOCHSECONDS`, `$EPOCHREALTIME` and `$_`.
+- Double quotes in arithmetic are dropped, as in bash: `$(( "$x" + 1 ))`.
 - History expansion (`!!`, `!$`) happens at an interactive prompt, inside
   double quotes too, as in bash; `set +H` turns it off. Never in scripts.
 - At an interactive prompt, `fc` without `-e` or `$FCEDIT` opens the
   config file's `editor.command`, else `$VISUAL`, `$EDITOR` or `vi`, much
   as bash does. POSIX says `ed`, which scripts still get.
+
+### `set -o posix`
+
+By default, as in bash, special builtins (`export`, `set`, `eval`, `.`,
+`exec`, ...) act like any other, and a function can take the place of one.
+`set -o posix`, or `swagsh -o posix`, follows POSIX instead:
+
+- An error in one, a failed redirection included, ends a script.
+- Assignments before one (`x=1 :`) stay.
+- No function can have the name of one.
+- `x=1 cmd` where `x` is readonly drops the command, rather than running it
+  without the assignment.
+- `. file` looks only on `$PATH`, not in the current directory after it.
+- Redirection targets are neither split nor taken as patterns.
+- `trap` prints signal names without `SIG`.
+- A trapped signal ends a `read`; its trap otherwise runs after it, except
+  for `^C` at the prompt.
+- Extended patterns are off. `shopt -s extglob` after it brings them back, and
+  so does `set +o posix`, if they were on before.
+
+It leaves the rest of these notes as they are.
 
 ### Where POSIX leaves the choice
 
@@ -192,7 +222,12 @@ what a POSIX script does. These few can:
 - A here-document that runs into the end of input ends there, with a
   warning.
 - A `'` inside a double-quoted `${...}`, as in `"${x:-it's}"`, is an
-  ordinary character, as in dash.
+  ordinary character, as in dash; in a `#` or `%` pattern it quotes.
+- `^D` in the middle of a command ends an interactive shell, as at a fresh
+  prompt; with stopped jobs, only the second time, and under
+  `set -o ignoreeof`, only after more than ten in a row.
+- A parenthesis inside `$(( ))` counts even when quoted, as in
+  `$(( $(echo ")") ))`: put such a substitution in a variable first.
 - A function name can have characters beyond a POSIX name (`a-b`, `a.b`),
   as in bash, but no quoting or expansions.
 - Aliases expand in scripts too, as POSIX says. bash expands them only in
@@ -213,6 +248,7 @@ what a POSIX script does. These few can:
   `case`, `[[ ]]` and the like.
 - A `for` or `select` variable that is not a plain name (`for 1x in ...`) is
   a syntax error, where bash reports it only when the loop runs.
+- The status of `! cmd &` is the negated one, as POSIX says; bash's is not.
 - `swagsh -h` is `--help`: use `-o hashall` for bash's `-h`.
 - `BASH_VERSION` is unset; scripts can check `SWAGSH_VERSION` instead.
 - `shopt` takes the options `shopt` lists, and rejects the rest by name.
@@ -338,7 +374,9 @@ doubles the backslashes). The branch is read from `.git` directly, so
 
 Startup files are separate, and are shell scripts:
 
-- `~/.swagsh_profile`: a login shell (`-l`, with `-c` or a script too).
+- `/etc/profile`, then `~/.swagsh_profile`: a login shell (`-l`, with `-c` or a
+  script too). If your system's `/etc/profile` sets `$PS1`, `unset PS1` in
+  `~/.swagsh_profile` brings back swagsh's own prompt.
 - The file `$ENV` names: an interactive shell (`-i` included), login or not.
 - `~/.swagshrc`: an interactive shell that is not a login shell. To have it in
   both, source it from `~/.swagsh_profile`, as is done with bash's.

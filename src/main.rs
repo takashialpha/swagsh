@@ -40,6 +40,25 @@ fn main() -> Result<()> {
         }
     }
 
+    // Programs get it too, even when it was missing or out of date.
+    if let Some(pwd) = env.get("PWD") {
+        env.export("PWD", pwd);
+    }
+
+    if let Some(level) = env.get("SHLVL") {
+        env.export("SHLVL", level);
+    }
+
+    // The shell does not take these from its environment, nor pass on what
+    // it ignored.
+    for name in ["IFS", "OPTIND"] {
+        if std::env::var_os(name).is_some()
+            && let Some(value) = env.get(name)
+        {
+            env.export(name, value);
+        }
+    }
+
     // For scripts to tell they run in swagsh; not exported.
     env.set("SWAGSH_VERSION", env!("CARGO_PKG_VERSION"));
 

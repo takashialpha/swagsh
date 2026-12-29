@@ -73,6 +73,12 @@ fn var(src: &str, name: &str) -> String {
     run(src).env.get(name).unwrap_or_default()
 }
 
+fn all(sh: &Shell, want: &[(&str, &str)]) {
+    for (name, value) in want {
+        assert_eq!(sh.env.get(name).as_deref(), Some(*value), "{name}");
+    }
+}
+
 fn has_program(name: &str) -> bool {
     Command::new(name).arg("--version").output().is_ok()
 }
@@ -128,6 +134,95 @@ mod parsing {
         assert_eq!(sh.env.get("v").as_deref(), Some("body"));
         assert_eq!(sh.env.get("w").as_deref(), Some("t"));
         assert_eq!(sh.env.get("after").as_deref(), Some("0"));
+    }
+
+    // Text expanded only when it is used: its substitutions are found then.
+    #[test]
+    fn backticks_in_heredocs_and_arithmetic() {
+        for (body, want) in [
+            ("a `echo hi` b", "a hi b"),
+            ("`echo \"q  q\"` `echo '\"'`", "q  q \""),
+            ("\\`echo no\\` `echo \\`echo nested\\``", "`echo no` nested"),
+            ("`echo a\necho b\necho`|", "a\nb|"),
+            ("$((`echo 1`+2)) ${nope:-`echo d`}", "3 d"),
+            ("`false`$?", "1"),
+        ] {
+            let src = format!("read -r -d '' v <<X\n{body}\nX\n");
+            assert_eq!(var(&src, "v"), want, "{body}");
+        }
+        assert_eq!(var("read -r v <<'X'\n`echo no`\nX\n", "v"), "`echo no`");
+        let sh = run(
+            "a=$(( `echo 3` * `echo \\`echo 4\\`` )); (( b = `echo 5` )); s=abcdef; c=${s:`echo 1`:`echo 2`}; \
+             arr=(1 2 3); d=${arr[`echo 1`]}; e=; for ((i=`echo 0`; i<`echo 2`; i++)); do e+=$i; done",
+        );
+        for (name, want) in [
+            ("a", "12"),
+            ("b", "5"),
+            ("c", "bc"),
+            ("d", "2"),
+            ("e", "01"),
+        ] {
+            assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
+        }
+    }
+
+    #[test]
+    fn braces_quoted_in_a_double_quoted_expansion() {
+        for (word, want) in [
+            (r#""${n:-a\}b\}}""#, "a}b}"),
+            (r#""${n:-\\}\{}""#, r"\\{}"),
+            (r#""${n:-"\}"\$}""#, "}$"),
+            (r#""${n:-$(echo '\}')`echo '\}'`${n:-\}}}""#, "\\}\\}}"),
+            (r#""a\}""#, "a\\}"),
+            (r#""${x%'}'*}${x#*"}"}""#, "ab"),
+            (r#""${x%\}*}${x##*'}'}""#, "ab"),
+            (r#""${n:-it's}""#, "it's"),
+            (r#""${#x}'${##'}'}'""#, "3'0'"),
+        ] {
+            assert_eq!(var(&format!("x='a}}b'; v={word}"), "v"), want, "{word}");
+        }
+    }
+
+    #[test]
+    fn and_or_needs_a_command_after_it() {
+        for src in ["a && ; b", "a || & b", "a && b || ;", "a | ; b"] {
+            assert!(crate::parser::parse(src).is_err(), "{src}");
+        }
+        assert!(crate::parser::parse("a &&").is_err_and(|e| e.incomplete));
+        assert!(crate::parser::parse("a &&\n\nb || ! c &").is_ok());
+    }
+
+    // A value holding backticks is text, not commands to run.
+    #[test]
+    fn backticks_in_values_do_not_run() {
+        let sh = run(
+            "v='`echo 5`'; read -r a <<X\n$v\nX\np='\\w'; PWD='/`echo x`'; b=${p@P}\n\
+             c=ok; c=$((v))\nd=$?",
+        );
+        for (name, want) in [
+            ("a", "`echo 5`"),
+            ("b", "/`echo x`"),
+            ("c", "ok"),
+            ("d", "1"),
+        ] {
+            assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
+        }
+    }
+
+    #[test]
+    fn substitutions_in_heredocs_report_errors_and_expand_aliases() {
+        for sub in ["$(if)", "`if`"] {
+            let src = format!("e=$(cat 2>&1 <<X\n[{sub}] $?\nX\n)");
+            let err = var(
+                &format!("exec_err=$({{ {src}; }} 2>&1; echo \"$e\")"),
+                "exec_err",
+            );
+            assert!(err.contains("command substitution: "), "{sub}: {err}");
+            assert!(err.ends_with("[] 2"), "{sub}: {err}");
+        }
+        let src = "alias hi='echo aliased'\nread -r v <<X\n$(hi) `hi`\nX\n";
+        assert_eq!(var(src, "v"), "aliased aliased");
+        assert_eq!(var("v=kept; read -r v <<X\n`echo\nX\ns=$?", "v"), "kept");
     }
 
     #[test]
@@ -1273,6 +1368,101 @@ mod set_options {
     }
 }
 
+mod posix {
+    use super::*;
+
+    #[test]
+    fn special_builtin_failures_end_the_shell() {
+        for cmd in [
+            "readonly q=1; export q=2",
+            "readonly 1a=2",
+            "exec 9</nope",
+            "eval if",
+            "set -Z",
+            ": </nope",
+        ] {
+            let src = format!(
+                "a=$({cmd}; echo on) 2>/dev/null\nb=$(set -o posix; {cmd}; echo on) 2>/dev/null"
+            );
+            let sh = run(&src);
+            assert_eq!(sh.env.get("a").as_deref(), Some("on"), "{cmd}");
+            assert_eq!(sh.env.get("b").as_deref(), Some(""), "{cmd}");
+        }
+        assert_eq!(
+            var("x=$(set -o posix; command export 1a=2; echo on)", "x"),
+            "on"
+        );
+    }
+
+    // In `$( )`: whether extended patterns are on is the thread's.
+    #[test]
+    fn extended_patterns_are_off() {
+        let check = "case a in $p) printf e;; *) printf l;; esac";
+        let src = format!(
+            "p='@(a|b)'; x=$({check}; set -o posix; {check}; set -o posix; set +o posix; {check}; \
+             set -o posix; shopt -s extglob; {check}; set +o posix; {check}; \
+             shopt -u extglob; set +o posix; {check}; set -o posix; set +o posix; {check})"
+        );
+        assert_eq!(var(&src, "x"), "eleeell");
+        let src = "x=$(shopt -u extglob; p='@(a|b)'; [[ a == $p && a != \"$p\" ]] && echo on)";
+        assert_eq!(var(src, "x"), "on");
+    }
+
+    #[test]
+    fn redirect_targets_and_trap_names() {
+        let dir = TempDir::new("posix");
+        let at = dir.path().display();
+        let src =
+            format!("f='{at}/a *'; x=$(set -o posix; echo hi >$f; cat <\"$f\"; trap : TERM; trap)");
+        assert_eq!(var(&src, "x"), "hi\ntrap -- ':' TERM");
+    }
+
+    #[test]
+    fn traps_leave_loops_and_functions() {
+        let sh = run(
+            "x=$(trap 'return 5' USR1; f() { kill -USR1 $BASHPID; echo no; }; f; echo $?
+                 g() { kill -USR1 $BASHPID; }; g; echo $?)
+             y=$(trap break USR1; for i in 1 2; do kill -USR1 $BASHPID; echo $i; done; echo $i)
+             z=$(trap continue USR1; for i in 1 2; do kill -USR1 $BASHPID; echo no; done; echo $i)",
+        );
+        for (name, want) in [("x", "5\n5"), ("y", "1"), ("z", "2")] {
+            assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
+        }
+    }
+
+    #[test]
+    fn waiting_for_the_parents_child() {
+        let src = "sleep 0.1 & p=$!; x=$(wait $p 2>/dev/null; echo $?); wait $p; x+=$?";
+        assert_eq!(var(src, "x"), "1270");
+    }
+
+    #[test]
+    fn variables_that_start_at_their_defaults() {
+        for (name, want) in [("IFS", " \t\n"), ("OPTIND", "1"), ("PS4", "+ ")] {
+            assert_eq!(var("", name), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn lines_joined_on_standard_input() {
+        use crate::stdin_script::ends_in_continuation;
+        for src in ["echo a \\\n", "echo 'b\n' \\\n", "\\\n", "a | \\\\\\\n"] {
+            assert!(ends_in_continuation(src), "{src:?}");
+        }
+        for src in ["echo a\n", "echo a\\\\\n", "echo a # b \\\n", "echo a \\"] {
+            assert!(!ends_in_continuation(src), "{src:?}");
+        }
+    }
+
+    #[test]
+    fn statuses() {
+        let sh = run("eval if; a=$?; ''; b=$?; source() { c=mine; }; source");
+        for (name, want) in [("a", "2"), ("b", "127"), ("c", "mine")] {
+            assert_eq!(sh.env.get(name).as_deref(), Some(want), "{name}");
+        }
+    }
+}
+
 mod returning {
     use super::*;
 
@@ -1316,6 +1506,39 @@ mod returning {
             "out=; source {file}; out+=\" $?\"; f() {{ source {file}; out+=\" f$?\"; return 6; }}; f; out+=\" $?\""
         );
         assert_eq!(var(&src, "out"), "in 4in f4 6");
+    }
+
+    #[test]
+    fn source_searches_path_first() {
+        let dir = TempDir::new("source");
+        let at = dir.path().display().to_string();
+        let src = format!(
+            "mkdir {at}/p {at}/q {at}/q/n; echo 'echo path' >{at}/p/n; echo 'echo here' >{at}/n\n\
+             a=$(cd {at}; PATH={at}/q:{at}/p; . n); b=$(cd {at}; PATH={at}/q; . n)\n\
+             c=$(cd {at}; set -o posix; PATH={at}/q; . n 2>&1; echo no)"
+        );
+        let sh = run(&src);
+        assert_eq!(sh.env.get("a").as_deref(), Some("path"));
+        assert_eq!(sh.env.get("b").as_deref(), Some("here"));
+        assert!(
+            sh.env
+                .get("c")
+                .is_some_and(|c| c.contains("n: file not found"))
+        );
+    }
+
+    #[test]
+    fn return_ends_a_startup_file() {
+        let dir = TempDir::new("startup");
+        let file = dir.path().join("profile");
+        // A byte that is not UTF-8, as in an old locale's comment.
+        assert!(std::fs::write(&file, b"# \xe9\nfrom=$BASH_SOURCE\nreturn 0\nfrom=no\n").is_ok());
+        let _lock = one_at_a_time();
+        let mut shell = Shell::new(Env::from_process(), false);
+        crate::startup::source_if_exists(&mut shell, &file);
+        crate::startup::source_if_exists(&mut shell, &dir.path().join("missing"));
+        assert_eq!(shell.env.get("from").as_deref(), file.to_str());
+        assert_eq!(shell.sourcing, 0);
     }
 
     #[test]
@@ -1547,12 +1770,6 @@ mod failures {
 
 mod bash_details {
     use super::*;
-
-    fn all(sh: &Shell, want: &[(&str, &str)]) {
-        for (name, value) in want {
-            assert_eq!(sh.env.get(name).as_deref(), Some(*value), "{name}");
-        }
-    }
 
     #[test]
     fn expansions() {
@@ -3316,7 +3533,246 @@ fn unknown_command_line_options_are_not_operands() {
 }
 
 #[test]
+fn trace_prefix_substitutions_are_not_traced() {
+    for sub in ["$(echo P)", "`echo P`"] {
+        let src = format!("t=$({{ PS4='+{sub} '; set -x; echo z; }} 2>&1)");
+        assert_eq!(var(&src, "t"), "+P echo z\nz", "{sub}");
+    }
+}
+
+#[test]
 fn verbose_echoes_whole_lines() {
     let src = "verbose_out=$({ set -v; eval 'echo b'; } 2>&1)";
     assert_eq!(var(src, "verbose_out"), "echo b\nb");
+}
+
+// Everything here is in `$( )`: traps and jobs are the process's.
+mod jobs_and_signals {
+    use super::*;
+
+    #[test]
+    fn a_background_list_is_not_waited_for() {
+        let sh = run(
+            "a=$(sleep 30 >/dev/null && : & kill $!; wait $!; echo $?)\nb=$(! true & wait $!; echo $?)\n\
+             c=$({ exit 4; } || exit 5 & wait $!; echo $?)",
+        );
+        all(&sh, &[("a", "143"), ("b", "1"), ("c", "4")]);
+    }
+
+    #[test]
+    fn programs_inherit_what_trap_ignores() {
+        for sig in ["QUIT", "INT", "PIPE", "TERM"] {
+            for run in ["%", "(%)", ": | %", "x=$(%); echo $x", "% & wait"] {
+                let sh = format!("sh -c 'kill -{sig} $$; echo alive'");
+                let src = format!("a=$(trap '' {sig}; {})", run.replace('%', &sh));
+                assert_eq!(var(&src, "a"), "alive", "{src}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_stopped_command_is_still_waited_for() {
+        let src = "a=$(sh -c '(sleep 0.2; kill -CONT $$) & kill -STOP $$; exit 3'; echo $?)";
+        assert_eq!(var(src, "a"), "3");
+    }
+
+    #[test]
+    fn job_specs() {
+        let sh = run(
+            "a=$(sleep 30 & sleep 31 & for j in %% %+ %- %1 '%?31'; do jobs $j; done; \
+             kill %1 '%?31'; wait)\n\
+             b=$(sleep 30 & kill %sl; wait %1; echo $?)\n\
+             c=$(sleep 30 & sleep 31 & { kill %sl; jobs %x; } 2>&1; kill %1 %2)\n\
+             d=$(sleep 30 & sleep 31 & kill -STOP $(jobs -p %1); sleep 0.2; jobs %+; kill %1 %2)",
+        );
+        let field = |name: &str| sh.env.get(name).unwrap_or_default();
+        let seconds: Vec<String> = field("a")
+            .lines()
+            .filter_map(|l| l.split("sleep ").nth(1).map(|s| s[..2].to_owned()))
+            .collect();
+        assert_eq!(seconds, ["31", "31", "30", "30", "31"]);
+        assert_eq!(field("b"), "143");
+        assert!(
+            field("c").contains("%sl: ambiguous job spec"),
+            "{}",
+            field("c")
+        );
+        assert!(field("c").contains("%x: no such job"), "{}", field("c"));
+        assert!(field("d").starts_with("[1]+  Stopped"), "{}", field("d"));
+    }
+}
+
+#[test]
+fn a_break_in_a_loop_condition_ends_the_loop() {
+    let sh = run("a=0; while break; do :; done; a=1\n\
+         i=0; until [ $((i += 1)) = 2 ] && break; do :; done\n\
+         for x in 1 2; do while continue 2; do :; done; b=no; done");
+    all(&sh, &[("a", "1"), ("i", "2"), ("x", "2")]);
+    assert_eq!(sh.env.get("b"), None);
+}
+
+#[test]
+fn double_quotes_in_arithmetic_are_dropped() {
+    let sh = run(
+        "x=3; a=$((\"$x\" + 1)); (( \"$x\" > 1 )) && b=gt; s=abcdef; c=${s:\"1\":2}\n\
+         declare -A m=([k]=5 [\"a b\"]=7); k=k; d=$((m[\"$k\"] + m[\"a b\"]))\n\
+         for ((i = \"0\"; i < \"2\"; i++)); do :; done",
+    );
+    all(
+        &sh,
+        &[
+            ("a", "4"),
+            ("b", "gt"),
+            ("c", "bc"),
+            ("d", "12"),
+            ("i", "2"),
+        ],
+    );
+}
+
+#[test]
+fn two_leading_slashes_stay() {
+    let src = "a=$(cd //; pwd; cd //usr; pwd; cd ///usr; pwd; cd //usr/..; pwd)";
+    assert_eq!(var(src, "a"), "//\n//usr\n/usr\n//");
+}
+
+#[test]
+fn a_readonly_prefix_assignment_is_left_out() {
+    let sh = run(
+        "readonly q=1; f() { echo in $q; }\na=$(q=2 f 2>/dev/null; echo $?)\n\
+         b=$(set -o posix; q=2 f 2>/dev/null; echo on)",
+    );
+    all(&sh, &[("a", "in 1\n0"), ("b", "")]);
+}
+
+#[test]
+fn a_special_builtin_name_is_no_function_in_posix_mode() {
+    let sh =
+        run("a=$(set -o posix; export() { :; }; echo on) 2>/dev/null; s=$?\nexport() { b=1; }");
+    all(&sh, &[("a", ""), ("s", "2")]);
+}
+
+#[test]
+fn the_last_argument_and_the_time() {
+    let sh = run(
+        "f() { : q; }; : a b; a=$_; f z; b=$_; read -r _ c <<< 'x y'; : w; d=$_\n\
+         EPOCHSECONDS=3; e=$((EPOCHSECONDS > 1000)); n=${#EPOCHREALTIME}\n\
+         RANDOM=5; g=0; for i in 1 2 3; do ((g += RANDOM)); done; h=$((g > 0)); l=$((LINENO))",
+    );
+    all(
+        &sh,
+        &[
+            ("a", "b"),
+            ("b", "z"),
+            ("c", "y"),
+            ("d", "w"),
+            ("e", "1"),
+            ("n", "17"),
+            ("h", "1"),
+            ("l", "3"),
+        ],
+    );
+}
+
+#[test]
+fn caller_names_the_line_and_function() {
+    let sh = run("f() {\na=$(caller 0)\nb=$(caller)\ncaller 1\nc=$?\n}\ng() {\nf\n}\ng");
+    all(&sh, &[("a", "8 g NULL"), ("b", "8 NULL"), ("c", "1")]);
+}
+
+#[test]
+fn ignoreeof_is_an_option() {
+    let sh = run(
+        "set -o ignoreeof; [[ -o ignoreeof ]]; a=$?; set +o ignoreeof; [[ -o ignoreeof ]]; b=$?",
+    );
+    all(&sh, &[("a", "0"), ("b", "1")]);
+}
+
+#[test]
+fn lists_need_a_command() {
+    for src in [
+        "{ }",
+        "( )",
+        "{\n}",
+        "f() { }",
+        "if; then :; fi",
+        "if :; then fi",
+        "if :; then :; else fi",
+        "while do :; done",
+        "until :; do done",
+        "for i in a; do done",
+        "for ((;;)); do done",
+        "{ ; :; }",
+        ": ; ; :",
+        "echo $(;)",
+        "for i in a; ; do :; done",
+        "case a in; a) ;; esac",
+        "cat <<<",
+    ] {
+        assert!(crate::parser::parse(src).is_err(), "{src}");
+    }
+    for src in [
+        "",
+        "x=$( )",
+        "case a in a) ;; b) esac",
+        "{ #c\n:\n}",
+        "for i in a\n\ndo :\ndone",
+        "for i; do :; done",
+        ": &\n:",
+        "cat <<< ''",
+    ] {
+        assert!(crate::parser::parse(src).is_ok(), "{src}");
+    }
+}
+
+#[test]
+fn an_unset_variable_in_arithmetic_fails_under_nounset() {
+    for expr in [
+        "echo $((no))",
+        "((no))",
+        "((no++))",
+        "let no",
+        "echo ${s: no}",
+        "[[ no -eq 0 ]]",
+        "x=no; echo $((x))",
+        "echo ${a[no]}",
+    ] {
+        let src =
+            format!("s=abc; a=(1); a=$(set -u; {expr}; echo on) 2>/dev/null; b=$({expr}; echo on)");
+        let sh = run(&src);
+        assert_eq!(sh.env.get("a").as_deref(), Some(""), "{expr}");
+        assert!(
+            sh.env.get("b").unwrap_or_default().ends_with("on"),
+            "{expr}"
+        );
+    }
+    assert_eq!(
+        var(
+            "x=$(set -u; echo $((0 && no)) $((n = 3)) $((RANDOM >= 0)))",
+            "x"
+        ),
+        "0 3 1"
+    );
+}
+
+#[test]
+fn arithmetic_and_tests_see_the_shells_own_variables() {
+    let sh = run(
+        "false | true; a=$((PIPESTATUS[0] + 1)); b=$(echo $((BASH_SUBSHELL + 1))); c=$((BASHPID > 0))\n\
+         [[ -v RANDOM && -v LINENO ]]; d=$?",
+    );
+    all(&sh, &[("a", "2"), ("b", "2"), ("c", "1"), ("d", "0")]);
+}
+
+#[test]
+fn a_function_hides_a_special_builtin_outside_posix_mode() {
+    let sh = run("export() { r=mine; }; export a=1; t=$(type -t export)");
+    all(&sh, &[("r", "mine"), ("t", "function")]);
+}
+
+#[test]
+fn a_loop_on_a_readonly_variable_fails_alone() {
+    let sh = run("readonly q=1; for q in a b; do n=$n.; done; s=$?");
+    all(&sh, &[("s", "1")]);
+    assert_eq!(sh.env.get("n"), None);
 }

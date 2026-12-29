@@ -24,9 +24,9 @@ pub struct Env {
     /// How many times `OPTIND` was assigned or unset: any assignment
     /// restarts `getopts`, even of the value it already had.
     optind_writes: u64,
-    /// `RANDOM` and `SECONDS` that were unset, which made them ordinary
+    /// Of `RANDOM`, `SECONDS`, `EPOCHSECONDS` and `EPOCHREALTIME`, those unset, which made them ordinary
     /// variables for good, as in bash.
-    undynamic: [bool; 2],
+    undynamic: [bool; 4],
     /// Exported only for the command of a prefix assignment (`B=7 f`); an
     /// `export` while it runs makes it lasting.
     temp_exported: HashSet<String>,
@@ -41,6 +41,8 @@ pub struct Env {
     /// reads; definitions copy on write.
     aliases: Rc<AliasMap>,
     positional: Vec<String>,
+    /// `$LINENO`: the line of the simple command running.
+    pub lineno: usize,
     /// `set -a`: every variable assigned is exported too.
     pub allexport: bool,
     /// `shopt expand_aliases`: the parser expands aliases.
@@ -179,6 +181,11 @@ impl Env {
         let mut vars = HashMap::with_capacity_and_hasher(cap, rustc_hash::FxBuildHasher);
         let mut exported = HashSet::with_capacity_and_hasher(cap, rustc_hash::FxBuildHasher);
         for (k, v) in raw {
+            // POSIX: these start at their defaults, whatever was inherited.
+            // `$_` is the shell's own.
+            if matches!(k.as_str(), "IFS" | "OPTIND" | "_") {
+                continue;
+            }
             exported.insert(k.clone());
             vars.insert(k, v);
         }
@@ -186,8 +193,33 @@ impl Env {
             .or_insert_with(|| "/usr/local/bin:/usr/bin:/bin".into());
         vars.entry("HOME".into())
             .or_insert_with(|| std::env::var("HOME").unwrap_or_else(|_| "/".into()));
-        vars.entry("IFS".into())
-            .or_insert_with(|| DEFAULT_IFS.into());
+        vars.insert("IFS".into(), DEFAULT_IFS.into());
+        vars.insert("OPTIND".into(), "1".into());
+        let level = vars
+            .get("SHLVL")
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .map_or(1, |n| n.saturating_add(1).max(0));
+        // Too high starts over, as in bash.
+        let level = if level < 1000 { level } else { 1 };
+        exported.insert("SHLVL".into());
+        vars.insert("SHLVL".into(), level.to_string());
+        let arch = match std::env::consts::ARCH {
+            "x86" => "i686",
+            arch => arch,
+        };
+        let os = if cfg!(target_env = "musl") {
+            "linux-musl"
+        } else {
+            "linux-gnu"
+        };
+        for (name, value) in [
+            ("HOSTTYPE", arch.to_owned()),
+            ("OSTYPE", os.to_owned()),
+            ("MACHTYPE", format!("{arch}-pc-{os}")),
+        ] {
+            vars.entry(name.into()).or_insert(value);
+        }
+        vars.entry("PS4".into()).or_insert_with(|| "+ ".into());
         vars.insert(
             "PPID".into(),
             rustix::process::getppid()
@@ -216,10 +248,11 @@ impl Env {
             prefixed: Vec::new(),
             exported_functions: HashSet::default(),
             optind_writes: 0,
-            undynamic: [false; 2],
+            undynamic: [false; 4],
             functions: HashMap::default(),
             aliases: Rc::default(),
             positional: Vec::new(),
+            lineno: 0,
             allexport: false,
             expand_aliases: true,
             readonly: HashSet::default(),
@@ -327,12 +360,21 @@ impl Env {
                     }
                 }
             }
+            // The shell sets it after every command, whatever is read into it.
+            "_" => {
+                self.vars.remove(name);
+            }
+            // As in bash, assigning these does nothing.
+            "EPOCHSECONDS" | "EPOCHREALTIME" if !self.is_undynamic(name) => {
+                self.vars.remove(name);
+            }
             _ => {}
         }
     }
 
-    /// `$RANDOM` (a new number from 0 to 32767 on every read) or `$SECONDS`
-    /// (seconds since the shell started, or since it was assigned).
+    /// `$RANDOM` (a new number from 0 to 32767 on every read), `$SECONDS`
+    /// (seconds since the shell started, or since it was assigned), and the
+    /// time since 1970 as `$EPOCHSECONDS` and `$EPOCHREALTIME`.
     #[must_use]
     pub fn dynamic(&self, name: &str) -> Option<String> {
         if self.is_undynamic(name) {
@@ -352,6 +394,12 @@ impl Env {
                 let elapsed = i64::try_from(self.seconds.0.elapsed().as_secs()).unwrap_or(0);
                 Some((self.seconds.1 + elapsed).to_string())
             }
+            "LINENO" => Some(self.lineno.to_string()),
+            "EPOCHSECONDS" => Some(since_epoch().as_secs().to_string()),
+            "EPOCHREALTIME" => {
+                let now = since_epoch();
+                Some(format!("{}.{:06}", now.as_secs(), now.subsec_micros()))
+            }
             _ => None,
         }
     }
@@ -360,6 +408,8 @@ impl Env {
         match name {
             "RANDOM" => self.undynamic[0],
             "SECONDS" => self.undynamic[1],
+            "EPOCHSECONDS" => self.undynamic[2],
+            "EPOCHREALTIME" => self.undynamic[3],
             _ => false,
         }
     }
@@ -994,6 +1044,8 @@ impl Env {
         match name {
             "RANDOM" => self.undynamic[0] = true,
             "SECONDS" => self.undynamic[1] = true,
+            "EPOCHSECONDS" => self.undynamic[2] = true,
+            "EPOCHREALTIME" => self.undynamic[3] = true,
             _ => {}
         }
         self.remove_var(name);
@@ -1261,4 +1313,10 @@ fn write_function_entry(name: &str, body: &Command) {
     let text = crate::unparse::function(name, body);
     let body = text.split_once('\n').map_or("", |(_, body)| body);
     crate::sys::set_process_var(&function_entry(name), &format!("() {body}"));
+}
+
+fn since_epoch() -> std::time::Duration {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
 }

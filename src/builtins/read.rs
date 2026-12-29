@@ -13,6 +13,27 @@ use std::time::{Duration, Instant};
 
 use super::Builtin;
 
+/// The trapped signals that end a `read`, as in `signal::pending_traps`:
+/// all of them as POSIX has it, and by default only a `^C` at the prompt.
+const fn signals_ending_read(shell: &Shell) -> u64 {
+    if shell.posix {
+        u64::MAX
+    } else if shell.interactive {
+        1 << (rustix::process::Signal::INT.as_raw() - 1)
+    } else {
+        0
+    }
+}
+
+/// How a `read` a signal ended goes on: with the status of a trapped one,
+/// or unwinding for `^C`.
+fn cut_short() -> Result<Option<ExitStatus>> {
+    if crate::signal::take_interrupted() {
+        return Err(crate::eval::Interrupted.into());
+    }
+    Ok(crate::signal::first_pending_trap().map(|sig| ExitStatus(128 + sig)))
+}
+
 /// Turns terminal echo off for `read -s`, back on when dropped; a no-op
 /// when stdin is not a terminal.
 struct EchoGuard(Option<Termios>);
@@ -139,6 +160,9 @@ struct LineReader {
     /// The last byte was an escaping backslash, which `-n` does not count.
     escaped: bool,
     nul: Nul,
+    /// The trapped signals that end the reading, as in
+    /// `pending_traps`; the others' traps run after it.
+    ended_by: u64,
 }
 
 /// What a NUL byte that is not the delimiter does: no value can hold one.
@@ -163,6 +187,7 @@ impl LineReader {
             pending: 0,
             escaped: false,
             nul: Nul::Dropped,
+            ended_by: 0,
         }
     }
 
@@ -246,7 +271,11 @@ impl LineReader {
             match read_raw(fd, &mut byte) {
                 Ok(0) => return Ok(End::Eof),
                 Ok(_) if self.take(&byte).is_some() => return Ok(End::Done),
-                Err(rustix::io::Errno::INTR) if crate::signal::fatal_signal().is_some() => {
+                Err(rustix::io::Errno::INTR)
+                    if crate::signal::fatal_signal().is_some()
+                        || crate::signal::interrupted()
+                        || crate::signal::pending_traps() & self.ended_by != 0 =>
+                {
                     return Err(rustix::io::Errno::INTR.into());
                 }
                 Ok(_) | Err(rustix::io::Errno::INTR) => {}
@@ -445,11 +474,8 @@ impl Builtin for ReadBuiltin {
             })
             .transpose()?;
         if timeout == Some(Duration::ZERO) {
-            return Ok(if wait_readable(fd, Some(Duration::ZERO)) {
-                ExitStatus::SUCCESS
-            } else {
-                ExitStatus::FAILURE
-            });
+            let ready = wait_readable(fd, Some(Duration::ZERO));
+            return Ok(ExitStatus(i32::from(!ready)));
         }
 
         if let Some(prompt) = self.prompt.as_ref().filter(|_| fd_is_tty(fd)) {
@@ -459,8 +485,14 @@ impl Builtin for ReadBuiltin {
 
         let echo_guard = self.silent.then(EchoGuard::disable);
         let mut reader = LineReader::new((!exact).then_some(delim), self.raw, max_chars);
+        reader.ended_by = signals_ending_read(shell);
         let end = reader.read(fd, timeout.and_then(|t| Instant::now().checked_add(t)));
         shell.die_if_signalled();
+        if end.is_err()
+            && let Some(status) = cut_short()?
+        {
+            return Ok(status);
+        }
         let end = end.map_err(|e| anyhow!("read: {}", strerror(e)))?;
         let line = reader.text();
         if echo_guard.is_some_and(|g| g.is_active()) {

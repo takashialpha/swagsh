@@ -5,8 +5,9 @@ use anyhow::{Result, anyhow};
 use crate::ast::{CondExpr, Word};
 use crate::builtins::test::{file_compare, integer_operator, unary_test};
 use crate::env::{Array, Key};
-use crate::expand::{eval_arith_with, glob_match_case};
+use crate::expand::eval_arith_with;
 use crate::jobs::ExitStatus;
+use crate::pattern::cond_match;
 
 use super::Shell;
 
@@ -46,8 +47,8 @@ impl Shell {
     fn eval_binary(&mut self, a: &Word, op: &str, b: &Word) -> Result<bool> {
         let lhs = self.cond_word(a)?;
         Ok(match op {
-            "==" | "=" => glob_match_case(&self.expand_pattern(b)?, &lhs, self.shopt.nocasematch),
-            "!=" => !glob_match_case(&self.expand_pattern(b)?, &lhs, self.shopt.nocasematch),
+            "==" | "=" => cond_match(&self.expand_pattern(b)?, &lhs, self.shopt.nocasematch),
+            "!=" => !cond_match(&self.expand_pattern(b)?, &lhs, self.shopt.nocasematch),
             "=~" => {
                 let pattern = self.expand_regex(b, false)?;
                 self.regex_match(&lhs, &pattern)?
@@ -64,8 +65,8 @@ impl Shell {
             }
             _ if let Some(cmp) = integer_operator(op) => {
                 let rhs = self.cond_word(b)?;
-                let x = eval_arith_with(&lhs, &mut self.env)?;
-                let y = eval_arith_with(&rhs, &mut self.env)?;
+                let x = eval_arith_with(&lhs, self)?;
+                let y = eval_arith_with(&rhs, self)?;
                 cmp(x, y)
             }
             _ => {

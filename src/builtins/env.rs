@@ -316,6 +316,11 @@ const OPTIONS: &[ShellOption] = &[
         what: "Expand `!` history references at the prompt",
     },
     ShellOption {
+        letter: None,
+        name: "ignoreeof",
+        what: "Don't exit on `^D` at the prompt",
+    },
+    ShellOption {
         letter: Some('m'),
         name: "monitor",
         what: "Job control: run jobs in their own process groups",
@@ -353,7 +358,7 @@ const OPTIONS: &[ShellOption] = &[
     ShellOption {
         letter: None,
         name: "posix",
-        what: "Accepted for bash scripts, which set it; changes nothing",
+        what: "Follow POSIX where the default is to do as bash does",
     },
     ShellOption {
         letter: Some('v'),
@@ -397,7 +402,8 @@ fn set_option(shell: &mut Shell, letter: char, enable: bool) {
 fn set_named_option(shell: &mut Shell, name: &str, enable: bool) {
     match name {
         "pipefail" => shell.pipefail = enable,
-        "posix" => shell.posix = enable,
+        "posix" => shell.set_posix(enable),
+        "ignoreeof" => shell.ignoreeof = enable,
         "vi" => shell.vi = Some(enable),
         "emacs" => shell.vi = Some(!enable),
         _ => {}
@@ -430,6 +436,7 @@ fn option_enabled(shell: &Shell, option: &ShellOption) -> bool {
         (None, "vi") => shell.vi == Some(true),
         (None, "emacs") => shell.vi != Some(true),
         (None, "posix") => shell.posix,
+        (None, "ignoreeof") => shell.ignoreeof,
         (None, _) => shell.pipefail,
     }
 }

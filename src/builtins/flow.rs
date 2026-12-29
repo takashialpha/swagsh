@@ -199,6 +199,24 @@ impl std::fmt::Display for ExitRequest {
 
 impl std::error::Error for ExitRequest {}
 
+#[derive(Parser)]
+#[command(name = "caller", about = "Print where the running function was called")]
+pub struct CallerBuiltin {
+    /// How many calls further up to look (0 for this one), naming the
+    /// calling function too
+    up: Option<usize>,
+}
+
+impl Builtin for CallerBuiltin {
+    fn run(self, shell: &mut Shell) -> Result<ExitStatus> {
+        let Some(call) = shell.call_site(self.up) else {
+            return Ok(ExitStatus::FAILURE);
+        };
+        shell.outln(&call)?;
+        Ok(ExitStatus::SUCCESS)
+    }
+}
+
 /// `builtin NAME [ARG...]`: runs the builtin NAME even when a function of
 /// the same name would otherwise be found first.
 pub struct BuiltinCmd;
@@ -269,8 +287,8 @@ fn builtin_let(shell: &mut Shell, args: &[&str]) -> Result<ExitStatus> {
     }
     let mut last = 0;
     for expr in args {
-        last = crate::expand::eval_arith_with(expr, &mut shell.env)
-            .map_err(|e| anyhow::anyhow!("let: {e}"))?;
+        last =
+            crate::expand::eval_arith_with(expr, shell).map_err(|e| anyhow::anyhow!("let: {e}"))?;
     }
     Ok(if last == 0 {
         ExitStatus::FAILURE

@@ -296,7 +296,7 @@ fn builtin_readonly(shell: &mut Shell, args: &[&str]) -> Result<ExitStatus> {
         return Ok(ExitStatus::SUCCESS);
     }
     flags.readonly = true;
-    declare(shell, "readonly", &flags, operands, Scope::Global)
+    declare(shell, "readonly", &flags, operands, Scope::Global).and_then(special_status)
 }
 
 /// `export [-np] [name[=value] ...]`. `-n` takes the export attribute away.
@@ -350,7 +350,17 @@ fn builtin_export(shell: &mut Shell, args: &[&str]) -> Result<ExitStatus> {
     }
     flags.export = Some(!remove);
     flags.print = false;
-    declare(shell, "export", &flags, operands, Scope::Global)
+    declare(shell, "export", &flags, operands, Scope::Global).and_then(special_status)
+}
+
+/// A failure of `export` or `readonly`, already reported, as the error that
+/// ends a non-interactive shell under `set -o posix`.
+fn special_status(status: ExitStatus) -> Result<ExitStatus> {
+    if status.is_success() {
+        Ok(status)
+    } else {
+        Err(BuiltinFailed(status).into())
+    }
 }
 
 fn declare(

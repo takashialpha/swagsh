@@ -442,11 +442,13 @@ impl<'s> Scanner<'s> {
     }
 
     /// The offset of the `}` closing a `${...}` whose inside starts at `i`.
-    /// Inside double quotes, a `'` in it is an ordinary character.
+    /// Inside double quotes, a `'` in it is an ordinary character, except in
+    /// the pattern of a `#` or `%`, which double quotes around it do not quote.
     pub fn braces(&mut self, mut i: usize, in_dquotes: bool) -> Option<usize> {
         if crate::sys::stack_exhausted() {
             return None;
         }
+        let in_dquotes = in_dquotes && !removes_pattern(&self.s[i..]);
         let mut depth = 0usize;
         loop {
             match self.at(i)? {
@@ -641,6 +643,25 @@ impl CaseTracker {
         self.pattern_start = false;
         self.after = After::Other;
     }
+}
+
+/// Whether `s`, the text after a `${`, is a parameter's name and then a `#`
+/// or `%`.
+fn removes_pattern(s: &[u8]) -> bool {
+    let s = match s {
+        [b'!', b'a'..=b'z' | b'A'..=b'Z' | b'_', ..] => &s[1..],
+        _ => s,
+    };
+    let name = s
+        .iter()
+        .take_while(|b| b.is_ascii_alphanumeric() || **b == b'_')
+        .count();
+    let after = match (name, s.first()) {
+        (0, Some(b'@' | b'*' | b'#' | b'?' | b'-' | b'$' | b'!')) => 1,
+        (0, _) => return false,
+        _ => name,
+    };
+    matches!(s.get(after), Some(b'#' | b'%'))
 }
 
 /// `text`, part of a word, without its line continuations.

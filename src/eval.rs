@@ -2,6 +2,8 @@ use std::fmt;
 use std::rc::Rc;
 
 use anyhow::{Error, Result};
+use rustix::fd::{AsFd, BorrowedFd, OwnedFd};
+use rustix::io::fcntl_dupfd_cloexec;
 use rustix::process::{Pid, Signal, getpgrp, getpid, kill_current_process_group, setpgid};
 use rustix::termios::{OptionalActions, Termios, tcgetattr, tcgetpgrp, tcsetattr, tcsetpgrp};
 
@@ -152,6 +154,9 @@ pub struct Shell {
     /// '%(fmt)T' -2`).
     pub started_at: i64,
     sane_termios: Option<Termios>,
+    /// The terminal jobs run on: a loop may have its standard input
+    /// redirected around the job (`while ...; done <file`).
+    tty: Option<OwnedFd>,
     /// Whether the last builtin output ended in `\n`. rustyline clears the line
     /// before drawing a prompt, so the REPL adds a newline when this is false.
     pub at_line_start: bool,
@@ -171,6 +176,9 @@ pub struct Shell {
     /// `set -u`/`+u`: expanding an unset (not just empty) variable is an
     /// error instead of silently becoming `""`.
     pub nounset: bool,
+    /// Under it, an arithmetic expression just read an unset variable, which
+    /// ends the shell even where a failed expression alone would not.
+    arith_unbound: bool,
     /// `set -C`: `>` refuses to overwrite an existing regular file.
     pub noclobber: bool,
     /// `set -f`: no pathname expansion.
@@ -193,12 +201,21 @@ pub struct Shell {
     pub errtrace: bool,
     /// `set -T`: functions inherit the `DEBUG` and `RETURN` traps.
     pub functrace: bool,
-    /// `set -o posix`: assignments before a special builtin outlast it, and
-    /// its errors end a script. Nothing else changes.
+    /// `set -o posix`: POSIX's rules where the default is bash's; the
+    /// README lists them.
     pub posix: bool,
+    /// Whether extended patterns were on when `set -o posix` turned them off.
+    extglob_outside_posix: bool,
     /// `set -H`: history expansion (`!!`) at the prompt. On by default in an
     /// interactive shell.
     pub histexpand: bool,
+    /// `set -o ignoreeof`: `^D` at the prompt does not exit.
+    pub ignoreeof: bool,
+    /// The command running is the newest entry of `history`, which `fc` does
+    /// not count.
+    pub in_history: bool,
+    /// `$_`: the last word of the command before.
+    pub last_arg: String,
     /// `set -o vi` (`Some(true)`) or `set -o emacs`: the prompt's key
     /// bindings. `None` until set, for the config file to choose.
     pub vi: Option<bool>,
@@ -266,8 +283,6 @@ pub struct Shell {
     /// `$BASH_COMMAND`: the command running, kept while `ERR` or `DEBUG`
     /// traps are set, for them to show.
     bash_command: String,
-    /// `$LINENO`: the line of the simple command running.
-    lineno: usize,
     /// Children reaped while waiting for another (see `wait_for_pid`), whose
     /// statuses wait here for whoever waits for them.
     reaped: Vec<crate::jobs::Waited>,
@@ -417,6 +432,21 @@ fn wait_for_the_terminal() {
     }
 }
 
+/// The controlling terminal, on a descriptor no script is likely to name.
+/// `None` when the shell is not run from it: a script in the background with
+/// other input has no business with the terminal, and is stopped for trying.
+fn open_terminal() -> Option<OwnedFd> {
+    tcgetpgrp(std::io::stdin()).ok()?;
+    let tty = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .ok()?;
+    fcntl_dupfd_cloexec(&tty, 255)
+        .or_else(|_| fcntl_dupfd_cloexec(&tty, 10))
+        .ok()
+}
+
 impl Shell {
     #[must_use]
     pub fn new(env: Env, interactive: bool) -> Self {
@@ -444,6 +474,7 @@ impl Shell {
             let _ = tcsetpgrp(std::io::stdin(), pgid);
         }
         Self {
+            tty: interactive.then(open_terminal).flatten(),
             env,
             jobs: JobTable::default(),
             pgid,
@@ -463,6 +494,7 @@ impl Shell {
             errexit: false,
             xtrace: false,
             nounset: false,
+            arith_unbound: false,
             noclobber: false,
             hashall: true,
             braceexpand: true,
@@ -474,12 +506,18 @@ impl Shell {
             command_number: 1,
             notify: false,
             histexpand: interactive,
+            ignoreeof: false,
+            in_history: false,
+            last_arg: std::env::args_os()
+                .next()
+                .map_or_else(String::new, crate::bytes::from_os_owned),
             vi: None,
             editor: None,
             pipefail: false,
             errtrace: false,
             functrace: false,
             posix: false,
+            extglob_outside_posix: true,
             monitor: interactive,
             history: Vec::new(),
             history_changed: false,
@@ -499,7 +537,6 @@ impl Shell {
             command_string: None,
             subshell: 0,
             bash_command: String::new(),
-            lineno: 0,
             proc_subs: Vec::new(),
             reaped: Vec::new(),
             cmdsub_status: None,
@@ -530,9 +567,12 @@ impl Shell {
             // A subshell is not the process its `pgid` came from.
             self.pgid = getpid();
             let _ = setpgid(None, None);
-            if let Ok(owner) = tcgetpgrp(std::io::stdin())
+            if self.tty.is_none() {
+                self.tty = open_terminal();
+            }
+            if let Ok(owner) = tcgetpgrp(self.tty())
                 && owner != self.pgid
-                && tcsetpgrp(std::io::stdin(), self.pgid).is_ok()
+                && tcsetpgrp(self.tty(), self.pgid).is_ok()
             {
                 self.terminal_owner = Some(owner);
             }
@@ -543,7 +583,7 @@ impl Shell {
     /// Gives the terminal back to the process group `set -m` took it from.
     fn give_back_terminal(&mut self) {
         if let Some(owner) = self.terminal_owner.take() {
-            let _ = tcsetpgrp(std::io::stdin(), owner);
+            let _ = tcsetpgrp(self.tty(), owner);
         }
     }
 
@@ -567,6 +607,26 @@ impl Shell {
         self.ignored_on_entry & bit != 0
     }
 
+    /// Whether programs are to find `sig` ignored: `trap ''` ignores it, or
+    /// whoever started the shell did.
+    pub(crate) fn keeps_ignored(&self, sig: Signal) -> bool {
+        let sig = sig.as_raw();
+        self.traps.get(&sig).is_some_and(String::is_empty)
+            || (1..=64).contains(&sig) && self.ignored_on_entry & (1 << (sig - 1)) != 0
+    }
+
+    /// `set -o posix` and `set +o posix`. POSIX has no extended patterns, so
+    /// they go off with the first, and come back with the second.
+    pub(crate) fn set_posix(&mut self, enable: bool) {
+        if enable && !self.posix {
+            self.extglob_outside_posix = crate::pattern::enabled();
+            crate::pattern::set_enabled(false);
+        } else if !enable && self.posix && self.extglob_outside_posix {
+            crate::pattern::set_enabled(true);
+        }
+        self.posix = enable;
+    }
+
     /// What `set -x` puts before each command: `$PS4`, parameter-expanded,
     /// `+ ` by default.
     pub(crate) fn xtrace_prefix(&mut self) -> String {
@@ -574,7 +634,11 @@ impl Shell {
         if !ps4.contains(['$', '`']) {
             return ps4;
         }
-        self.expand_raw_text(&ps4).unwrap_or(ps4)
+        // Tracing a substitution in `$PS4` would expand `$PS4` again, forever.
+        let traced = std::mem::replace(&mut self.xtrace, false);
+        let expanded = self.expand_raw_text(&ps4).unwrap_or(ps4);
+        self.xtrace = traced;
+        expanded
     }
 
     /// An argument of a declaration command (`declare`, `export`, ...) as
@@ -647,14 +711,18 @@ impl Shell {
     /// Exits the shell with `code`, running the `EXIT` trap first if one is
     /// set. The exit status stays `code` unless the trap itself calls
     /// `exit`.
-    pub fn exit(&mut self, code: i32) -> ! {
-        self.run_pending_traps();
+    pub fn exit(&mut self, mut code: i32) -> ! {
+        let _ = self.run_pending_traps();
         if let Some(action) = self.traps.remove(&0)
             && !action.is_empty()
         {
             self.last_status = ExitStatus(code);
             if let Err(e) = self.run_source(&action, "trap: ") {
-                emit(e);
+                match e.downcast_ref() {
+                    Some(ExitRequest(chosen)) => code = *chosen,
+                    None if is_break(&e) || is_continue(&e) || is_return(&e) => {}
+                    None => emit(e),
+                }
             }
         }
         self.give_back_terminal();
@@ -663,15 +731,21 @@ impl Shell {
 
     /// Runs the action of every trapped signal that arrived since the last
     /// check. `$?` is the same afterwards as before.
-    pub fn run_pending_traps(&mut self) {
+    ///
+    /// # Errors
+    ///
+    /// Returns the `break`, `continue` or `return` of an action, which acts
+    /// on the loop or function the signal arrived in.
+    pub fn run_pending_traps(&mut self) -> Result<()> {
         self.die_if_signalled();
         if self.in_trap {
-            return;
+            return Ok(());
         }
         let pending = take_pending_traps();
         if pending == 0 {
-            return;
+            return Ok(());
         }
+        let mut leave = Ok(());
         self.in_trap = true;
         let status = self.last_status;
         for sig in 1..=64 {
@@ -681,7 +755,7 @@ impl Shell {
             if let Some(action) = self.traps.get(&sig).filter(|a| !a.is_empty()).cloned() {
                 match self.run_source(&action, "trap: ") {
                     Ok(_) => {}
-                    Err(e) if is_break(&e) || is_continue(&e) || is_return(&e) => {}
+                    Err(e) if is_break(&e) || is_continue(&e) || is_return(&e) => leave = Err(e),
                     Err(e) => match e.downcast_ref() {
                         Some(ExitRequest(code)) => self.exit(*code),
                         None => emit(e),
@@ -691,6 +765,7 @@ impl Shell {
         }
         self.last_status = status;
         self.in_trap = false;
+        leave
     }
 
     /// Runs the action of pseudo-signal trap `key` (`ERR`, `DEBUG`,
@@ -868,8 +943,14 @@ impl Shell {
     /// job, which may have died with echo off (`^C` at a password prompt).
     pub fn restore_terminal(&self) {
         if let Some(t) = &self.sane_termios {
-            let _ = tcsetattr(std::io::stdin(), OptionalActions::Drain, t);
+            let _ = tcsetattr(self.tty(), OptionalActions::Drain, t);
         }
+    }
+
+    pub(crate) fn tty(&self) -> BorrowedFd<'_> {
+        self.tty
+            .as_ref()
+            .map_or_else(|| rustix::stdio::stdin(), AsFd::as_fd)
     }
 
     /// Parses and runs `src` one command at a time, the way a script is read:
@@ -953,12 +1034,18 @@ impl Shell {
         if self.interactive && (take_interrupted() || crate::signal::hung_up()) {
             return Err(Error::new(Interrupted));
         }
-        self.run_pending_traps();
+        self.run_pending_traps()?;
         if self.noexec && !self.interactive {
             return Ok(ExitStatus::SUCCESS);
         }
         let proc_subs = self.proc_subs.len();
         let result = self.run_command_inner(cmd);
+        if std::mem::take(&mut self.arith_unbound) && !self.interactive {
+            if let Err(e) = result {
+                emit(e);
+            }
+            self.exit(self.expansion_failure_status());
+        }
         if self.proc_subs.len() > proc_subs {
             for fd in self.proc_subs.drain(proc_subs..) {
                 crate::sys::close_raw(fd);
@@ -982,6 +1069,13 @@ impl Shell {
             Command::Case(cc) => self.run_case(cc),
             Command::Group(gc) => self.run_group(gc),
             Command::FunctionDef(fd) => {
+                if self.posix && is_special_builtin(&fd.name) {
+                    emit(format!("{}: is a special builtin", fd.name));
+                    if !self.interactive {
+                        self.exit(2);
+                    }
+                    return Ok(ExitStatus(2));
+                }
                 let source = self.sources.last().cloned().unwrap_or_else(|| Rc::from(""));
                 self.env
                     .define_function(fd.name.clone(), Rc::clone(&fd.body), source);
@@ -1002,7 +1096,7 @@ impl Shell {
     /// Notes the simple command about to run, for `$LINENO` and the traps
     /// that show it, and runs the `DEBUG` trap.
     fn before_simple(&mut self, sc: &SimpleCmd) {
-        self.lineno = sc.line;
+        self.env.lineno = sc.line;
         if !self.traps.is_empty()
             && !self.in_trap
             && (self.traps.contains_key(&TRAP_DEBUG) || self.traps.contains_key(&TRAP_ERR))
@@ -1018,6 +1112,19 @@ impl Shell {
         if self.xtrace {
             self.print_xtrace(&assignments, &resolved);
         }
+        match &resolved {
+            Resolved::AssignOnly => self.last_arg.clear(),
+            Resolved::Builtin(_, name, args) => {
+                args.last().unwrap_or(name).clone_into(&mut self.last_arg);
+            }
+            Resolved::External(words) => {
+                words
+                    .last()
+                    .map_or("", String::as_str)
+                    .clone_into(&mut self.last_arg);
+            }
+            Resolved::Function(..) => {}
+        }
         match resolved {
             Resolved::AssignOnly => {
                 // Nothing to run: the redirects still happen (`> file` truncates). POSIX:
@@ -1030,7 +1137,11 @@ impl Shell {
                 self.run_builtin(sc, f, &name, &args, &assignments, special)
             }
             Resolved::Function(name, body, args) => {
-                self.run_function(sc.line, &sc.redirects, name, &body, &args, &assignments)
+                let last_arg = args.last().unwrap_or(&name).clone();
+                let result =
+                    self.run_function(sc.line, &sc.redirects, name, &body, &args, &assignments);
+                self.last_arg = last_arg;
+                result
             }
             Resolved::External(words)
                 if self.interactive
@@ -1100,12 +1211,18 @@ impl Shell {
         for (i, assign) in assigns.enumerate() {
             let text = self.expand_assign(assign).and_then(|e| {
                 if self.env.is_readonly(&e.name) {
+                    // bash's default goes on without the assignment.
+                    if !self.posix {
+                        emit(crate::env::ReadonlyError(e.name));
+                        return Ok(None);
+                    }
                     return Err(crate::env::ReadonlyError(e.name).into());
                 }
-                e.environment_text(self.env.get_ref(&e.name))
+                e.environment_text(self.env.get_ref(&e.name)).map(Some)
             });
             match text {
-                Ok(assign) => {
+                Ok(None) => {}
+                Ok(Some(assign)) => {
                     if i + 1 < assign_words.len() {
                         let (name, value) = split_assignment(&assign);
                         saved.push((name.to_owned(), self.env.get(name)));
@@ -1125,10 +1242,10 @@ impl Shell {
 
         let args: Vec<String> = cmd_words.collect();
 
-        // POSIX search order: special builtins, then functions, then the
-        // other builtins, so a function can wrap `cd` and the like.
+        // Functions come before builtins, so that one can wrap `cd`, but in
+        // POSIX after the special ones.
         let builtin = builtins::lookup_builtin(name.as_str());
-        if let Some(f) = builtin.filter(|_| is_special_builtin(&name)) {
+        if let Some(f) = builtin.filter(|_| self.posix && is_special_builtin(&name)) {
             return Ok((assignments, Resolved::Builtin(f, name, args)));
         }
         if let Some(body) = self.env.get_function(&name) {
@@ -1212,7 +1329,8 @@ impl Shell {
                     let status = e.downcast_ref::<BuiltinFailed>().map_or_else(
                         || {
                             emit(&e);
-                            ExitStatus::FAILURE
+                            // From `eval` and `source`.
+                            ExitStatus(if e.is::<SyntaxError>() { 2 } else { 1 })
                         },
                         |failed| failed.0,
                     );
@@ -1257,7 +1375,12 @@ impl Shell {
             options: None,
         });
         let inherited = self.hide_traps_from_function();
-        let result = self.with_redirects(redirects, false, |shell| shell.run_command(body));
+        let result = self.with_redirects(redirects, false, |shell| {
+            let status = shell.run_command(body)?;
+            // For a signal during its last command: a `return` is from here.
+            shell.run_pending_traps()?;
+            Ok(status)
+        });
         if let Some(Frame {
             options: Some((flags, pipefail)),
             ..
@@ -1394,7 +1517,6 @@ pub fn is_special_builtin(name: &str) -> bool {
             | "return"
             | "set"
             | "shift"
-            | "source"
             | "times"
             | "trap"
             | "unset"

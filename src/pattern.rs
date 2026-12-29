@@ -63,6 +63,16 @@ pub fn has_extglob(pattern: &str) -> bool {
     false
 }
 
+/// Matches `text` against `pattern` as `[[ == ]]` does: extended patterns
+/// are recognized even where `shopt -u extglob` turned them off.
+#[must_use]
+pub fn cond_match(pattern: &str, text: &str, nocase: bool) -> bool {
+    has_extglob(pattern)
+        .then(|| ext_match(pattern, text, nocase))
+        .flatten()
+        .unwrap_or_else(|| crate::expand::glob_match_case(pattern, text, nocase))
+}
+
 /// Matches `text` against extended pattern `pattern`, ignoring case with
 /// `nocase`. `None` if the pattern is not well formed (an unclosed group),
 /// for the caller to fall back to matching it as an ordinary pattern.

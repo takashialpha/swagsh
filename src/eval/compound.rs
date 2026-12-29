@@ -1,4 +1,4 @@
-use crate::sys::{Fork, fork, restore_child_signals};
+use crate::sys::{Fork, fork};
 use std::fmt::Write as _;
 
 use anyhow::Result;
@@ -35,6 +35,14 @@ impl Shell {
             return Ok(ExitStatus::SUCCESS);
         }
         let items = &aol.items;
+        if aol.is_async
+            && let [first, rest @ ..] = items.as_slice()
+            && (!rest.is_empty() || first.command.negated || first.command.timed.is_some())
+        {
+            let status = self.run_and_or_async(aol)?;
+            self.last_status = status;
+            return Ok(status);
+        }
         let Some(last_index) = items.len().checked_sub(1) else {
             return Ok(ExitStatus::SUCCESS);
         };
@@ -144,8 +152,17 @@ impl Shell {
         let mut status = ExitStatus::SUCCESS;
         let mut propagate = None;
         for item in items {
-            self.env.assign(&fc.var, item)?;
-            match self.run_list(&fc.body) {
+            let ran = match self.env.assign(&fc.var, item) {
+                Ok(()) => self.run_list(&fc.body),
+                Err(e) if !self.posix => {
+                    // As in bash: the loop fails, and what follows it runs.
+                    emit(e);
+                    status = ExitStatus::FAILURE;
+                    break;
+                }
+                Err(e) => Err(e.into()),
+            };
+            match ran {
                 Ok(s) => status = s,
                 Err(e) if is_break(&e) => {
                     status = ExitStatus::SUCCESS;
@@ -256,6 +273,9 @@ impl Shell {
             crate::errfmt::eprint_bytes(&ps3);
             let (line, found) = match crate::builtins::read_line(0) {
                 Ok(read) => read,
+                Err(_) if crate::signal::take_interrupted() => {
+                    break Err(super::Interrupted.into());
+                }
                 Err(e) => break Err(e.into()),
             };
             if !found && line.is_empty() {
@@ -309,17 +329,13 @@ impl Shell {
         let mut status = ExitStatus::SUCCESS;
         let mut propagate = None;
         loop {
-            let cond = match self.run_condition(&wc.condition) {
-                Ok(c) => c,
-                Err(e) => {
-                    self.loop_depth -= 1;
-                    return Err(e);
-                }
+            // A `break` or `continue` in the condition is this loop's too.
+            let ran = match self.run_condition(&wc.condition) {
+                Ok(cond) if wc.until == cond.is_success() => break,
+                Ok(_) => self.run_list(&wc.body),
+                Err(e) => Err(e),
             };
-            if wc.until == cond.is_success() {
-                break;
-            }
-            match self.run_list(&wc.body) {
+            match ran {
                 Ok(s) => status = s,
                 Err(e) if is_break(&e) => {
                     status = ExitStatus::SUCCESS;
@@ -383,8 +399,8 @@ impl Shell {
             // SAFETY: no other thread runs (`fork` joins one left running).
             match unsafe { fork()? } {
                 Fork::Child => {
-                    // SAFETY: in the child, first thing after `fork`.
-                    unsafe { restore_child_signals(self.interactive || self.monitor) };
+                    self.become_foreground_job();
+                    self.restore_signals_in_child(true);
                     self.reset_traps_for_subshell();
                     let status = match self.run_list(&gc.body) {
                         Ok(s) => s,
@@ -394,7 +410,7 @@ impl Shell {
                 }
                 Fork::ParentOf(child) => {
                     self.forked(child);
-                    return Ok(self.wait_foreground(&[child])?[0]);
+                    return self.wait_foreground_job(child, || "(...)".to_owned());
                 }
             }
         }

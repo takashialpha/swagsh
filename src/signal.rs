@@ -39,6 +39,11 @@ pub const fn fatal_action() -> SigHandler {
     SigHandler::Handler(handle_fatal)
 }
 
+/// Has the shell die of `signal` at the next check, as if caught.
+pub fn note_fatal(signal: Signal) {
+    handle_fatal(signal.as_raw());
+}
+
 /// The signal [`fatal_action`] caught, if one has.
 pub fn fatal_signal() -> Option<i32> {
     match FATAL.load(Ordering::SeqCst) {
@@ -76,6 +81,12 @@ pub fn hung_up() -> bool {
     HUNG_UP.load(Ordering::SeqCst)
 }
 
+/// Forgets a `SIGHUP`, once the shell is exiting for it: the `EXIT` trap's
+/// commands would stop at it.
+pub fn take_hung_up() -> bool {
+    HUNG_UP.swap(false, Ordering::SeqCst)
+}
+
 /// The trapped signals that have arrived since [`take_pending_traps`] last
 /// drained them, set by [`handle_trapped`]: bit `n - 1` for signal `n`, so
 /// all 64 Linux signals fit.
@@ -89,6 +100,16 @@ extern "C" fn handle_trapped(signum: core::ffi::c_int) {
     }
 }
 
+/// Marks `signal` as arrived, for its `trap` action, if any, to run.
+pub fn note_trapped(signal: Signal) {
+    handle_trapped(signal.as_raw());
+}
+
+/// Forgets that `signal` arrived, if its trap has not run yet.
+pub fn forget_trapped(signal: Signal) {
+    PENDING_TRAPS.fetch_and(!(1 << (signal.as_raw() - 1)), Ordering::SeqCst);
+}
+
 /// The disposition for a signal that has a `trap` action: note its arrival
 /// for the shell to act on between commands.
 #[must_use]
@@ -98,11 +119,18 @@ pub const fn trap_action() -> SigHandler {
 
 /// The lowest-numbered trapped signal that has arrived and not yet been
 /// drained, leaving it pending.
+#[must_use]
 pub fn first_pending_trap() -> Option<i32> {
-    match PENDING_TRAPS.load(Ordering::SeqCst) {
+    match pending_traps() {
         0 => None,
         bits => i32::try_from(bits.trailing_zeros() + 1).ok(),
     }
+}
+
+/// The trapped signals not yet drained: bit `n - 1` for signal `n`.
+#[must_use]
+pub fn pending_traps() -> u64 {
+    PENDING_TRAPS.load(Ordering::SeqCst)
 }
 
 /// Drains the set of trapped signals that arrived since the last call, as a
@@ -163,6 +191,11 @@ pub fn note_interrupt() {
     INTERRUPTED.store(true, Ordering::SeqCst);
 }
 
+/// Whether `SIGINT` has arrived, for [`take_interrupted`] to still find.
+pub fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::SeqCst)
+}
+
 /// Reports and clears whether `SIGINT` has arrived since the last call.
 pub fn take_interrupted() -> bool {
     INTERRUPTED.swap(false, Ordering::SeqCst)
@@ -172,7 +205,7 @@ pub fn take_interrupted() -> bool {
 ///
 /// Rust ignores it at startup, which would turn
 /// `yes | head -1` into an endless loop of `EPIPE`s. Call first thing in
-/// `main`; forked children get it from `restore_child_signals`.
+/// `main`; forked children inherit it.
 pub fn reset_sigpipe() {
     // SAFETY: installs the default disposition (not a custom handler),
     // before any other threads exist.

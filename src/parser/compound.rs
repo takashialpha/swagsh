@@ -10,9 +10,9 @@ use super::{ParseResult, Parser, Spanned, keyword_text};
 impl Parser<'_> {
     pub(super) fn parse_if(&mut self) -> ParseResult<Command> {
         self.expect(&Token::If)?;
-        let condition = self.parse_list()?;
+        let condition = self.parse_body()?;
         self.expect(&Token::Then)?;
-        let then_body = self.parse_list()?;
+        let then_body = self.parse_body()?;
 
         let mut elif_clauses = Vec::new();
         let mut else_body = None;
@@ -21,14 +21,14 @@ impl Parser<'_> {
             match self.peek() {
                 Token::Elif => {
                     self.advance();
-                    let elif_cond = self.parse_list()?;
+                    let elif_cond = self.parse_body()?;
                     self.expect(&Token::Then)?;
-                    let elif_body = self.parse_list()?;
+                    let elif_body = self.parse_body()?;
                     elif_clauses.push((elif_cond, elif_body));
                 }
                 Token::Else => {
                     self.advance();
-                    else_body = Some(self.parse_list()?);
+                    else_body = Some(self.parse_body()?);
                     break;
                 }
                 _ => break,
@@ -100,7 +100,7 @@ impl Parser<'_> {
         self.eat(&Token::Semi);
         self.skip_newlines();
         self.expect(&Token::Do)?;
-        let body = self.parse_list()?;
+        let body = self.parse_body()?;
         self.expect(&Token::Done)?;
         Ok((items, body))
     }
@@ -121,7 +121,7 @@ impl Parser<'_> {
         self.eat(&Token::Semi);
         self.skip_newlines();
         self.expect(&Token::Do)?;
-        let body = self.parse_list()?;
+        let body = self.parse_body()?;
         self.expect(&Token::Done)?;
         Ok(Command::ArithFor(Box::new(ArithForClause {
             init,
@@ -283,9 +283,9 @@ impl Parser<'_> {
 
     pub(super) fn parse_while(&mut self, until: bool) -> ParseResult<Command> {
         self.advance();
-        let condition = self.parse_list()?;
+        let condition = self.parse_body()?;
         self.expect(&Token::Do)?;
-        let body = self.parse_list()?;
+        let body = self.parse_body()?;
         self.expect(&Token::Done)?;
 
         Ok(Command::While(WhileClause {
@@ -365,7 +365,7 @@ impl Parser<'_> {
     pub(super) fn parse_brace_group(&mut self) -> ParseResult<Command> {
         self.expect(&Token::LBrace)?;
         self.skip_newlines();
-        let body = self.parse_list()?;
+        let body = self.parse_body()?;
         self.expect(&Token::RBrace)?;
         Ok(Command::Group(GroupCmd {
             body,
@@ -376,7 +376,7 @@ impl Parser<'_> {
     pub(super) fn parse_subshell(&mut self) -> ParseResult<Command> {
         self.expect(&Token::LParen)?;
         self.skip_newlines();
-        let body = self.parse_list()?;
+        let body = self.parse_body()?;
         self.expect(&Token::RParen)?;
         Ok(Command::Group(GroupCmd {
             body,

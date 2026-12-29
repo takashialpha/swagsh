@@ -231,34 +231,15 @@ pub fn signal_description(signum: c_int) -> String {
         .into_owned()
 }
 
-/// Restores default signal dispositions and unblocks all signals in a forked
-/// child.
-///
-/// The job-control signals and `INT` are reset only when `interactive`, as
-/// only then were they changed: each is a syscall per fork.
+/// Gives a forked child the default action for `signals`, those the shell
+/// changed for itself alone, and unblocks every signal.
 ///
 /// # Safety
 /// Call only in the child right after [`fork`], before it runs anything
 /// that a signal could interrupt.
 #[inline]
-pub unsafe fn restore_child_signals(interactive: bool) {
-    let conditional: &[Signal] = if interactive {
-        &[
-            Signal::TTOU,
-            Signal::TTIN,
-            Signal::TSTP,
-            Signal::INT,
-            Signal::TERM,
-            Signal::HUP,
-        ]
-    } else {
-        &[]
-    };
-    for sig in conditional
-        .iter()
-        .copied()
-        .chain([Signal::QUIT, Signal::PIPE])
-    {
+pub unsafe fn restore_child_signals(signals: impl Iterator<Item = Signal>) {
+    for sig in signals {
         // SAFETY: see this function's own `# Safety` doc: called only just
         // after `fork`, in the child, before any async-signal-unsafe code.
         let _ = unsafe { sigaction(sig, SigHandler::Default) };

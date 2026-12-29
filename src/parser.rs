@@ -368,10 +368,9 @@ impl<'src> Parser<'src> {
         }
     }
 
+    /// Past any newlines. Not past a `;`, which only ever ends a command.
     fn skip_newlines(&mut self) {
-        while matches!(self.peek(), Token::Newline | Token::Semi) {
-            self.advance();
-        }
+        while self.eat(&Token::Newline) {}
     }
 
     fn eat(&mut self, tok: &Token) -> bool {
@@ -505,6 +504,15 @@ impl<'src> Parser<'src> {
         }
 
         list.shrink_to_fit();
+        Ok(list)
+    }
+
+    /// The list a compound command needs, of one command or more.
+    fn parse_body(&mut self) -> ParseResult<Vec<AndOrList>> {
+        let list = self.parse_list()?;
+        if list.is_empty() {
+            return Err(self.err(format!("expected a command, got `{}`", self.peek())));
+        }
         Ok(list)
     }
 
@@ -1206,10 +1214,23 @@ fn read_backtick(
     nest: Nest<'_>,
     in_dquotes: bool,
 ) -> ParseResult<Word> {
+    // The lexer has already found the closing backtick.
+    let (inner, _) = backtick_source(chars, in_dquotes);
+    let program = nest.parser(&inner).parse()?;
+    Ok(Word::CmdSub(Box::new(program.into_command())))
+}
+
+/// The commands of a `` `...` ``, starting just past the opening backtick,
+/// with the backslashes that quote them removed; and whether a backtick
+/// closes it.
+pub(crate) fn backtick_source(
+    chars: &mut std::iter::Peekable<std::str::CharIndices<'_>>,
+    in_dquotes: bool,
+) -> (String, bool) {
     let mut inner = String::new();
     while let Some((_, c)) = chars.next() {
         match c {
-            '`' => break,
+            '`' => return (inner, true),
             // POSIX: inside backquotes a backslash quotes only `$`, `` ` ``
             // and `\` (and `"` within double quotes), and is removed before
             // them; an escaped backquote is how one nests.
@@ -1225,8 +1246,7 @@ fn read_backtick(
             _ => inner.push(c),
         }
     }
-    let program = nest.parser(&inner).parse()?;
-    Ok(Word::CmdSub(Box::new(program.into_command())))
+    (inner, false)
 }
 
 /// Reads a `$(...)`, `$((...))` or `${...}` of word `raw`, from the `(` or
@@ -1308,6 +1328,13 @@ pub(crate) fn parse_word(
     } else {
         raw
     };
+    let unescaped;
+    let raw = if in_dquotes && raw.contains("\\}") {
+        unescaped = unescape_braces(raw);
+        &unescaped
+    } else {
+        raw
+    };
     let marked;
     let raw = if in_dquotes || !raw.contains('\'') {
         raw
@@ -1322,6 +1349,36 @@ pub(crate) fn parse_word(
     } else {
         Word::Compound(parts)
     })
+}
+
+/// `raw`, a `${...}` operand in double quotes, without the backslash of each
+/// `\}`: there it quotes a `}` too. Substitutions in it are left alone, to
+/// be parsed on their own.
+fn unescape_braces(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let end = match (c, chars.peek()) {
+            ('\\', Some((_, '}'))) => continue,
+            ('\\', Some(&(next, escaped))) => next + escaped.len_utf8(),
+            ('`', _) => {
+                while let Some((_, c)) = chars.next() {
+                    match c {
+                        '`' => break,
+                        '\\' => drop(chars.next()),
+                        _ => {}
+                    }
+                }
+                chars.peek().map_or(raw.len(), |&(i, _)| i)
+            }
+            ('$', Some(&(open, '(' | '{'))) => crate::lexer::substitution(raw, open, true)
+                .map_or(raw.len(), |(close, _)| close + 1),
+            _ => at + c.len_utf8(),
+        };
+        while chars.next_if(|&(i, _)| i < end).is_some() {}
+        out.push_str(&raw[at..end]);
+    }
+    out
 }
 
 /// Decodes each `$'...'` of `raw` into quoted text, as the lexer does in
@@ -1462,6 +1519,26 @@ pub fn parse(src: &str) -> ParseResult<Program> {
 /// Returns an error if `src` fails to lex or parse.
 pub fn parse_with_aliases(src: &str, aliases: Rc<Aliases>) -> ParseResult<Program> {
     parse_with_aliases_at(src, aliases, 1)
+}
+
+/// [`parse_with_aliases`] for a text there is no more of: the end of it ends
+/// a here-document too, with a warning.
+///
+/// # Errors
+///
+/// Returns an error if `src` fails to lex or parse.
+pub fn parse_ended(src: &str, aliases: Rc<Aliases>) -> ParseResult<Program> {
+    Parser::new_at_depth(src, 0, Some(aliases)).parse()
+}
+
+/// The commands of a substitution found only when its text is expanded, as
+/// in a here-document.
+///
+/// # Errors
+///
+/// Returns an error if `src` fails to lex or parse.
+pub(crate) fn parse_substitution(src: &str, aliases: Rc<Aliases>) -> ParseResult<Command> {
+    Ok(parse_ended(src, aliases)?.into_command())
 }
 
 /// [`parse_with_aliases`] for text that starts on line `line` of its

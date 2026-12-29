@@ -5,24 +5,21 @@ use clap::Parser;
 use rustix::process::{Pid, Signal, kill_process_group};
 use rustix::termios::tcsetpgrp;
 
+use crate::errfmt::emit;
 use crate::eval::Shell;
-use crate::jobs::{ExitStatus, Job, JobState};
+use crate::jobs::{ExitStatus, JobState};
 
 use super::Builtin;
 
-/// The job `%N`, `N`, `%%`/`%+` or none (the current job), or `%-` names.
-pub(super) fn parse_job_id(shell: &Shell, job: Option<&str>) -> usize {
-    let mut ids: Vec<usize> = shell.jobs.iter().map(|j| j.id).collect();
-    ids.sort_unstable();
-    match job.map(|s| s.strip_prefix('%').unwrap_or(s)) {
-        None | Some("%" | "+" | "") => ids.last().copied().unwrap_or(0),
-        Some("-") => ids.iter().rev().nth(1).copied().unwrap_or(0),
-        Some(n) => n.parse().unwrap_or(0),
-    }
-}
-
-pub(super) fn find_job(shell: &Shell, id: usize) -> Option<&Job> {
-    shell.jobs.iter().find(|j| j.id == id)
+/// The job `spec` names for the builtin `who`, or the current one.
+fn job_named(shell: &Shell, who: &str, spec: Option<&str>) -> Result<usize> {
+    spec.map_or_else(
+        || {
+            let current = shell.jobs.resolve("%%");
+            current.map_err(|_| anyhow!("{who}: no current job"))
+        },
+        |spec| shell.jobs.resolve(spec).map_err(|e| anyhow!("{who}: {e}")),
+    )
 }
 
 #[derive(Parser)]
@@ -42,17 +39,32 @@ pub struct JobsBuiltin {
     /// List only stopped jobs
     #[arg(short = 's')]
     stopped_only: bool,
+    /// The jobs to list, as %N, %name, %?text, %+ or %-; every one when none
+    jobs: Vec<String>,
 }
 
 impl Builtin for JobsBuiltin {
     fn run(self, shell: &mut Shell) -> Result<ExitStatus> {
         shell.reap_exited();
+        let mut status = ExitStatus::SUCCESS;
+        let mut wanted = Vec::new();
+        for spec in &self.jobs {
+            match job_named(shell, "jobs", Some(spec)) {
+                Ok(id) => wanted.push(id),
+                Err(e) => {
+                    emit(e);
+                    status = ExitStatus::FAILURE;
+                }
+            }
+        }
+        let listed = |id| self.jobs.is_empty() || wanted.contains(&id);
         let color = crate::paint::stdout(&shell.env);
         let lines: Vec<String> = shell
             .jobs
             .iter()
             .filter(|j| {
-                (!self.running_only || matches!(j.state, JobState::Running))
+                listed(j.id)
+                    && (!self.running_only || matches!(j.state, JobState::Running))
                     && (!self.stopped_only || matches!(j.state, JobState::Stopped))
                     && !(j.notified && matches!(j.state, JobState::Done(_)))
             })
@@ -68,8 +80,18 @@ impl Builtin for JobsBuiltin {
             shell.outln(&line)?;
         }
         // POSIX: a finished job is reported once, then forgotten.
-        let _ = shell.jobs.take_finished();
-        Ok(ExitStatus::SUCCESS)
+        if self.jobs.is_empty() {
+            let _ = shell.jobs.take_finished();
+        }
+        for id in wanted {
+            if matches!(
+                shell.jobs.get(id).map(|j| &j.state),
+                Some(JobState::Done(_))
+            ) {
+                shell.jobs.remove(id);
+            }
+        }
+        Ok(status)
     }
 }
 
@@ -88,7 +110,7 @@ fn continue_job(shell: &mut Shell, pgid: Pid) -> Result<()> {
 #[derive(Parser)]
 #[command(name = "fg", about = "Move a job to the foreground")]
 pub struct FgBuiltin {
-    /// The job, as %N, %name or a pid; the current one when left out
+    /// The job, as %N, %name, %?text or %-; the current one when left out
     job: Option<String>,
 }
 
@@ -97,8 +119,11 @@ impl Builtin for FgBuiltin {
         if !shell.monitor {
             return Err(anyhow!("fg: no job control"));
         }
-        let id = parse_job_id(shell, self.job.as_deref());
-        let job = find_job(shell, id).ok_or_else(|| anyhow!("fg: no such job: {id}"))?;
+        let id = job_named(shell, "fg", self.job.as_deref())?;
+        let job = shell
+            .jobs
+            .get(id)
+            .ok_or_else(|| anyhow!("fg: no such job"))?;
         let pgid = job.pgid;
         let left: Vec<Pid> = job
             .pids
@@ -109,12 +134,12 @@ impl Builtin for FgBuiltin {
         eprintln!("{}", job.command);
         // Before it goes on, or it may use the terminal too early and be
         // stopped again.
-        let _ = tcsetpgrp(std::io::stdin(), pgid);
+        let _ = tcsetpgrp(shell.tty(), pgid);
         let waited = continue_job(shell, pgid).and_then(|()| shell.wait_foreground(&left));
-        let _ = tcsetpgrp(std::io::stdin(), shell.pgid);
+        let _ = tcsetpgrp(shell.tty(), shell.pgid);
         shell.restore_terminal();
         let waited = waited?;
-        let status = match find_job(shell, id).map(|j| &j.state) {
+        let status = match shell.jobs.get(id).map(|j| &j.state) {
             Some(JobState::Done(status)) => *status,
             _ => waited.last().copied().unwrap_or(ExitStatus::SUCCESS),
         };
@@ -126,7 +151,7 @@ impl Builtin for FgBuiltin {
 #[derive(Parser)]
 #[command(name = "bg", about = "Move a job to the background")]
 pub struct BgBuiltin {
-    /// The job, as %N, %name or a pid; the current one when left out
+    /// The job, as %N, %name, %?text or %-; the current one when left out
     job: Option<String>,
 }
 
@@ -135,10 +160,12 @@ impl Builtin for BgBuiltin {
         if !shell.monitor {
             return Err(anyhow!("bg: no job control"));
         }
-        let id = parse_job_id(shell, self.job.as_deref());
-        let pgid = find_job(shell, id)
+        let id = job_named(shell, "bg", self.job.as_deref())?;
+        let pgid = shell
+            .jobs
+            .get(id)
             .map(|j| j.pgid)
-            .ok_or_else(|| anyhow!("bg: no such job: {id}"))?;
+            .ok_or_else(|| anyhow!("bg: no such job"))?;
         continue_job(shell, pgid)?;
         eprintln!("[{id}]+ {pgid} &");
         Ok(ExitStatus::SUCCESS)
@@ -160,17 +187,14 @@ impl Builtin for DisownBuiltin {
         let ids: Vec<usize> = if self.all {
             shell.jobs.iter().map(|j| j.id).collect()
         } else if self.jobs.is_empty() {
-            vec![parse_job_id(shell, None)]
+            vec![job_named(shell, "disown", None)?]
         } else {
             self.jobs
                 .iter()
-                .map(|j| parse_job_id(shell, Some(j)))
-                .collect()
+                .map(|j| job_named(shell, "disown", Some(j)))
+                .collect::<Result<_>>()?
         };
         for id in ids {
-            if find_job(shell, id).is_none() {
-                return Err(anyhow!("disown: no such job: {id}"));
-            }
             shell.jobs.remove(id);
         }
         Ok(ExitStatus::SUCCESS)

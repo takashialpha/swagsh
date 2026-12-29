@@ -1,20 +1,30 @@
 //! The files sourced before a shell does anything else, a script's included:
-//! the profile, `$ENV` and `~/.swagshrc`.
+//! the profiles, `$ENV` and `~/.swagshrc`.
+
+use std::path::{Path, PathBuf};
 
 use rustix::process::{getegid, geteuid, getgid, getuid};
 
 use crate::builtins::flow::ExitRequest;
-use crate::errfmt::emit;
+use crate::errfmt::{emit, strerror};
 use crate::eval::Shell;
 
-/// Sources the profile (login), then `$ENV` (interactive), then the rc file
+/// The system's profile, which sets up `$PATH` and the like for every login
+/// shell.
+const SYSTEM_PROFILE: &str = "/etc/profile";
+
+/// Sources the profiles (login), then `$ENV` (interactive), then the rc file
 /// (interactive, but not login).
 ///
-/// A login shell reads the profile with `-c` and scripts too. `$ENV` comes
-/// after the profile so the profile can set it, and before the rc file so
-/// swagsh-specific settings win.
+/// A login shell reads the profiles with `-c` and scripts too, the system's
+/// first so that the user's can change what it set. `$ENV` comes after them
+/// so they can set it, and before the rc file so swagsh-specific settings
+/// win.
 pub fn source_files(shell: &mut Shell, is_login: bool) {
-    let home = shell.env.get("HOME").map(std::path::PathBuf::from);
+    if is_login {
+        source_if_exists(shell, Path::new(SYSTEM_PROFILE));
+    }
+    let home = shell.env.get("HOME").map(PathBuf::from);
     if is_login && let Some(home) = &home {
         source_if_exists(shell, &home.join(".swagsh_profile"));
     }
@@ -43,16 +53,24 @@ fn source_env_file(shell: &mut Shell) {
     }
 }
 
-fn source_if_exists(shell: &mut Shell, path: &std::path::Path) {
-    let src = match std::fs::read_to_string(path) {
-        Ok(s) => s,
+pub(crate) fn source_if_exists(shell: &mut Shell, path: &Path) {
+    let src = match std::fs::read(path) {
+        Ok(bytes) => crate::bytes::decode_owned(bytes),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
         Err(e) => {
-            emit(format!("{}: {e}", path.display()));
+            emit(format!("{}: {}", path.display(), strerror(e)));
             return;
         }
     };
-    if let Err(e) = shell.run_source(&src, &format!("{}: ", path.display())) {
+    // As `source` does, so that the file can `return`.
+    shell
+        .sources
+        .push(crate::bytes::from_os(path.as_os_str()).into());
+    shell.sourcing += 1;
+    let result = shell.run_source(&src, &format!("{}: ", path.display()));
+    shell.sourcing -= 1;
+    shell.sources.pop();
+    if let Err(e) = crate::eval::catch_return(result) {
         match e.downcast_ref() {
             Some(ExitRequest(code)) => shell.exit(*code),
             None => emit(e),

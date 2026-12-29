@@ -285,7 +285,7 @@ impl Shell {
             let key = match index {
                 Some(index) if assoc => Key::Name(index),
                 Some(index) => {
-                    let i = eval_arith_with(&index, &mut self.env)?;
+                    let i = eval_arith_with(&index, self)?;
                     let i = array
                         .resolve_index(i)
                         .ok_or_else(|| anyhow!("{name}[{index}]: bad array subscript"))?;
@@ -338,7 +338,7 @@ impl Shell {
                 self.key_for(name, index)
                     .is_ok_and(|key| self.env.element(name, &key).is_some())
             }
-            _ => self.env.get_ref(target).is_some(),
+            _ => self.env.get_ref(target).is_some() || self.dynamic_var(target).is_some(),
         }
     }
 
@@ -363,7 +363,7 @@ impl Shell {
         }
         let i = match index.parse::<usize>() {
             Ok(i) => return Ok(Key::Index(i)),
-            Err(_) => eval_arith_with(index, &mut self.env)?,
+            Err(_) => eval_arith_with(index, self)?,
         };
         self.env
             .resolve_index(name, i)

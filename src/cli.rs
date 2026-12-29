@@ -29,7 +29,8 @@ pub struct Cli {
     #[arg(long = "private")]
     pub private: bool,
 
-    /// Start as a login shell, sourcing `~/.swagsh_profile` instead of `~/.swagshrc`.
+    /// Start as a login shell, sourcing `/etc/profile` and `~/.swagsh_profile`
+    /// instead of `~/.swagshrc`.
     #[arg(short = 'l', long = "login")]
     pub login: bool,
 

@@ -44,15 +44,16 @@ type LineEditor = Editor<helper::ShellHelper, DefaultHistory>;
 pub fn run_interactive(mut shell: Shell, cli: &Cli) -> Result<()> {
     let (settings, mut rl) = start(&mut shell)?;
 
-    let history_path = history_file(&shell.env);
-    if !cli.private
-        && let Some(ref p) = history_path
-    {
+    let history_path = history_file(&shell.env).filter(|_| !cli.private);
+    if let Some(p) = &history_path {
         let _ = rl.load_history(p);
         shell.history = rl.history().iter().cloned().collect();
     }
 
     let mut exit_code = None;
+    // The last thing done was to refuse to exit, so the next try is meant.
+    let mut warned = false;
+    let mut ends_in_a_row = 0;
     // How long the last command ran, for the prompt.
     let mut took = None;
     loop {
@@ -60,11 +61,19 @@ pub fn run_interactive(mut shell: Shell, cli: &Cli) -> Result<()> {
             break;
         }
         announce_jobs(&mut shell);
+        // With no job to end, what ends before the next command is a program
+        // the prompt or the editor ran, which is not the `CHLD` trap's.
+        let no_jobs = shell.jobs.iter().next().is_none();
         rl.set_edit_mode(edit_mode(&shell));
         let prompt = build_prompt(&mut shell, &settings.prompt, took.take());
         let input = read_line(&mut shell, &mut rl, &prompt, true);
+        if no_jobs {
+            crate::signal::forget_trapped(rustix::process::Signal::CHILD);
+        }
+        let may_leave = std::mem::take(&mut warned) || !has_stopped_jobs(&shell);
         match input {
             Ok(line) => {
+                ends_in_a_row = 0;
                 // Leading blanks stay, for `history.ignore_space`.
                 let line = line.trim_end().to_owned();
                 if line.trim_start().is_empty() {
@@ -73,71 +82,148 @@ pub fn run_interactive(mut shell: Shell, cli: &Cli) -> Result<()> {
                 let Some(line) = expand_history(&mut shell, &mut rl, line, cli.private) else {
                     continue;
                 };
-                let line = line.as_str();
 
                 take_interrupted();
                 shell.command_number += 1;
                 let ps2 = continuation_prompt(&mut shell);
                 let Some((full_text, program_result)) =
-                    read_program(&mut shell, line, &mut rl, &ps2)
+                    read_program(&mut shell, &line, &mut rl, &ps2)
                 else {
                     // `^C` at the continuation prompt drops the command.
-                    shell.last_status = ExitStatus(130);
+                    interrupted_at_prompt(&mut shell);
                     continue;
                 };
                 if shell.verbose {
                     crate::errfmt::echo_source(&full_text);
                 }
-                // One history entry for the whole command, however many lines it took.
-                let entry = if settings.history.ignore_space {
-                    full_text.trim_end()
-                } else {
-                    full_text.trim()
-                };
-                if !cli.private && rl.add_history_entry(entry).unwrap_or(false) {
-                    shell.history.push(entry.to_owned());
+                if !cli.private {
+                    remember(
+                        &mut shell,
+                        &mut rl,
+                        &full_text,
+                        settings.history.ignore_space,
+                    );
                 }
 
-                match program_result {
-                    Err(e) => emit(e),
+                let started = std::time::Instant::now();
+                let leaving = match program_result {
+                    Err(e) => report_syntax_error(&mut shell, e),
+                    Ok(_) if cli.no_execute => None,
                     Ok(program) => {
-                        let started = std::time::Instant::now();
-                        let result = (!cli.no_execute).then(|| shell.run_program(&program));
+                        let leaving = run_typed(&mut shell, &program);
                         took = Some(started.elapsed());
-                        if let Some(Err(e)) = result {
-                            if let Some(ExitRequest(code)) = e.downcast_ref() {
-                                exit_code = Some(*code);
-                                break;
-                            } else if is_interrupted(&e) {
-                                println!();
-                                shell.last_status = ExitStatus(130);
-                            } else {
-                                emit(e);
-                            }
-                        }
+                        leaving
                     }
-                }
-                shell.run_pending_traps();
-                if std::mem::take(&mut shell.history_changed) {
-                    let _ = rl.clear_history();
-                    for entry in &shell.history {
-                        let _ = rl.add_history_entry(entry.as_str());
+                };
+                if leaving.is_some() {
+                    if may_leave {
+                        exit_code = leaving;
+                        break;
                     }
+                    warned = true;
+                    emit(STOPPED_JOBS);
+                    shell.last_status = ExitStatus::FAILURE;
                 }
+                // At the prompt there is nothing to leave.
+                let _ = shell.run_pending_traps();
+                reload_history(&mut shell, &mut rl);
                 end_output_line(&mut shell);
             }
             Err(ReadlineError::Interrupted) if !crate::signal::hung_up() => {
-                shell.last_status = ExitStatus(130);
+                interrupted_at_prompt(&mut shell);
             }
-            Err(ReadlineError::Interrupted | ReadlineError::Eof) => break,
-            Err(_) if crate::signal::hung_up() => break,
+            // Not for ever: a terminal that is gone reads as `^D` too.
+            Err(ReadlineError::Eof) if shell.ignoreeof && ends_in_a_row < 10 => {
+                ends_in_a_row += 1;
+                emit("use `exit` to leave the shell");
+            }
+            Err(ReadlineError::Eof) if !may_leave => {
+                warned = true;
+                emit(STOPPED_JOBS);
+            }
             Err(e) => {
-                emit(format!("readline: {e}"));
+                let ended = matches!(e, ReadlineError::Interrupted | ReadlineError::Eof);
+                if !ended && !crate::signal::hung_up() {
+                    emit(format!("readline: {e}"));
+                }
                 break;
             }
         }
     }
-    end_session(shell, &mut rl, history_path.as_deref(), cli, exit_code)
+    end_session(shell, &mut rl, history_path.as_deref(), exit_code)
+}
+
+const STOPPED_JOBS: &str = "there are stopped jobs";
+
+/// Runs a command typed at the prompt, reporting how it failed: the status
+/// to exit with, if it asked to.
+fn run_typed(shell: &mut Shell, program: &Program) -> Option<i32> {
+    match shell.run_program(program) {
+        // The last command may be what `^C` ended.
+        Ok(_) if !take_interrupted() => {}
+        Err(e) if !is_interrupted(&e) => {
+            if let Some(ExitRequest(code)) = e.downcast_ref() {
+                return Some(*code);
+            }
+            emit(e);
+            shell.last_status = ExitStatus::FAILURE;
+        }
+        _ => {
+            println!();
+            shell.last_status = ExitStatus(130);
+        }
+    }
+    None
+}
+
+/// The status to exit with, if `e` is from `^D` in the middle of a command:
+/// as in other shells, the input has ended.
+fn report_syntax_error(shell: &mut Shell, e: ParseError) -> Option<i32> {
+    let ended = e.incomplete && !shell.ignoreeof;
+    emit(e);
+    shell.last_status = ExitStatus(2);
+    ended.then_some(2)
+}
+
+/// Adds `text`, the whole command, however many lines it took, to the
+/// history as one entry.
+fn remember(shell: &mut Shell, rl: &mut LineEditor, text: &str, ignore_space: bool) {
+    // The leading space is what `history.ignore_space` goes by.
+    let entry = if ignore_space {
+        text.trim_end()
+    } else {
+        text.trim()
+    };
+    if rl.add_history_entry(entry).unwrap_or(false) {
+        shell.history.push(entry.to_owned());
+    }
+    shell.in_history = shell.history.last().is_some_and(|e| e == entry);
+}
+
+/// Gives the line editor the history as a command changed it.
+fn reload_history(shell: &mut Shell, rl: &mut LineEditor) {
+    if std::mem::take(&mut shell.history_changed) {
+        let _ = rl.clear_history();
+        for entry in &shell.history {
+            let _ = rl.add_history_entry(entry.as_str());
+        }
+    }
+}
+
+/// `^C` typed at a prompt, where it is a key and raises no signal: the
+/// `INT` trap runs all the same.
+fn interrupted_at_prompt(shell: &mut Shell) {
+    shell.last_status = ExitStatus(130);
+    crate::signal::note_trapped(rustix::process::Signal::INT);
+    let _ = shell.run_pending_traps();
+    end_output_line(shell);
+}
+
+fn has_stopped_jobs(shell: &Shell) -> bool {
+    shell
+        .jobs
+        .iter()
+        .any(|j| j.state == crate::jobs::JobState::Stopped)
 }
 
 /// Where the history is kept: `$HISTFILE`, nowhere if that is empty, or
@@ -155,22 +241,19 @@ fn history_file(env: &Env) -> Option<std::path::PathBuf> {
         .map(|h| std::path::PathBuf::from(h).join(".swagsh_history"))
 }
 
-/// Saves the history and exits: with `exit_code`, 129 after a hangup (which
-/// goes on to the jobs), or the last status.
+/// Saves the history and exits: with `exit_code` or the last status, or of a
+/// hangup, which goes on to the jobs.
 fn end_session(
     mut shell: Shell,
     rl: &mut LineEditor,
     history_path: Option<&std::path::Path>,
-    cli: &Cli,
     exit_code: Option<i32>,
 ) -> ! {
-    let exit_code = if crate::signal::hung_up() {
+    let hung_up = crate::signal::take_hung_up();
+    if hung_up {
         hang_up_jobs(&shell);
-        Some(128 + rustix::process::Signal::HUP.as_raw())
-    } else {
-        exit_code
-    };
-    if let Some(p) = history_path.filter(|_| !cli.private) {
+    }
+    if let Some(p) = history_path {
         let saved = if shell.shopt.histappend {
             rl.append_history(p)
         } else {
@@ -179,6 +262,10 @@ fn end_session(
         if let Err(e) = saved {
             emit(format!("history: could not save to {}: {e}", p.display()));
         }
+    }
+    if hung_up {
+        crate::signal::note_fatal(rustix::process::Signal::HUP);
+        shell.die_if_signalled();
     }
     let code = exit_code.unwrap_or(shell.last_status.0);
     shell.exit(code)
@@ -547,6 +634,10 @@ fn read_program(
                 let next_line = match read_more(shell, rl, &buf, ps2) {
                     Ok(line) => line,
                     Err(ReadlineError::Interrupted) => return None,
+                    Err(_) if e.in_heredoc => {
+                        let ended = crate::parser::parse_ended(&buf, aliases);
+                        return Some((buf, ended));
+                    }
                     Err(_) => return Some((buf, Err(e))),
                 };
                 if e.in_heredoc {

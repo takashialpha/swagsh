@@ -8,7 +8,6 @@ use crate::jobs::ExitStatus;
 use crate::sys::{kill, rt_signals};
 
 use super::Builtin;
-use super::jobs::find_job;
 
 /// `(name, signal)` in `kill -l` order, with the `signal(7)` names (rustix
 /// spells some differently: `ABORT`, `CHILD`, ...).
@@ -152,13 +151,15 @@ fn builtin_kill_list(shell: &mut Shell, args: &[&str]) -> Result<ExitStatus> {
     Ok(ExitStatus::SUCCESS)
 }
 
-/// Sends `sig` to one `kill` target: a pid, `-PGID`, or `%N`.
+/// Sends `sig` to one `kill` target: a pid, `-PGID`, or a job (`%N`)
 fn signal_target(shell: &mut Shell, target: &str, sig: i32) -> Result<()> {
-    if let Some(id_str) = target.strip_prefix('%') {
-        let id: usize = id_str
-            .parse()
-            .map_err(|_| anyhow!("kill: invalid job: {target}"))?;
-        let job = find_job(shell, id).ok_or_else(|| anyhow!("kill: no such job: {id}"))?;
+    if target.starts_with('%') {
+        let job = shell
+            .jobs
+            .resolve(target)
+            .map(|id| shell.jobs.get(id))
+            .map_err(|e| anyhow!("kill: {e}"))?
+            .ok_or_else(|| anyhow!("kill: {target}: no such job"))?;
         // Without job control the job has no process group of its own, so
         // signal each of its processes instead.
         let send = |sig| {

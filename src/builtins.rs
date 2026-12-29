@@ -100,6 +100,11 @@ pub static BUILTINS: &[(&str, BuiltinFn, HelpFn)] = &[
         hand_parsed::<flow::BuiltinCmd>,
         page::<flow::BuiltinCmd>,
     ),
+    (
+        "caller",
+        dispatch::<flow::CallerBuiltin>,
+        page::<flow::CallerBuiltin>,
+    ),
     ("cd", dispatch::<dirs::CdBuiltin>, page::<dirs::CdBuiltin>),
     (
         "command",

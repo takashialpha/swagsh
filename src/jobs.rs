@@ -71,6 +71,8 @@ pub struct Job {
     pub notified: bool,
     /// It was announced as stopped since it last stopped.
     pub stop_announced: bool,
+    /// Counts up with each stop of any job; 0 for one that never stopped.
+    stopped_at: u64,
     pub command: String,
 }
 
@@ -124,6 +126,8 @@ pub struct JobTable {
     /// Exit statuses of processes whose jobs were reported finished and
     /// removed, newest last, so `wait PID` can still return them.
     forgotten: Vec<(Pid, ExitStatus)>,
+    /// How many times a job has stopped.
+    stops: u64,
 }
 
 /// How many statuses of reported jobs `JobTable` keeps for `wait`.
@@ -141,6 +145,7 @@ impl JobTable {
             signal: None,
             notified: false,
             stop_announced: false,
+            stopped_at: 0,
             command,
         });
         id
@@ -169,16 +174,74 @@ impl JobTable {
             .retain(|j| j.id != id || j.state == JobState::Stopped);
     }
 
-    /// `+` for the current job (the newest), `-` for the previous one, and
-    /// a space for the rest, as `jobs` marks them.
+    /// The ids of the current job, the previous one and so on: those
+    /// stopped, the last to stop first (POSIX), then the rest, newest first.
+    fn by_recency(&self) -> Vec<usize> {
+        let mut jobs: Vec<(u64, usize)> = self
+            .jobs
+            .iter()
+            .map(|j| match j.state {
+                JobState::Stopped => (j.stopped_at, j.id),
+                _ => (0, j.id),
+            })
+            .collect();
+        jobs.sort_unstable_by(|a, b| b.cmp(a));
+        jobs.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// `+` for the current job, `-` for the previous one, and a space for
+    /// the rest, as `jobs` marks them.
     #[must_use]
     pub fn mark(&self, id: usize) -> char {
-        let newer = self.jobs.iter().filter(|j| j.id > id).count();
-        match newer {
-            0 => '+',
-            1 => '-',
+        match self.by_recency().iter().position(|&i| i == id) {
+            Some(0) => '+',
+            Some(1) => '-',
             _ => ' ',
         }
+    }
+
+    /// The id of the job that `spec` names: `%N`, `%%`, `%+` or `%` (the
+    /// current job), `%-` (the previous one), `%NAME` (whose command starts
+    /// so) or `%?TEXT` (whose command contains it). The `%` may be left out,
+    /// as `fg` and `bg` allow.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message if it names no job, or more than one.
+    pub fn resolve(&self, spec: &str) -> Result<usize, String> {
+        let none = || format!("{spec}: no such job");
+        let name = spec.strip_prefix('%').unwrap_or(spec);
+        let nth = |n: usize| self.by_recency().get(n).copied().ok_or_else(none);
+        match name {
+            "" | "%" | "+" => return nth(0),
+            "-" => return nth(1),
+            _ => {}
+        }
+        if name.bytes().all(|b| b.is_ascii_digit()) {
+            let id = name.parse().map_err(|_| none())?;
+            return self
+                .jobs
+                .iter()
+                .any(|j| j.id == id)
+                .then_some(id)
+                .ok_or_else(none);
+        }
+        let mut matches = self.jobs.iter().filter(|j| {
+            name.strip_prefix('?').map_or_else(
+                || j.command.starts_with(name),
+                |text| j.command.contains(text),
+            )
+        });
+        let job = matches.next().ok_or_else(none)?;
+        if matches.next().is_some() {
+            return Err(format!("{spec}: ambiguous job spec"));
+        }
+        Ok(job.id)
+    }
+
+    #[must_use]
+    pub fn get(&self, id: usize) -> Option<&Job> {
+        self.jobs.iter().find(|j| j.id == id)
     }
 
     /// One `jobs` line for `job`, laid out as bash does:
@@ -306,11 +369,19 @@ impl JobTable {
     }
 
     /// Records that `pid` stopped, and so its job.
-    pub fn mark_pid_stopped(&mut self, pid: Pid) {
-        for job in &mut self.jobs {
-            if job.pids.contains(&pid) {
-                job.state = JobState::Stopped;
-            }
-        }
+    ///
+    /// Returns whether the job was not stopped already.
+    pub fn mark_pid_stopped(&mut self, pid: Pid) -> bool {
+        let Some(job) = self
+            .jobs
+            .iter_mut()
+            .find(|j| j.pids.contains(&pid) && j.state != JobState::Stopped)
+        else {
+            return false;
+        };
+        self.stops += 1;
+        job.stopped_at = self.stops;
+        job.state = JobState::Stopped;
+        true
     }
 }

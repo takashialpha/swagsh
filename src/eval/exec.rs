@@ -9,7 +9,10 @@ use rustix::process::{Pid, Signal, WaitOptions, getpid, setpgid, wait, waitpid};
 
 use rustix::termios::tcsetpgrp;
 
-use crate::ast::{Command, Pipeline, Redirect, RedirectKind, SimpleCmd, TimeFormat, Word};
+use crate::ast::{
+    AndOrList, AndOrOp, Command, GroupCmd, Pipeline, Redirect, RedirectKind, SimpleCmd, TimeFormat,
+    Word,
+};
 use crate::builtins::limits::minutes_seconds;
 use crate::errfmt::{emit, strerror};
 use crate::jobs::{ExitStatus, JobState, SIGTSTP, Waited, decode_wait_status};
@@ -74,7 +77,7 @@ impl Shell {
         }
         let (pgid, pids) = self.spawn_pipeline(pipeline)?;
         if self.monitor {
-            let _ = tcsetpgrp(std::io::stdin(), pgid);
+            let _ = tcsetpgrp(self.tty(), pgid);
         }
 
         let job_id = if self.monitor {
@@ -94,7 +97,7 @@ impl Shell {
         self.pipestatus = statuses;
 
         if self.monitor {
-            let _ = tcsetpgrp(std::io::stdin(), self.pgid);
+            let _ = tcsetpgrp(self.tty(), self.pgid);
             self.restore_terminal();
             if let Some(id) = job_id {
                 self.jobs.remove_unless_stopped(id);
@@ -111,7 +114,10 @@ impl Shell {
     ///
     /// Returns an error if forking any stage fails.
     pub fn run_pipeline_async(&mut self, pipeline: &Pipeline) -> Result<ExitStatus> {
-        let label = describe_pipeline(pipeline);
+        self.start_job(pipeline, describe_pipeline(pipeline))
+    }
+
+    fn start_job(&mut self, pipeline: &Pipeline, label: String) -> Result<ExitStatus> {
         let (pgid, pids, _) = self.spawn_stages(pipeline, pipeline.commands.len(), true)?;
         self.last_bg_pid = pids.last().copied();
         let job_id = self.jobs.add(pgid, pids, label);
@@ -120,6 +126,23 @@ impl Shell {
             eprintln!("[{job_id}] {pgid}");
         }
         Ok(ExitStatus::SUCCESS)
+    }
+
+    /// Runs a whole and-or list in the background, in a subshell: `a && b &`
+    /// does not wait for `a`, and `! a &` has the negated status.
+    pub(super) fn run_and_or_async(&mut self, aol: &AndOrList) -> Result<ExitStatus> {
+        let mut list = aol.clone();
+        list.is_async = false;
+        let label = describe_and_or(&list);
+        let subshell = Pipeline {
+            commands: vec![Command::Group(GroupCmd {
+                body: vec![list],
+                subshell: true,
+            })],
+            negated: false,
+            timed: None,
+        };
+        self.start_job(&subshell, label)
     }
 
     /// What a here-document or here-string redirect `r` reads: its text,
@@ -335,10 +358,9 @@ impl Shell {
                     // `SIGTTOU` is still ignored.
                     let group = stage.pgid.unwrap_or_else(getpid);
                     let _ = setpgid(None, Some(group));
-                    let _ = tcsetpgrp(std::io::stdin(), group);
+                    let _ = tcsetpgrp(self.tty(), group);
                 }
-                // SAFETY: in the child, first thing after `fork`.
-                unsafe { restore_child_signals(self.interactive || self.monitor) };
+                self.restore_signals_in_child(true);
                 if self.monitor {
                     let my_pid = getpid();
                     let _ = setpgid(Some(my_pid), Some(stage.pgid.unwrap_or(my_pid)));
@@ -476,16 +498,8 @@ impl Shell {
         // SAFETY: no other thread runs (`fork` joins one left running).
         match unsafe { fork()? } {
             Fork::Child => {
-                if self.monitor {
-                    let my_pid = getpid();
-                    let _ = setpgid(Some(my_pid), Some(my_pid));
-                    // The parent does this too, and either may run first: a
-                    // command that touches the terminal before it is handed
-                    // over is stopped. While `SIGTTOU` is still ignored.
-                    let _ = tcsetpgrp(std::io::stdin(), my_pid);
-                }
-                // SAFETY: in the child, first thing after `fork`.
-                unsafe { restore_child_signals(self.interactive || self.monitor) };
+                self.become_foreground_job();
+                self.restore_signals_in_child(true);
                 for a in assignments {
                     let (k, v) = super::split_assignment(a);
                     self.env.export(k, v);
@@ -504,26 +518,41 @@ impl Shell {
             }
             Fork::ParentOf(child) => {
                 self.forked(child);
-                if self.monitor {
-                    let _ = setpgid(Some(child), Some(child));
-                    let _ = tcsetpgrp(std::io::stdin(), child);
-                }
-                let job_id = if self.monitor {
-                    Some(self.jobs.add(child, vec![child], words.join(" ")))
-                } else {
-                    None
-                };
-                let status = self.wait_foreground(&[child])?[0];
-                if self.monitor {
-                    let _ = tcsetpgrp(std::io::stdin(), self.pgid);
-                    self.restore_terminal();
-                    if let Some(id) = job_id {
-                        self.jobs.remove_unless_stopped(id);
-                    }
-                }
-                Ok(status)
+                self.wait_foreground_job(child, || words.join(" "))
             }
         }
+    }
+
+    /// In a child just forked: under job control, a process group of its
+    /// own with the terminal. The parent does this too, and either may run
+    /// first: a command that touches the terminal before it is handed over
+    /// is stopped. Call while `SIGTTOU` is still ignored.
+    pub(super) fn become_foreground_job(&self) {
+        if self.monitor {
+            let pid = getpid();
+            let _ = setpgid(Some(pid), Some(pid));
+            let _ = tcsetpgrp(self.tty(), pid);
+        }
+    }
+
+    /// Waits for `child`, which [`Shell::become_foreground_job`] ran in:
+    /// under job control as a job called `label`, kept if it stops.
+    pub(super) fn wait_foreground_job(
+        &mut self,
+        child: Pid,
+        label: impl FnOnce() -> String,
+    ) -> Result<ExitStatus> {
+        if !self.monitor {
+            return Ok(self.wait_foreground(&[child])?[0]);
+        }
+        let _ = setpgid(Some(child), Some(child));
+        let _ = tcsetpgrp(self.tty(), child);
+        let id = self.jobs.add(child, vec![child], label());
+        let status = self.wait_foreground(&[child])?[0];
+        let _ = tcsetpgrp(self.tty(), self.pgid);
+        self.restore_terminal();
+        self.jobs.remove_unless_stopped(id);
+        Ok(status)
     }
 
     /// # Errors
@@ -563,6 +592,16 @@ impl Shell {
         Some(found)
     }
 
+    /// Reports a failed redirect of `exec`, which under `set -o posix` ends a
+    /// non-interactive shell, as any special builtin's does.
+    fn exec_redirect_failed(&mut self, e: anyhow::Error) -> ExitStatus {
+        emit(e);
+        if self.posix && !self.interactive {
+            self.exit(1);
+        }
+        ExitStatus::FAILURE
+    }
+
     /// `exec` without COMMAND: its redirects stay applied to the shell, which
     /// `with_redirects` would undo.
     pub(super) fn run_exec_builtin(
@@ -588,15 +627,11 @@ impl Shell {
         if parsed.command_and_args.is_empty() {
             return match self.apply_redirects(redirects) {
                 Ok(()) => Ok(ExitStatus::SUCCESS),
-                Err(e) => {
-                    emit(e);
-                    Ok(ExitStatus::FAILURE)
-                }
+                Err(e) => Ok(self.exec_redirect_failed(e)),
             };
         }
         if let Err(e) = self.apply_redirects(redirects) {
-            emit(e);
-            return Ok(ExitStatus::FAILURE);
+            return Ok(self.exec_redirect_failed(e));
         }
 
         let words = parsed.command_and_args;
@@ -616,11 +651,21 @@ impl Shell {
         // What the shell ignores for itself is not the program's to inherit;
         // it is ignored again if the exec fails.
         let ignored = self.ignored_for_job_control();
-        for &sig in ignored {
+        for &sig in ignored.iter().filter(|&&sig| !self.keeps_ignored(sig)) {
             // SAFETY: the shell is single-threaded.
             let _ = unsafe { sigaction(sig, SigHandler::Default) };
         }
+        // A shell that takes this one's place is no level deeper.
+        let level = self.env.get("SHLVL");
+        if let Some(n) = level.as_ref().and_then(|v| v.parse::<i32>().ok())
+            && self.env.is_exported("SHLVL")
+        {
+            self.env.set("SHLVL", (n - 1).to_string());
+        }
         let errno = execvp_path(&exec_argv, display_cstring.as_ref(), parsed.clear_env, None);
+        if let Some(level) = level {
+            self.env.set("SHLVL", level);
+        }
         for &sig in ignored {
             // SAFETY: the shell is single-threaded.
             let _ = unsafe { sigaction(sig, SigHandler::Ignore) };
@@ -633,6 +678,31 @@ impl Shell {
             self.exit(failure.status);
         }
         Ok(ExitStatus(failure.status))
+    }
+
+    /// In a child just forked: puts back the signals the shell handles or
+    /// ignores for itself. What `trap ''` ignores stays ignored, as POSIX
+    /// has it. One that is no job of its own (`!job`, a substitution) goes on
+    /// ignoring the terminal's stop signals: stopped, it would leave the
+    /// shell waiting for it with nobody to continue it.
+    pub(super) fn restore_signals_in_child(&self, job: bool) {
+        let own: &[Signal] = if self.interactive {
+            &[Signal::INT, Signal::TERM, Signal::HUP, Signal::QUIT]
+        } else {
+            &[]
+        };
+        let stops: &[Signal] = if job && (self.interactive || self.monitor) {
+            &[Signal::TTOU, Signal::TTIN, Signal::TSTP]
+        } else {
+            &[]
+        };
+        let signals = own
+            .iter()
+            .chain(stops)
+            .copied()
+            .filter(|&sig| !self.keeps_ignored(sig));
+        // SAFETY: called only in the child, first thing after `fork`.
+        unsafe { restore_child_signals(signals) };
     }
 
     /// The signals an interactive or job-control shell ignores for itself.
@@ -733,7 +803,11 @@ impl Shell {
                     // shell takes it as its own, to stop the loop or list
                     // the child ran in, as bash does.
                     if self.interactive && signal == Some(SIGINT) {
-                        crate::signal::note_interrupt();
+                        if self.traps.contains_key(&SIGINT) {
+                            crate::signal::note_trapped(Signal::INT);
+                        } else {
+                            crate::signal::note_interrupt();
+                        }
                     }
                     return Ok((status, signal));
                 }
@@ -748,6 +822,17 @@ impl Shell {
                 let _ = rustix::process::kill_process(pid, Signal::HUP);
                 hangup_passed_on = true;
             }
+        }
+    }
+
+    /// Whether a child that stops ends a wait. Only under job control: the
+    /// `^Z` that stops a script's command stops the script too, and once
+    /// both go on, the command is still to be waited for.
+    const fn waits_for(&self) -> WaitOptions {
+        if self.monitor {
+            WaitOptions::UNTRACED
+        } else {
+            WaitOptions::empty()
         }
     }
 
@@ -794,7 +879,9 @@ impl Shell {
         };
         match waited {
             Waited::Exited(_, status) => self.jobs.mark_pid_done(pid, status),
-            Waited::Stopped(_) => self.jobs.mark_pid_stopped(pid),
+            Waited::Stopped(_) => {
+                self.jobs.mark_pid_stopped(pid);
+            }
             Waited::Trapped(_) => {}
         }
         Some(id)
@@ -847,6 +934,10 @@ impl Shell {
             if let Some(sig) = first_pending_trap() {
                 return Ok(Waited::Trapped(sig));
             }
+            // `^C` at the prompt ends the wait, not the jobs.
+            if self.interactive && crate::signal::interrupted() {
+                return Ok(Waited::Trapped(SIGINT));
+            }
             if let Some((waited, _)) = self.wait_once(pid)? {
                 return Ok(waited);
             }
@@ -861,8 +952,8 @@ impl Shell {
         // `waitpid(None)` would mean only this shell's own process group;
         // `wait` is any child, background jobs' groups included.
         let waited = pid.map_or_else(
-            || wait(WaitOptions::UNTRACED),
-            |pid| waitpid(Some(pid), WaitOptions::UNTRACED),
+            || wait(self.waits_for()),
+            |pid| waitpid(Some(pid), self.waits_for()),
         );
         match waited {
             Ok(Some((pid, status))) => {
@@ -880,12 +971,10 @@ impl Shell {
                 if status.stopped() {
                     // Any process of the job: its leader may have exited.
                     // Announced once, not for each process that stops.
-                    let first = self.jobs.by_pid_mut(pid).is_some_and(|job| {
-                        let first = job.state != JobState::Stopped;
-                        job.state = JobState::Stopped;
+                    let first = self.jobs.mark_pid_stopped(pid);
+                    if let Some(job) = self.jobs.by_pid_mut(pid) {
                         job.stop_announced = true;
-                        first
-                    });
+                    }
                     if first && let Some(job) = self.jobs.iter().find(|j| j.pids.contains(&pid)) {
                         eprintln!(
                             "\n{}",
@@ -985,6 +1074,11 @@ impl Shell {
     }
 
     fn word_to_path(&mut self, word: &Word) -> Result<PathBuf> {
+        // POSIX: the target is neither split nor a pattern.
+        if self.posix {
+            let path = self.expand_word_to_string(word)?;
+            return Ok(crate::bytes::path(&path).into_owned());
+        }
         match <[String; 1]>::try_from(self.expand_words(std::slice::from_ref(word))?) {
             Ok([path]) => Ok(crate::bytes::path(&path).into_owned()),
             Err(_) => Err(anyhow!(
@@ -1040,6 +1134,19 @@ fn describe_pipeline(pipeline: &Pipeline) -> String {
     } else {
         body
     }
+}
+
+fn describe_and_or(aol: &AndOrList) -> String {
+    let mut text = String::new();
+    for item in &aol.items {
+        text.push_str(&describe_pipeline(&item.command));
+        text.push_str(match item.op {
+            Some(AndOrOp::And) => " && ",
+            Some(AndOrOp::Or) => " || ",
+            None => "",
+        });
+    }
+    text
 }
 
 /// A simple command as `BASH_COMMAND` shows it.
@@ -1228,7 +1335,8 @@ struct ExecFailure {
 
 impl ExecFailure {
     fn new(name: &str, errno: Errno) -> Self {
-        let (message, status) = if errno == Errno::NOENT {
+        // The empty name found a directory of `$PATH`, not a program.
+        let (message, status) = if errno == Errno::NOENT || name.is_empty() {
             let what = if name.contains('/') {
                 "No such file or directory"
             } else {

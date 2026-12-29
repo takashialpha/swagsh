@@ -1,13 +1,16 @@
 //! Parameter expansion: what `$name` and `${...}` expand to, arrays and
 //! the bash operators included.
 
+use std::borrow::Cow;
+
 use anyhow::{Result, anyhow};
 
 use crate::env::{Array, Key, double_quote, quote_for_input};
 use crate::errfmt::emit;
 use crate::expand::{
-    CaseChange, Param, ParamOp, ansi_c_unescape, change_case, eval_arith_with, is_name,
-    parse_param_op, replace_matches, slice_range, strip_prefix, strip_suffix, substring,
+    ArithError, ArithVars, CaseChange, Param, ParamOp, ansi_c_unescape, change_case,
+    eval_arith_with, is_name, parse_param_op, replace_matches, slice_range, strip_prefix,
+    strip_suffix, substring,
 };
 use crate::lexer::{QUOTE_END, QUOTE_START};
 use crate::parser::parse_word;
@@ -387,13 +390,13 @@ impl Shell {
     /// An arithmetic operand of `${var:offset:length}`.
     fn arith_operand(&mut self, raw: &str) -> Result<i64> {
         let expanded;
-        let text = if raw.contains(['$', '`']) {
-            expanded = self.expand_raw_text(raw)?;
+        let text = if raw.contains(['$', '`', '"']) {
+            expanded = self.expand_arith_text(raw)?;
             &expanded
         } else {
             raw
         };
-        Ok(eval_arith_with(text, &mut self.env)?)
+        Ok(eval_arith_with(text, self)?)
     }
 
     /// `${var:offset:length}`. On a string it counts characters; on an
@@ -699,12 +702,12 @@ impl Shell {
     /// The variables whose values the shell works out when they are read:
     /// `RANDOM`, `SECONDS`, `LINENO`, the `BASH_*` ones, and the first
     /// elements of the arrays among them.
-    fn dynamic_var(&self, name: &str) -> Option<String> {
+    pub(super) fn dynamic_var(&self, name: &str) -> Option<String> {
         match name {
-            "LINENO" => Some(self.lineno.to_string()),
             "PIPESTATUS" | "FUNCNAME" | "BASH_SOURCE" | "BASH_LINENO" => {
                 self.dynamic_array(name)?.values().next().map(str::to_owned)
             }
+            "_" => Some(self.last_arg.clone()),
             "BASHPID" => Some(rustix::process::getpid().as_raw_nonzero().to_string()),
             "BASH_SUBSHELL" => Some(self.subshell.to_string()),
             "BASH_COMMAND" => Some(self.bash_command.clone()),
@@ -713,6 +716,29 @@ impl Shell {
             "BASHOPTS" => Some(crate::builtins::shopt_on(self).join(":")),
             _ => self.env.dynamic(name),
         }
+    }
+
+    /// Where the running function was called, as `caller` prints it: line
+    /// and file, or with `up`, the line, function and file of the call that
+    /// many further up. `None` when there is no such call.
+    pub fn call_site(&self, up: Option<usize>) -> Option<String> {
+        if up.is_none() && self.frames.is_empty() {
+            return self.script.then(|| "0 NULL".to_owned());
+        }
+        let nth = |name, n| {
+            let array = self.dynamic_array(name)?;
+            array.values().nth(n).map(str::to_owned)
+        };
+        let depth = up.unwrap_or(0);
+        let line = nth("BASH_LINENO", depth)?;
+        let file = nth("BASH_SOURCE", depth + 1)
+            .filter(|f| !f.is_empty())
+            .unwrap_or_else(|| "NULL".to_owned());
+        if up.is_none() {
+            return Some(format!("{line} {file}"));
+        }
+        let function = nth("FUNCNAME", depth + 1)?;
+        Some(format!("{line} {function} {file}"))
     }
 
     /// `PIPESTATUS`, `FUNCNAME`, `BASH_SOURCE`, `BASH_LINENO`,
@@ -814,12 +840,51 @@ impl Shell {
     /// The status a non-interactive shell exits with when `${x?}` or
     /// `set -u` stops it: bash's 127 for a `-c` command string without
     /// `set -e`, else 1.
-    const fn expansion_failure_status(&self) -> i32 {
+    pub(super) const fn expansion_failure_status(&self) -> i32 {
         if self.command_string.is_some() && !self.errexit {
             127
         } else {
             1
         }
+    }
+}
+
+/// As for [`Env`], plus the variables only the shell knows (`PIPESTATUS`,
+/// `BASHPID`) and `set -u`.
+///
+/// [`Env`]: crate::env::Env
+impl ArithVars for Shell {
+    fn get_var(&self, name: &str) -> Option<Cow<'_, str>> {
+        self.env
+            .get_ref(name)
+            .map(Cow::Borrowed)
+            .or_else(|| self.dynamic_var(name).map(Cow::Owned))
+    }
+    fn unset_value(&mut self, name: &str) -> Result<i64, ArithError> {
+        if !self.nounset {
+            return Ok(0);
+        }
+        self.arith_unbound = true;
+        Err(ArithError(format!("{name}: unbound variable")))
+    }
+    fn set_var(&mut self, name: &str, value: i64) -> Result<(), ArithError> {
+        self.env.set_var(name, value)
+    }
+    fn get_elem(&mut self, name: &str, index: &str) -> Result<Option<String>, ArithError> {
+        if self.env.get_ref(name).is_none()
+            && self.env.array(name).is_none()
+            && let Some(array) = self.dynamic_array(name)
+        {
+            let i = eval_arith_with(index, self)?;
+            let element = array
+                .resolve_index(i)
+                .and_then(|i| array.get(&Key::Index(i)));
+            return Ok(element.map(ToOwned::to_owned));
+        }
+        self.env.get_elem(name, index)
+    }
+    fn set_elem(&mut self, name: &str, index: &str, value: i64) -> Result<(), ArithError> {
+        self.env.set_elem(name, index, value)
     }
 }
 

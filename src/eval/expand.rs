@@ -1,4 +1,4 @@
-use crate::sys::{Fork, close_raw, dup2_raw, fork, raw_pipe, read_raw, restore_child_signals};
+use crate::sys::{Fork, close_raw, dup2_raw, fork, raw_pipe, read_raw};
 use anyhow::{Result, anyhow};
 use rustix::io::Errno;
 use rustix::process::{WaitOptions, waitpid};
@@ -8,8 +8,9 @@ use crate::expand::{
     GlobOptions, ParamOp, escape_glob, eval_arith_with, expand_tilde, glob_expand, has_glob_syntax,
     parse_param_op,
 };
+use crate::jobs::ExitStatus;
 use crate::lexer::{QUOTE_END, QUOTE_START};
-use crate::parser::{brace_words, parse, parse_word};
+use crate::parser::{backtick_source, brace_words, parse_substitution, parse_word};
 
 use super::param::{Conditional, Expansion};
 use super::{Shell, is_assignment_word};
@@ -339,11 +340,11 @@ impl Shell {
 
     /// [`Self::eval_arith_expr`]'s value as a number.
     pub(super) fn eval_arith_value(&mut self, expr: &str) -> Result<i64> {
-        Ok(if expr.contains(['$', '`', '\\']) {
-            let expanded = self.expand_raw_text(expr)?;
-            eval_arith_with(&expanded, &mut self.env)?
+        Ok(if expr.contains(['$', '`', '\\', '"']) {
+            let expanded = self.expand_arith_text(expr)?;
+            eval_arith_with(&expanded, self)?
         } else {
-            eval_arith_with(expr, &mut self.env)?
+            eval_arith_with(expr, self)?
         })
     }
 
@@ -368,8 +369,7 @@ impl Shell {
         // SAFETY: no other thread runs (`fork` joins one left running).
         match unsafe { fork()? } {
             Fork::Child => {
-                // SAFETY: in the child, first thing after `fork`.
-                unsafe { restore_child_signals(self.interactive || self.monitor) };
+                self.restore_signals_in_child(false);
                 close_raw(read_fd);
                 let _ = dup2_raw(write_fd, 1);
                 close_raw(write_fd);
@@ -445,8 +445,7 @@ impl Shell {
         // SAFETY: no other thread runs (`fork` joins one left running).
         match unsafe { fork()? } {
             Fork::Child => {
-                // SAFETY: in the child, first thing after `fork`.
-                unsafe { restore_child_signals(self.interactive || self.monitor) };
+                self.restore_signals_in_child(false);
                 close_raw(ours);
                 let _ = dup2_raw(theirs, target);
                 close_raw(theirs);
@@ -484,14 +483,41 @@ impl Shell {
         Ok(result)
     }
 
+    /// The output of the commands in `src`, the text of a substitution. One
+    /// that does not parse is reported and gives nothing, as in bash.
+    fn expand_cmd_sub_source(&mut self, src: &str) -> Result<String> {
+        match parse_substitution(src, self.env.aliases()) {
+            Ok(cmd) => self.expand_cmd_sub(&cmd),
+            Err(error) => {
+                crate::errfmt::emit(super::SyntaxError {
+                    context: "command substitution: ".to_owned(),
+                    error,
+                });
+                self.cmdsub_status = Some(ExitStatus(2));
+                self.last_status = ExitStatus(2);
+                Ok(String::new())
+            }
+        }
+    }
+
     /// Expands `$`, `` ` `` references in text taken after parsing (here-doc
-    /// bodies, `$ENV`). As in double quotes, a backslash escapes only `$`,
-    /// `` ` ``, `\` and newline.
+    /// bodies, arithmetic, prompts, `$ENV`). As in double quotes, a backslash
+    /// escapes only `$`, `` ` ``, `\` and newline.
     ///
     /// # Errors
     ///
     /// Returns an error if an expansion fails.
     pub fn expand_raw_text(&mut self, text: &str) -> Result<String> {
+        self.expand_text(text, false)
+    }
+
+    /// [`Self::expand_raw_text`] for an arithmetic expression, whose double
+    /// quotes bash removes: `$(( "$x" + 1 ))`, `m["$key"]`.
+    pub(super) fn expand_arith_text(&mut self, text: &str) -> Result<String> {
+        self.expand_text(text, true)
+    }
+
+    fn expand_text(&mut self, text: &str, drop_quotes: bool) -> Result<String> {
         let mut result = String::with_capacity(text.len());
         let mut chars = text.char_indices().peekable();
         while let Some((_, c)) = chars.next() {
@@ -503,8 +529,20 @@ impl Shell {
                 }
                 continue;
             }
+            if c == '`' {
+                // A `\"` in it stays as it is, as in bash: nothing here is
+                // inside double quotes.
+                let (source, closed) = backtick_source(&mut chars, false);
+                if !closed {
+                    return Err(anyhow!("unterminated backtick substitution"));
+                }
+                result.push_str(&self.expand_cmd_sub_source(&source)?);
+                continue;
+            }
             if c != '$' {
-                result.push(c);
+                if c != '"' || !drop_quotes {
+                    result.push(c);
+                }
                 continue;
             }
             match chars.peek().copied() {
@@ -526,10 +564,8 @@ impl Shell {
                         && crate::lexer::is_arith(&text.as_bytes()[start + 1..=end])
                     {
                         result.push_str(&self.eval_arith_expr(&inner[1..inner.len() - 1])?);
-                    } else if let Ok(program) = parse(inner)
-                        && let Ok(s) = self.expand_cmd_sub(&program.into_command())
-                    {
-                        result.push_str(&s);
+                    } else {
+                        result.push_str(&self.expand_cmd_sub_source(inner)?);
                     }
                 }
                 Some((at, c2)) if "@*#?-$!".contains(c2) => {

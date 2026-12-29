@@ -36,7 +36,13 @@ fn normalize_logical(base: &str, target: &str) -> Result<String, std::io::Error>
             c => stack.push(c),
         }
     }
-    Ok(format!("/{}", stack.join("/")))
+    // Exactly two leading slashes stay, as POSIX lets them name another root.
+    let root = if joined.starts_with("//") && !joined.starts_with("///") {
+        "//"
+    } else {
+        "/"
+    };
+    Ok(format!("{root}{}", stack.join("/")))
 }
 
 const ENOTDIR: i32 = 20;

@@ -1,4 +1,5 @@
 use crate::env::Env;
+use std::borrow::Cow;
 
 /// Quotes `s` so it reads back as one shell word: bare when it is safe as
 /// it is, else single-quoted, with `'` written `'\''`.
@@ -34,7 +35,7 @@ pub fn shell_quote_always(s: &str) -> String {
 /// up to the first `/`. An unknown user leaves `s` unchanged.
 /// Borrows `s` when there is nothing to expand.
 #[must_use]
-pub fn expand_tilde<'a>(s: &'a str, env: &Env) -> std::borrow::Cow<'a, str> {
+pub fn expand_tilde<'a>(s: &'a str, env: &Env) -> Cow<'a, str> {
     let Some(rest) = s.strip_prefix('~') else {
         return s.into();
     };
@@ -1035,6 +1036,7 @@ pub fn replace_matches(
     if val.is_empty()
         && anchor != Anchor::End
         && !pat.starts_with('*')
+        && crate::pattern::enabled()
         && crate::pattern::has_extglob(pat)
     {
         return String::new();
@@ -1422,7 +1424,16 @@ impl std::error::Error for ArithError {}
 
 /// Where an arithmetic expression reads and assigns its variables.
 pub trait ArithVars {
-    fn get_var(&self, name: &str) -> Option<&str>;
+    fn get_var(&self, name: &str) -> Option<Cow<'_, str>>;
+    /// The value of `name`, which is unset: 0, unless `set -u` is on.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error under `set -u`.
+    fn unset_value(&mut self, name: &str) -> Result<i64, ArithError> {
+        let _ = name;
+        Ok(0)
+    }
     /// # Errors
     ///
     /// Returns an error if `name` cannot be assigned (it is readonly).
@@ -1463,8 +1474,10 @@ impl Env {
 }
 
 impl ArithVars for Env {
-    fn get_var(&self, name: &str) -> Option<&str> {
+    fn get_var(&self, name: &str) -> Option<Cow<'_, str>> {
         self.get_ref(name)
+            .map(Cow::Borrowed)
+            .or_else(|| self.dynamic(name).map(Cow::Owned))
     }
     fn set_var(&mut self, name: &str, value: i64) -> Result<(), ArithError> {
         self.assign(name, value.to_string())
@@ -1489,7 +1502,7 @@ impl ArithVars for Env {
 pub fn eval_arith(expr: &str) -> Result<i64, ArithError> {
     struct NoVars;
     impl ArithVars for NoVars {
-        fn get_var(&self, _: &str) -> Option<&str> {
+        fn get_var(&self, _: &str) -> Option<Cow<'_, str>> {
             None
         }
         fn set_var(&mut self, _: &str, _: i64) -> Result<(), ArithError> {
@@ -1899,13 +1912,13 @@ impl<'t> ArithParser<'t, '_> {
         match target {
             Tok::Ident(name) => {
                 let Some(v) = self.vars.get_var(name) else {
-                    return Ok(0);
+                    return self.vars.unset_value(name);
                 };
-                match parse_arith_number(v) {
+                match parse_arith_number(&v) {
                     Some(n) => Ok(n),
-                    None if is_blank(v) => Ok(0),
+                    None if is_blank(&v) => Ok(0),
                     None => {
-                        let v = v.to_owned();
+                        let v = v.into_owned();
                         self.evaluate_value(name, &v)
                     }
                 }

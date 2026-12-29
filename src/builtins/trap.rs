@@ -164,6 +164,8 @@ fn catch_fatal_signals(shell: &mut Shell) {
 fn default_disposition(shell: &Shell, sig: i32) -> SigHandler {
     match Signal::from_named_raw(sig) {
         Some(Signal::INT) if shell.interactive => sig_interrupt_action(),
+        Some(Signal::HUP) if shell.interactive => crate::signal::hangup_action(),
+        Some(Signal::TERM | Signal::QUIT) if shell.interactive => SigHandler::Ignore,
         Some(Signal::HUP | Signal::INT | Signal::TERM)
             if !shell.interactive && shell.traps.get(&0).is_some_and(|a| !a.is_empty()) =>
         {
@@ -231,7 +233,10 @@ fn print_traps(shell: &mut Shell, conditions: Option<&[&str]>) -> Result<ExitSta
         } else if let Some((name, _)) = PSEUDO.iter().find(|(_, key)| *key == sig) {
             (*name).to_owned()
         } else {
-            signal_name_by_raw(sig).map_or_else(|| sig.to_string(), |name| format!("SIG{name}"))
+            // POSIX names signals without the `SIG`.
+            let prefix = if shell.posix { "" } else { "SIG" };
+            signal_name_by_raw(sig)
+                .map_or_else(|| sig.to_string(), |name| format!("{prefix}{name}"))
         };
         shell.outln(&format!("trap -- {} {name}", shell_quote_always(&action)))?;
     }

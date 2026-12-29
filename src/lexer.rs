@@ -731,6 +731,9 @@ impl<'src> Lexer<'src> {
                         self.skip_whitespace();
                         let mut s = String::new();
                         self.lex_word_into(&mut s)?;
+                        if s.is_empty() {
+                            return Err(self.err("expected a word after `<<<`"));
+                        }
                         return Ok(Token::HereString {
                             word: s,
                             fd,
@@ -1671,7 +1674,7 @@ pub fn subscript_close(s: &[u8]) -> Option<usize> {
 /// The length of the inside of a `${...}` whose text after the `${` is
 /// `s`: the offset of the `}` that closes it, or `None` if none does.
 /// Inside double quotes (`in_dquotes`), a `'` in it is an ordinary
-/// character.
+/// character, except in the pattern of a `#` or `%`.
 #[must_use]
 pub fn param_len(s: &[u8], in_dquotes: bool) -> Option<usize> {
     Scanner::new(s).braces(0, in_dquotes)

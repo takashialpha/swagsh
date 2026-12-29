@@ -4,15 +4,15 @@ use rustix::process::Pid;
 
 use crate::errfmt::emit;
 use crate::eval::Shell;
-use crate::jobs::{ExitStatus, JobState, Waited};
+use crate::jobs::{ExitStatus, JobState, SIGTSTP, Waited};
 
 use super::Builtin;
 
-/// A `wait` operand, `%N` or the pid of any process of a job, as a job id.
+/// A `wait` operand, a job (`%N`) or the pid of any process of one, as a
+/// job id.
 fn find_job_by_pid_or_spec(shell: &Shell, spec: &str) -> Option<usize> {
-    if let Some(id_str) = spec.strip_prefix('%') {
-        let id: usize = id_str.parse().ok()?;
-        return shell.jobs.iter().find(|j| j.id == id).map(|j| j.id);
+    if spec.starts_with('%') {
+        return shell.jobs.resolve(spec).ok();
     }
     let raw: i32 = spec.parse().ok().filter(|&raw| raw > 0)?;
     let pid = Pid::from_raw(raw)?;
@@ -26,14 +26,19 @@ fn find_job_by_pid_or_spec(shell: &Shell, spec: &str) -> Option<usize> {
 /// How waiting for one job ended.
 enum Outcome {
     Done(ExitStatus),
+    /// Under job control, it stopped, and may never end.
+    Stopped,
     /// A trapped signal arrived first.
     Trapped(i32),
     /// There was nothing left to wait for.
     Gone,
+    /// It is no child of this shell: a subshell lists its parent's jobs.
+    NotOurs,
 }
 
-/// Blocks until job `id` terminates, removing it from the job table.
-fn wait_one(shell: &mut Shell, id: usize) -> Outcome {
+/// Blocks until job `id` terminates, removing it from the job table, or
+/// unless `to_the_end`, until it is stopped.
+fn wait_one(shell: &mut Shell, id: usize, to_the_end: bool) -> Outcome {
     loop {
         let Some(job) = shell.jobs.iter().find(|j| j.id == id) else {
             return Outcome::Gone;
@@ -43,7 +48,7 @@ fn wait_one(shell: &mut Shell, id: usize) -> Outcome {
                 shell.jobs.remove(id);
                 return Outcome::Done(status);
             }
-            // As in bash, a stopped job is waited for until it ends.
+            JobState::Stopped if shell.monitor && !to_the_end => return Outcome::Stopped,
             JobState::Stopped | JobState::Running => job
                 .pids
                 .iter()
@@ -58,7 +63,7 @@ fn wait_one(shell: &mut Shell, id: usize) -> Outcome {
             Ok(Waited::Exited(pid, status)) => shell.jobs.mark_pid_done(pid, status),
             Ok(Waited::Trapped(sig)) => return Outcome::Trapped(sig),
             Ok(Waited::Stopped(_)) => {}
-            Err(_) => return Outcome::Gone,
+            Err(_) => return Outcome::NotOurs,
         }
     }
 }
@@ -105,8 +110,8 @@ pub struct WaitBuiltin {
     /// to finish if no IDS are given) instead of every one of them
     #[arg(short = 'n')]
     next: bool,
-    /// Accepted for compatibility; this shell's `wait` always blocks until
-    /// the target actually terminates, the behavior `-f` asks for
+    /// Under job control, wait for a stopped job to end too, rather than
+    /// return 148 for it
     #[arg(short = 'f')]
     force: bool,
     /// Assign the pid/job whose status is returned to VAR (only meaningful
@@ -119,7 +124,6 @@ pub struct WaitBuiltin {
 
 impl Builtin for WaitBuiltin {
     fn run(self, shell: &mut Shell) -> Result<ExitStatus> {
-        let _ = self.force;
         if let Some(var) = self.pid_var.as_deref()
             && shell.env.is_readonly(var)
         {
@@ -180,10 +184,18 @@ impl Builtin for WaitBuiltin {
         // operands it returns the last one's status.
         let mut status = ExitStatus::SUCCESS;
         for id in targets {
-            match wait_one(shell, id) {
+            match wait_one(shell, id, self.force) {
+                Outcome::NotOurs if !self.ids.is_empty() => {
+                    emit("wait: not a child of this shell");
+                    status = ExitStatus(127);
+                }
                 Outcome::Done(s) if !self.ids.is_empty() => status = s,
+                Outcome::Stopped if !self.ids.is_empty() => {
+                    emit(format!("wait: warning: job {id} is stopped"));
+                    status = ExitStatus(128 + SIGTSTP);
+                }
                 Outcome::Trapped(sig) => return Ok(ExitStatus(128 + sig)),
-                Outcome::Done(_) | Outcome::Gone => {}
+                Outcome::Done(_) | Outcome::Stopped | Outcome::Gone | Outcome::NotOurs => {}
             }
         }
         Ok(last_forgotten.unwrap_or(status))

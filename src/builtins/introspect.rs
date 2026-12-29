@@ -20,7 +20,8 @@ enum Kind {
     File(String),
 }
 
-fn classify(name: &str, env: &Env) -> Vec<Kind> {
+fn classify(name: &str, shell: &Shell) -> Vec<Kind> {
+    let env = &shell.env;
     let mut kinds = Vec::new();
     if let Some(value) = env.get_alias(name) {
         kinds.push(Kind::Alias(value));
@@ -29,7 +30,7 @@ fn classify(name: &str, env: &Env) -> Vec<Kind> {
         kinds.push(Kind::Keyword);
     }
     let builtin = crate::builtins::lookup_builtin(name).is_some();
-    let special = builtin && crate::eval::is_special_builtin(name);
+    let special = builtin && shell.posix && crate::eval::is_special_builtin(name);
     if special {
         kinds.push(Kind::Builtin);
     }
@@ -76,7 +77,7 @@ impl Builtin for TypeBuiltin {
     fn run(self, shell: &mut Shell) -> Result<ExitStatus> {
         let mut status = ExitStatus::SUCCESS;
         for name in &self.names {
-            let mut kinds = classify(name, &shell.env);
+            let mut kinds = classify(name, shell);
             if self.paths.force_path {
                 kinds.retain(|kind| matches!(kind, Kind::File(_)));
             }
@@ -214,7 +215,7 @@ impl Builtin for CommandBuiltin {
 /// `command -v`/`-V` of one name: its first match only; `-v` prints a bare
 /// word. Whether there was one.
 fn describe_command(shell: &mut Shell, name: &str, verbose: bool) -> Result<bool> {
-    let Some(kind) = classify(name, &shell.env).into_iter().next() else {
+    let Some(kind) = classify(name, shell).into_iter().next() else {
         if verbose {
             emit(format!("command: {name}: not found"));
         }

@@ -109,26 +109,26 @@ pub struct SourceBuiltin {
     arguments: Vec<String>,
 }
 
-/// Finds `filename` as `source` does: as it is with a `/` or when it exists
-/// here, else on `search_path` (`-p`), or `$PATH`.
-fn resolve_source_path(filename: &str, search_path: Option<&str>, shell: &Shell) -> String {
-    if filename.contains('/')
-        || crate::bytes::path(filename).exists()
-        || (search_path.is_none() && !shell.shopt.sourcepath)
-    {
-        return filename.to_owned();
+/// Finds `filename` as `source` does: as it is with a `/`, else on
+/// `search_path` (`-p`), or on `$PATH` and then, unless `set -o posix`, here.
+fn resolve_source_path(filename: &str, search_path: Option<&str>, shell: &Shell) -> Option<String> {
+    let here = search_path.is_none() && !shell.posix;
+    if filename.contains('/') || (search_path.is_none() && !shell.shopt.sourcepath) {
+        return Some(filename.to_owned());
     }
     let search_path = search_path
         .map(str::to_owned)
         .or_else(|| shell.env.get("PATH"))
         .unwrap_or_default();
     for dir in search_path.split(':') {
+        // An empty entry is the current directory.
+        let dir = if dir.is_empty() { "." } else { dir };
         let candidate = format!("{dir}/{filename}");
-        if crate::bytes::path(&candidate).exists() {
-            return candidate;
+        if std::fs::metadata(crate::bytes::path(&candidate)).is_ok_and(|m| !m.is_dir()) {
+            return Some(candidate);
         }
     }
-    filename.to_owned()
+    here.then(|| filename.to_owned())
 }
 
 impl Builtin for SourceBuiltin {
@@ -142,7 +142,8 @@ impl Builtin for SourceBuiltin {
     }
 
     fn run(self, shell: &mut Shell) -> Result<ExitStatus> {
-        let resolved = resolve_source_path(&self.filename, self.path.as_deref(), shell);
+        let resolved = resolve_source_path(&self.filename, self.path.as_deref(), shell)
+            .ok_or_else(|| anyhow::anyhow!("source: {}: file not found", self.filename))?;
         let src = std::fs::read(crate::bytes::path(&resolved))
             .map(crate::bytes::decode_owned)
             .map_err(|e| anyhow::anyhow!("source: {resolved}: {}", strerror(e)))?;
