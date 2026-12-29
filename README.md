@@ -13,7 +13,7 @@
 
 **A fast, minimal, modern Linux shell. Named after swag, slang for stylish flair.**
 
-**[▶ Try it in your browser](https://takashialpha.com/tty)**, nothing to install
+**[▶ Try it in your browser](https://takashialpha.com/swagsh)**, nothing to install
 
 [![crates.io](https://img.shields.io/crates/v/swagsh?style=flat-square&color=64b4ff&labelColor=161616)](https://crates.io/crates/swagsh)
 [![License](https://img.shields.io/crates/l/swagsh?style=flat-square&color=2E8B57&label=license&labelColor=161616&v=2)](LICENSE)
@@ -24,7 +24,7 @@
 
 ## Try it in your browser
 
-**[takashialpha.com/tty](https://takashialpha.com/tty)** runs swagsh without installing anything. It is the real shell, not an imitation: a small Linux starts in the page, about 4 MB, and swagsh runs on that. What you do there stays in your browser.
+**[takashialpha.com/swagsh](https://takashialpha.com/swagsh)** runs swagsh without installing anything. It is the real shell, not an imitation: a small Linux starts in the page, about 4 MB, and swagsh runs on that. What you do there stays in your browser.
 
 To have it on your own machine, see [Installation](#installation).
 
